@@ -678,8 +678,18 @@ mod tests {
         online: Arc<AtomicBool>,
     }
 
+    /// A queue with oximedia computing BPM and key: the tests below were
+    /// written for that, and don't depend on the other Engines and Aspects.
     fn setup(tracks: &[&str], spawner: Arc<FakeSpawner>) -> Setup {
-        let db: SharedDb = Arc::new(Mutex::new(synced_db(tracks)));
+        let conn = synced_db(tracks);
+        AnalysisSettings {
+            engines: vec!["oximedia".into()],
+            aspects: vec![Aspect::Bpm, Aspect::Key],
+            parallelism: crate::analysis::settings::DEFAULT_PARALLELISM,
+        }
+        .write(&conn)
+        .unwrap();
+        let db: SharedDb = Arc::new(Mutex::new(conn));
         let events = Arc::new(Mutex::new(Vec::new()));
         let changes = Arc::new(Mutex::new(Vec::new()));
         let online = Arc::new(AtomicBool::new(true));

@@ -1,9 +1,11 @@
 //! The `oximedia` Engine: an adapter over the `oximedia-mir` crate. The only
 //! file that uses the crate.
 
+use oximedia_mir::energy_contour::{EnergyContourConfig, EnergyMode, extract_energy};
+use oximedia_mir::loudness::{DynamicsAnalyzer, LoudnessAnalyzer};
 use oximedia_mir::{MirAnalyzer, MirConfig};
 
-use super::engine::{AspectResult, Engine, EngineError};
+use super::engine::{AspectResult, Engine, EngineError, Input};
 use super::key::Key;
 use super::{Aspect, AspectValue};
 
@@ -15,7 +17,24 @@ pub static OXIMEDIA: Oximedia = Oximedia;
 /// whenever the adapter changes what it computes.
 const VERSION: &str = "0.2.1+sb1";
 
-const ASPECTS: [Aspect; 2] = [Aspect::Bpm, Aspect::Key];
+const ASPECTS: [Aspect; 6] = [
+    Aspect::Bpm,
+    Aspect::Key,
+    Aspect::Energy,
+    Aspect::Loudness,
+    Aspect::Dynamics,
+    Aspect::Genre,
+];
+
+/// The Aspects that come from [`MirAnalyzer`]; the rest are computed by
+/// the crate's loudness and energy modules directly.
+const MIR_ASPECTS: [Aspect; 3] = [Aspect::Bpm, Aspect::Key, Aspect::Genre];
+
+/// The quietest level the dB Aspects report, for digital silence.
+const FLOOR_DB: f64 = -120.0;
+
+/// Mean frame energy at or below this many dBFS is energy 0; 0 dBFS is 1.
+const ENERGY_RANGE_DB: f64 = 60.0;
 
 /// Builds the config. Every flag is set explicitly, with no
 /// `..Default::default()`, so a field added by a crate update is a compile
@@ -23,6 +42,7 @@ const ASPECTS: [Aspect; 2] = [Aspect::Bpm, Aspect::Key];
 fn config(aspects: &[Aspect]) -> MirConfig {
     let bpm = aspects.contains(&Aspect::Bpm);
     let key = aspects.contains(&Aspect::Key);
+    let genre = aspects.contains(&Aspect::Genre);
     MirConfig {
         window_size: 2048,
         hop_size: 512,
@@ -34,7 +54,7 @@ fn config(aspects: &[Aspect]) -> MirConfig {
         enable_chord_recognition: false,
         enable_melody_extraction: false,
         enable_structure_analysis: false,
-        enable_genre_classification: false,
+        enable_genre_classification: genre,
         enable_mood_detection: false,
         enable_spectral_features: false,
         enable_rhythm_features: false,
@@ -61,13 +81,8 @@ impl Engine for Oximedia {
         &ASPECTS
     }
 
-    /// Passes `sample_rate` straight through: the crate works at any rate.
-    fn analyse(
-        &self,
-        pcm: &[f32],
-        sample_rate: u32,
-        aspects: &[Aspect],
-    ) -> Result<Vec<AspectResult>, EngineError> {
+    /// Passes the sample rate straight through: the crate works at any rate.
+    fn analyse(&self, input: Input, aspects: &[Aspect]) -> Result<Vec<AspectResult>, EngineError> {
         let wanted: Vec<Aspect> = ASPECTS
             .into_iter()
             .filter(|a| aspects.contains(a))
@@ -75,47 +90,118 @@ impl Engine for Oximedia {
         if wanted.is_empty() {
             return Ok(Vec::new());
         }
-        // With `num_channels: 1` the crate still guesses whether an
-        // even-length buffer is interleaved stereo, from how alike
-        // neighbouring samples are, and halves it if it thinks so. An
-        // odd-length buffer is always taken as mono, so drop the last sample.
-        let pcm = if pcm.len().is_multiple_of(2) {
-            &pcm[..pcm.len().saturating_sub(1)]
+        let pcm = input.pcm;
+        let rate = input.sample_rate as f32;
+        if pcm.is_empty() {
+            return Err(EngineError::TooShort("No audio to analyse.".into()));
+        }
+
+        let mir: Vec<Aspect> = wanted
+            .iter()
+            .copied()
+            .filter(|a| MIR_ASPECTS.contains(a))
+            .collect();
+        let result = if mir.is_empty() {
+            None
         } else {
-            pcm
+            // With `num_channels: 1` the crate still guesses whether an
+            // even-length buffer is interleaved stereo, from how alike
+            // neighbouring samples are, and halves it if it thinks so. An
+            // odd-length buffer is always taken as mono, so drop the last
+            // sample.
+            let odd = if pcm.len().is_multiple_of(2) {
+                &pcm[..pcm.len().saturating_sub(1)]
+            } else {
+                pcm
+            };
+            Some(
+                MirAnalyzer::new(config(&mir))
+                    .analyze(odd, rate)
+                    .map_err(mir_error)?,
+            )
         };
-        let result = MirAnalyzer::new(config(&wanted))
-            .analyze(pcm, sample_rate as f32)
-            .map_err(|e| match e {
-                oximedia_mir::MirError::InsufficientData(m) => EngineError::TooShort(m),
-                other => EngineError::Failed(other.to_string()),
-            })?;
 
         let mut out = Vec::with_capacity(wanted.len());
+        let mut push = |aspect, value, confidence: Option<f32>| {
+            out.push(AspectResult {
+                aspect,
+                value,
+                confidence: confidence.map(|c| f64::from(c.clamp(0.0, 1.0))),
+            });
+        };
         for aspect in wanted {
             match aspect {
                 Aspect::Bpm => {
-                    if let Some(t) = &result.tempo {
-                        out.push(AspectResult {
+                    if let Some(t) = result.as_ref().and_then(|r| r.tempo.as_ref()) {
+                        push(
                             aspect,
-                            value: AspectValue::Number(f64::from(t.bpm)),
-                            confidence: Some(f64::from(t.confidence)),
-                        });
+                            AspectValue::Number(f64::from(t.bpm)),
+                            Some(t.confidence),
+                        );
                     }
                 }
                 Aspect::Key => {
-                    if let Some(k) = &result.key {
-                        out.push(AspectResult {
-                            aspect,
-                            value: AspectValue::Text(Key::new(k.root, !k.is_major).canonical()),
-                            confidence: Some(f64::from(k.confidence)),
-                        });
+                    if let Some(k) = result.as_ref().and_then(|r| r.key.as_ref()) {
+                        let name = Key::new(k.root, !k.is_major).canonical();
+                        push(aspect, AspectValue::Text(name), Some(k.confidence));
                     }
                 }
+                Aspect::Genre => {
+                    if let Some(g) = result.as_ref().and_then(|r| r.genre.as_ref()) {
+                        let (name, confidence) = g.top_genre();
+                        push(aspect, AspectValue::Text(name.to_owned()), Some(confidence));
+                    }
+                }
+                Aspect::Energy => push(aspect, AspectValue::Number(energy(pcm, rate)), None),
+                Aspect::Loudness => {
+                    let loudness = LoudnessAnalyzer::new(rate)
+                        .analyze(pcm)
+                        .map_err(mir_error)?;
+                    // The crate gives the gated mean RMS on a linear scale.
+                    let db = to_db(f64::from(loudness.integrated_loudness));
+                    push(aspect, AspectValue::Number(db), None);
+                }
+                Aspect::Dynamics => {
+                    let db = f64::from(DynamicsAnalyzer::new().dynamic_range_db(pcm));
+                    push(aspect, AspectValue::Number(db), None);
+                }
+                Aspect::Bitrate | Aspect::Danceability => {}
             }
         }
         Ok(out)
     }
+}
+
+fn mir_error(e: oximedia_mir::MirError) -> EngineError {
+    match e {
+        oximedia_mir::MirError::InsufficientData(m) => EngineError::TooShort(m),
+        other => EngineError::Failed(other.to_string()),
+    }
+}
+
+/// A linear amplitude in dBFS, no quieter than [`FLOOR_DB`].
+fn to_db(amplitude: f64) -> f64 {
+    if amplitude > 0.0 {
+        (20.0 * amplitude.log10()).max(FLOOR_DB)
+    } else {
+        FLOOR_DB
+    }
+}
+
+/// 0–1: the mean of the crate's RMS energy contour, in dBFS, mapped from
+/// -[`ENERGY_RANGE_DB`] (0) to 0 dBFS (1).
+fn energy(pcm: &[f32], rate: f32) -> f64 {
+    let contour = extract_energy(
+        pcm,
+        &EnergyContourConfig {
+            sample_rate: rate,
+            window_size: 2048,
+            hop_size: 1024,
+            mode: EnergyMode::Rms,
+        },
+    );
+    let db = to_db(f64::from(contour.mean_energy()));
+    ((db + ENERGY_RANGE_DB) / ENERGY_RANGE_DB).clamp(0.0, 1.0)
 }
 
 #[cfg(test)]
@@ -125,6 +211,14 @@ mod tests {
     use super::*;
 
     const RATE: u32 = 44_100;
+
+    fn input(pcm: &[f32]) -> Input<'_> {
+        Input {
+            path: std::path::Path::new("test.wav"),
+            pcm,
+            sample_rate: RATE,
+        }
+    }
 
     /// Short decaying noise-free clicks every half second: 120 BPM.
     fn click_track(seconds: u32) -> Vec<f32> {
@@ -188,7 +282,7 @@ mod tests {
     #[test]
     fn click_track_at_120_bpm() {
         let results = OXIMEDIA
-            .analyse(&click_track(30), RATE, &[Aspect::Bpm])
+            .analyse(input(&click_track(30)), &[Aspect::Bpm])
             .unwrap();
         let [r] = results.as_slice() else {
             panic!("{results:?}")
@@ -202,7 +296,7 @@ mod tests {
     #[test]
     fn a_minor_is_8a() {
         let results = OXIMEDIA
-            .analyse(&a_minor(20), RATE, &[Aspect::Key])
+            .analyse(input(&a_minor(20)), &[Aspect::Key])
             .unwrap();
         let [r] = results.as_slice() else {
             panic!("{results:?}")
@@ -214,7 +308,7 @@ mod tests {
     #[test]
     fn only_requested_aspects_come_back() {
         let results = OXIMEDIA
-            .analyse(&click_track(10), RATE, &[Aspect::Bpm])
+            .analyse(input(&click_track(10)), &[Aspect::Bpm])
             .unwrap();
         assert_eq!(
             results.iter().map(|r| r.aspect).collect::<Vec<_>>(),
@@ -222,9 +316,96 @@ mod tests {
         );
         assert!(
             OXIMEDIA
-                .analyse(&click_track(10), RATE, &[])
+                .analyse(input(&click_track(10)), &[])
                 .unwrap()
                 .is_empty()
         );
+        // Bitrate and danceability aren't oximedia's.
+        assert!(
+            OXIMEDIA
+                .analyse(
+                    input(&click_track(10)),
+                    &[Aspect::Bitrate, Aspect::Danceability]
+                )
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    fn number(results: &[AspectResult], aspect: Aspect) -> f64 {
+        match results.iter().find(|r| r.aspect == aspect) {
+            Some(AspectResult {
+                value: AspectValue::Number(n),
+                confidence: None,
+                ..
+            }) => *n,
+            other => panic!("{aspect:?}: {other:?}"),
+        }
+    }
+
+    /// A pure sine at `amplitude`.
+    fn sine(amplitude: f32, seconds: u32) -> Vec<f32> {
+        (0..(RATE * seconds) as usize)
+            .map(|i| amplitude * (TAU * 440.0 * i as f32 / RATE as f32).sin())
+            .collect()
+    }
+
+    #[test]
+    fn energy_loudness_and_dynamics_of_a_sine() {
+        let levels = [Aspect::Energy, Aspect::Loudness, Aspect::Dynamics];
+        let loud = OXIMEDIA.analyse(input(&sine(1.0, 5)), &levels).unwrap();
+        let quiet = OXIMEDIA.analyse(input(&sine(0.1, 5)), &levels).unwrap();
+        assert_eq!(loud.len(), 3, "{loud:?}");
+
+        // A full-scale sine's RMS is 1/√2: -3 dBFS, energy 0.95.
+        let loudness = number(&loud, Aspect::Loudness);
+        assert!((loudness + 3.0).abs() < 0.1, "loudness {loudness}");
+        let energy = number(&loud, Aspect::Energy);
+        assert!((0.9..=1.0).contains(&energy), "energy {energy}");
+        // Its crest factor is √2: 3 dB, whatever the level.
+        for r in [&loud, &quiet] {
+            let dynamics = number(r, Aspect::Dynamics);
+            assert!((dynamics - 3.0).abs() < 0.1, "dynamics {dynamics}");
+        }
+        // 20 dB quieter.
+        let quieter = number(&quiet, Aspect::Loudness);
+        assert!((quieter - (loudness - 20.0)).abs() < 0.1, "{quieter}");
+        assert!(number(&quiet, Aspect::Energy) < energy);
+    }
+
+    #[test]
+    fn silence_is_the_floor() {
+        let silence = vec![0.0; RATE as usize * 3];
+        let results = OXIMEDIA
+            .analyse(input(&silence), &[Aspect::Energy, Aspect::Loudness])
+            .unwrap();
+        assert_eq!(number(&results, Aspect::Energy), 0.0);
+        assert_eq!(number(&results, Aspect::Loudness), FLOOR_DB);
+    }
+
+    #[test]
+    fn genre_is_a_label_with_a_confidence() {
+        let results = OXIMEDIA
+            .analyse(input(&click_track(15)), &[Aspect::Genre])
+            .unwrap();
+        let [r] = results.as_slice() else {
+            panic!("{results:?}")
+        };
+        let AspectValue::Text(label) = &r.value else {
+            panic!("{r:?}")
+        };
+        assert!(!label.is_empty());
+        let confidence = r.confidence.expect("genre has a confidence");
+        assert!((0.0..=1.0).contains(&confidence), "{confidence}");
+    }
+
+    #[test]
+    fn only_the_needed_mir_flags_are_on() {
+        let c = config(&[Aspect::Genre]);
+        assert!(c.enable_genre_classification);
+        assert!(!c.enable_beat_tracking && !c.enable_key_detection);
+        let c = config(&[Aspect::Bpm, Aspect::Energy]);
+        assert!(c.enable_beat_tracking);
+        assert!(!c.enable_genre_classification && !c.enable_key_detection);
     }
 }
