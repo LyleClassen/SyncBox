@@ -8,7 +8,9 @@ pub mod decode;
 pub mod engine;
 pub mod key;
 pub mod oximedia;
+pub mod protocol;
 pub mod queue;
+pub mod subprocess;
 pub mod worker;
 
 use rusqlite::types::Value;
@@ -65,6 +67,35 @@ impl AspectValue {
             Value::Integer(n) => Some(Self::Number(n as f64)),
             Value::Text(s) => Some(Self::Text(s)),
             Value::Null | Value::Blob(_) => None,
+        }
+    }
+}
+
+/// The stage a running Queue Item is in. The Analysis Worker reports
+/// `Decoding` and `Analysing`; the queue itself sets `Saving`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "phase", rename_all = "camelCase")]
+pub enum Phase {
+    Decoding,
+    Analysing { engine: String },
+    Saving,
+}
+
+impl Phase {
+    /// The name stored in `sb_analysis_queue.phase`.
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Decoding => "decoding",
+            Self::Analysing { .. } => "analysing",
+            Self::Saving => "saving",
+        }
+    }
+
+    /// The Engine, for `Analysing`.
+    pub fn engine(&self) -> Option<&str> {
+        match self {
+            Self::Analysing { engine } => Some(engine),
+            _ => None,
         }
     }
 }

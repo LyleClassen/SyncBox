@@ -1,6 +1,7 @@
 //! Running one Queue Item: decode the Track once, then run each Engine on the
-//! same buffer. Touches the filesystem but never the Local DB; the queue
-//! writes the [`Outcome`].
+//! same buffer. Runs inside the Analysis Worker process (see
+//! [`super::subprocess`]). Touches the filesystem but never the Local DB; the
+//! queue writes the [`Outcome`].
 
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -8,9 +9,9 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
-use super::Aspect;
 use super::decode::{DecodeError, decode_mono};
 use super::engine::{AspectResult, Engine};
+use super::{Aspect, Phase};
 
 /// One Queue Item to run.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -18,6 +19,8 @@ pub struct Job {
     pub item_id: i64,
     pub track_id: String,
     pub path: PathBuf,
+    /// Engine ids, as in [`super::engine::engine`].
+    pub engines: Vec<String>,
     pub aspects: Vec<Aspect>,
 }
 
@@ -40,8 +43,8 @@ pub enum Outcome {
         runs: Vec<EngineRun>,
         total_ms: u64,
     },
-    /// Nothing was analysed. `kind` is an Unplayable Reason kind, `decode`
-    /// or `worker`.
+    /// Nothing was analysed. `kind` is an Unplayable Reason kind, `decode`,
+    /// `worker` or `killed`.
     Failed {
         kind: String,
         error: String,
@@ -55,9 +58,16 @@ fn ms(since: Instant) -> u64 {
 }
 
 /// Decodes `job`'s file and runs every Engine that supports one of the
-/// requested Aspects, each asked only for the Aspects it supports.
-pub fn run_job(job: &Job, engines: &[&dyn Engine], cancel: &AtomicBool) -> Outcome {
+/// requested Aspects, each asked only for the Aspects it supports. Calls
+/// `on_phase` as each Phase starts.
+pub fn run_job(
+    job: &Job,
+    engines: &[&dyn Engine],
+    cancel: &AtomicBool,
+    on_phase: &mut dyn FnMut(Phase),
+) -> Outcome {
     let start = Instant::now();
+    on_phase(Phase::Decoding);
     let (pcm, rate) = match decode_mono(&job.path, cancel) {
         Ok(decoded) => decoded,
         Err(e) => {
@@ -87,6 +97,9 @@ pub fn run_job(job: &Job, engines: &[&dyn Engine], cancel: &AtomicBool) -> Outco
             if aspects.is_empty() {
                 return None;
             }
+            on_phase(Phase::Analysing {
+                engine: engine.id().into(),
+            });
             let analyse_start = Instant::now();
             let result = engine
                 .analyse(&pcm, rate, &aspects)
@@ -154,6 +167,7 @@ mod tests {
             item_id: 1,
             track_id: "t1".into(),
             path,
+            engines: Vec::new(),
             aspects: aspects.to_vec(),
         }
     }
@@ -175,6 +189,7 @@ mod tests {
             &job(path.clone(), &[Aspect::Bpm]),
             &[&bpm_only, &key_only],
             &AtomicBool::new(false),
+            &mut |_| {},
         );
         let Outcome::Ran { runs, .. } = outcome else {
             panic!("{outcome:?}")
@@ -185,6 +200,36 @@ mod tests {
         let results = runs[0].result.as_ref().unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].value, AspectValue::Number(8000.0));
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn reports_decoding_then_each_engine_that_runs() {
+        let path = write_temp("worker-phases.wav", &wav());
+        let a = Fake {
+            id: "a",
+            aspects: &[Aspect::Bpm],
+            fail: false,
+        };
+        let idle = Fake {
+            id: "idle",
+            aspects: &[],
+            fail: false,
+        };
+        let b = Fake {
+            id: "b",
+            aspects: &[Aspect::Key],
+            fail: true,
+        };
+        let mut phases = Vec::new();
+        run_job(
+            &job(path.clone(), &Aspect::ALL),
+            &[&a, &idle, &b],
+            &AtomicBool::new(false),
+            &mut |p| phases.push(p),
+        );
+        let analysing = |e: &str| Phase::Analysing { engine: e.into() };
+        assert_eq!(phases, [Phase::Decoding, analysing("a"), analysing("b")]);
         let _ = std::fs::remove_file(&path);
     }
 
@@ -200,6 +245,7 @@ mod tests {
             &job(path.clone(), &Aspect::ALL),
             &[&bad],
             &AtomicBool::new(false),
+            &mut |_| {},
         ) else {
             panic!()
         };
@@ -213,6 +259,7 @@ mod tests {
             &job("Z:/not/here.mp3".into(), &Aspect::ALL),
             &[],
             &AtomicBool::new(false),
+            &mut |_| {},
         );
         assert!(
             matches!(&outcome, Outcome::Failed { kind, .. } if kind == "decode"),
