@@ -15,20 +15,53 @@ use crate::library::local_db::{
     self, Enqueued, QueueFilter, QueueItemRow, QueueSummary, ResultRow,
 };
 
-/// Adds these Tracks to the Analysis Queue. Returns once they're stored;
-/// analysis runs in the background and sends
-/// [`super::queue::ITEM_FINISHED_EVENT`] as each one ends.
+/// What to queue for analysis.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum EnqueueTarget {
+    /// These Tracks.
+    Tracks {
+        #[serde(rename = "trackIds")]
+        track_ids: Vec<String>,
+    },
+    /// A Playlist's Tracks.
+    Playlist {
+        #[serde(rename = "playlistId")]
+        playlist_id: String,
+    },
+    /// Every Track.
+    All,
+}
+
+/// Adds Tracks to the Analysis Queue in one transaction and returns what
+/// was queued and skipped. With `force`, stored results are ignored. The
+/// queue starts in the background, so this returns as soon as the items are
+/// stored, even for thousands of Tracks; each one sends
+/// [`super::queue::ITEM_FINISHED_EVENT`] as it ends.
 #[tauri::command]
-pub async fn analyse_tracks(
+pub async fn analysis_enqueue(
+    app: AppHandle,
     queue: State<'_, Arc<AnalysisQueue>>,
-    track_ids: Vec<String>,
+    target: EnqueueTarget,
+    force: bool,
 ) -> Result<Enqueued, QueueError> {
     let queue = queue.inner().clone();
-    // Off the main thread: starting the queue checks a Track's file, which
-    // can be slow on a network drive.
-    tauri::async_runtime::spawn_blocking(move || queue.enqueue(&track_ids))
-        .await
-        .unwrap_or(Err(QueueError::Interrupted))
+    tauri::async_runtime::spawn_blocking(move || {
+        let track_ids = match target {
+            EnqueueTarget::Tracks { track_ids } => track_ids,
+            EnqueueTarget::Playlist { playlist_id } => {
+                local_db::playlist_track_ids(&app.state::<Library>().conn(), &playlist_id)?
+            }
+            EnqueueTarget::All => local_db::all_track_ids(&app.state::<Library>().conn())?,
+        };
+        let enqueued = queue.store(&track_ids, force)?;
+        // Starting checks a Track's file, which can be slow on a network
+        // drive, and fails unplayable ones one by one: not worth waiting for.
+        std::thread::spawn(move || queue.pump());
+        Ok(enqueued)
+    })
+    .await
+    .unwrap_or(Err(QueueError::Interrupted))
 }
 
 /// The stored analysis Settings.

@@ -636,51 +636,138 @@ pub fn write_setting(conn: &Connection, key: &str, json: &str) -> rusqlite::Resu
 pub struct Enqueued {
     /// Newly queued.
     pub queued: usize,
+    /// Left out because every result they need is already stored at the
+    /// current Engine version.
+    pub skipped: usize,
     /// Already pending or running, so left alone.
     pub already: usize,
 }
 
-/// Adds a pending Queue Item for each Track, to run these Engines for these
-/// Aspects. Skips Tracks not in the Local DB, and Tracks that already have a
-/// pending or running item.
+/// One Engine a Queue Item may run: its id, its current version, and the
+/// Aspects to compute with it (the enabled ones it supports).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WantedEngine {
+    pub id: String,
+    pub version: String,
+    pub aspects: Vec<Aspect>,
+}
+
+/// Adds a pending Queue Item for each Track, to compute what `wanted` asks
+/// for, all in one transaction. Skips Tracks not in the Local DB, and Tracks
+/// that already have a pending or running item.
+///
+/// Without `force`, each (Engine, Aspect) pair already stored for the Track
+/// at the Engine's current version is left out of its item: the item runs
+/// only the Engines with something left to do, for the Aspects still
+/// missing. A Track with nothing left is counted as skipped. With `force`,
+/// stored results are ignored.
 pub fn enqueue_analysis(
     conn: &mut Connection,
     track_ids: &[String],
-    engines: &[String],
-    aspects: &[Aspect],
+    wanted: &[WantedEngine],
+    force: bool,
     now: i64,
 ) -> rusqlite::Result<Enqueued> {
-    let engines = to_json(engines);
-    let aspects = to_json(aspects);
+    use std::collections::{HashMap, HashSet};
     let tx = conn.transaction()?;
     let mut counts = Enqueued {
         queued: 0,
+        skipped: 0,
         already: 0,
     };
     {
-        let mut known = tx.prepare("SELECT EXISTS (SELECT 1 FROM rb_track WHERE id = ?1)")?;
-        let mut active = tx.prepare(
-            "SELECT EXISTS (SELECT 1 FROM sb_analysis_queue
-             WHERE track_id = ?1 AND status IN ('pending', 'running'))",
-        )?;
+        // One read of each table rather than three lookups per Track: a
+        // bulk queue lists thousands.
+        let known: HashSet<String> = tx
+            .prepare("SELECT id FROM rb_track")?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        let active: HashSet<String> = tx
+            .prepare(
+                "SELECT track_id FROM sb_analysis_queue WHERE status IN ('pending', 'running')",
+            )?
+            .query_map([], |r| r.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        // Each Track's stored (Engine, Aspect) pairs at the wanted version.
+        let mut stored: HashMap<String, HashSet<(String, String)>> = HashMap::new();
+        if !force {
+            let mut stmt = tx.prepare(
+                "SELECT track_id, engine, aspect, engine_version FROM sb_analysis_result",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(r) = rows.next()? {
+                let (engine, version): (String, String) = (r.get(1)?, r.get(3)?);
+                if wanted
+                    .iter()
+                    .any(|e| e.id == engine && e.version == version)
+                {
+                    stored
+                        .entry(r.get(0)?)
+                        .or_default()
+                        .insert((engine, r.get(2)?));
+                }
+            }
+        }
         let mut insert = tx.prepare(
             "INSERT INTO sb_analysis_queue (track_id, status, queued_at, engines, aspects)
              VALUES (?1, 'pending', ?2, ?3, ?4)",
         )?;
+        let none = HashSet::new();
+        // A Track may be listed twice (a Playlist can hold it twice).
+        let mut seen = HashSet::new();
         for id in track_ids {
-            if !known.query_row([id], |r| r.get::<_, bool>(0))? {
+            if !seen.insert(id.as_str()) || !known.contains(id) {
                 continue;
             }
-            if active.query_row([id], |r| r.get::<_, bool>(0))? {
+            if active.contains(id) {
                 counts.already += 1;
                 continue;
             }
-            insert.execute(params![id, now, engines, aspects])?;
+            let have = stored.get(id).unwrap_or(&none);
+            let mut engines = Vec::new();
+            let mut aspects = Vec::new();
+            for e in wanted {
+                let missing = e
+                    .aspects
+                    .iter()
+                    .filter(|a| !have.contains(&(e.id.clone(), a.as_str().to_owned())));
+                let before = aspects.len();
+                aspects.extend(missing.copied());
+                if aspects.len() > before {
+                    engines.push(e.id.as_str());
+                }
+            }
+            if engines.is_empty() {
+                counts.skipped += 1;
+                continue;
+            }
+            let aspects: Vec<Aspect> = Aspect::ALL
+                .into_iter()
+                .filter(|a| aspects.contains(a))
+                .collect();
+            insert.execute(params![id, now, to_json(&engines), to_json(&aspects)])?;
             counts.queued += 1;
         }
     }
     tx.commit()?;
     Ok(counts)
+}
+
+/// The ids of a Playlist's Tracks, in Playlist order. Folders have none.
+pub fn playlist_track_ids(conn: &Connection, playlist_id: &str) -> rusqlite::Result<Vec<String>> {
+    conn.prepare(
+        "SELECT e.track_id FROM rb_playlist_entry e JOIN rb_track t ON t.id = e.track_id
+         WHERE e.playlist_id = ?1 ORDER BY e.seq",
+    )?
+    .query_map([playlist_id], |r| r.get(0))?
+    .collect()
+}
+
+/// The ids of every Track, in All Tracks order.
+pub fn all_track_ids(conn: &Connection) -> rusqlite::Result<Vec<String>> {
+    conn.prepare("SELECT id FROM rb_track ORDER BY title COLLATE NOCASE, id")?
+        .query_map([], |r| r.get(0))?
+        .collect()
 }
 
 /// A Queue Item that has just been marked running.
@@ -1576,15 +1663,30 @@ mod tests {
         ids.iter().map(|s| (*s).to_owned()).collect()
     }
 
-    fn all_engines() -> Vec<String> {
-        ids(&["oximedia"])
+    fn wanted(engine: &str, aspects: &[Aspect]) -> WantedEngine {
+        WantedEngine {
+            id: engine.into(),
+            version: "v1".into(),
+            aspects: aspects.to_vec(),
+        }
+    }
+
+    fn all_engines() -> Vec<WantedEngine> {
+        vec![wanted("oximedia", &Aspect::ALL)]
     }
 
     #[test]
     fn queue_items_keep_the_engines_and_aspects_they_were_queued_with() {
         let mut conn = db();
         sync(&mut conn, &snapshot(&["t1", "t2"]));
-        enqueue_analysis(&mut conn, &ids(&["t1"]), &ids(&["fake"]), &[Aspect::Key], 1).unwrap();
+        enqueue_analysis(
+            &mut conn,
+            &ids(&["t1"]),
+            &[wanted("fake", &[Aspect::Key])],
+            false,
+            1,
+        )
+        .unwrap();
         // Queued by a SyncBox from before Engines and Aspects were stored.
         conn.execute(
             "INSERT INTO sb_analysis_queue (track_id, status, queued_at) VALUES ('t2', 'pending', 1)",
@@ -1622,19 +1724,21 @@ mod tests {
                 &mut conn,
                 &ids(&["t1", "gone", "t2"]),
                 &all_engines(),
-                &Aspect::ALL,
+                false,
                 5
             )
             .unwrap(),
             Enqueued {
                 queued: 2,
+                skipped: 0,
                 already: 0
             }
         );
         assert_eq!(
-            enqueue_analysis(&mut conn, &ids(&["t1"]), &all_engines(), &Aspect::ALL, 6).unwrap(),
+            enqueue_analysis(&mut conn, &ids(&["t1"]), &all_engines(), false, 6).unwrap(),
             Enqueued {
                 queued: 0,
+                skipped: 0,
                 already: 1
             }
         );
@@ -1645,7 +1749,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            enqueue_analysis(&mut conn, &ids(&["t1"]), &all_engines(), &Aspect::ALL, 7)
+            enqueue_analysis(&mut conn, &ids(&["t1"]), &all_engines(), false, 7)
                 .unwrap()
                 .queued,
             1
@@ -1658,14 +1762,7 @@ mod tests {
         let mut snap = snapshot(&["t1", "t2"]);
         snap.tracks[1].file_path = Some("E:/b.mp3".into());
         sync(&mut conn, &snap);
-        enqueue_analysis(
-            &mut conn,
-            &ids(&["t2", "t1"]),
-            &all_engines(),
-            &Aspect::ALL,
-            1,
-        )
-        .unwrap();
+        enqueue_analysis(&mut conn, &ids(&["t2", "t1"]), &all_engines(), false, 1).unwrap();
 
         let first = claim_next_analysis(&mut conn, 2).unwrap().unwrap();
         assert_eq!(
@@ -1687,7 +1784,7 @@ mod tests {
     fn finish_writes_results_history_and_status() {
         let mut conn = db();
         sync(&mut conn, &snapshot(&["t1"]));
-        enqueue_analysis(&mut conn, &ids(&["t1"]), &all_engines(), &Aspect::ALL, 1).unwrap();
+        enqueue_analysis(&mut conn, &ids(&["t1"]), &all_engines(), false, 1).unwrap();
         let item = claim_next_analysis(&mut conn, 2).unwrap().unwrap();
         let finished = FinishedItem {
             item_id: item.item_id,
@@ -1745,7 +1842,7 @@ mod tests {
     fn finish_for_removed_track_writes_nothing() {
         let mut conn = db();
         sync(&mut conn, &snapshot(&["t1", "t2"]));
-        enqueue_analysis(&mut conn, &ids(&["t2"]), &all_engines(), &Aspect::ALL, 1).unwrap();
+        enqueue_analysis(&mut conn, &ids(&["t2"]), &all_engines(), false, 1).unwrap();
         let item = claim_next_analysis(&mut conn, 2).unwrap().unwrap();
         sync(&mut conn, &snapshot(&["t1"]));
         let finished = FinishedItem {

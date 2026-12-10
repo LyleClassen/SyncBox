@@ -83,7 +83,7 @@ pub fn run() {
             play::playback_set_volume,
             play::playback_state,
             waveform::commands::get_waveform_data,
-            analyse::analyse_tracks,
+            analyse::analysis_enqueue,
             analyse::get_analysis_results,
             analyse::analysis_snapshot,
             analyse::analysis_settings_get,

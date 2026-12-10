@@ -26,7 +26,9 @@ use super::events::QueueChange;
 use super::settings::{self, AnalysisSettings};
 use super::worker::{Job, Outcome};
 use super::{Aspect, Phase, now_ms};
-use crate::library::local_db::{self, ClaimedItem, Enqueued, FinishedItem, NewHistory, NewResult};
+use crate::library::local_db::{
+    self, ClaimedItem, Enqueued, FinishedItem, NewHistory, NewResult, WantedEngine,
+};
 use crate::library::track_file::FileCheck;
 
 /// Event sent with an [`ItemFinished`] payload when a Queue Item ends.
@@ -136,29 +138,36 @@ impl AnalysisQueue {
         })
     }
 
-    /// Queues these Tracks with the Engines and Aspects enabled in Settings
-    /// now, and starts as many as Parallelism allows. Tracks already pending
-    /// or running are left alone. Refused when Settings leave nothing to
-    /// analyse.
-    pub fn enqueue(self: &Arc<Self>, track_ids: &[String]) -> Result<Enqueued, QueueError> {
+    /// Queues these Tracks and starts as many as Parallelism allows. See
+    /// [`Self::store`].
+    pub fn enqueue(
+        self: &Arc<Self>,
+        track_ids: &[String],
+        force: bool,
+    ) -> Result<Enqueued, QueueError> {
+        let enqueued = self.store(track_ids, force)?;
+        self.pump();
+        Ok(enqueued)
+    }
+
+    /// Stores a Queue Item for each of these Tracks, with the Engines and
+    /// Aspects enabled in Settings now, in one transaction; it starts
+    /// nothing (call [`Self::pump`]). Tracks already pending or running are
+    /// left alone. Without `force`, results already stored at the current
+    /// Engine version are left out, and a Track with nothing left to do is
+    /// skipped. Refused when Settings leave nothing to analyse.
+    pub fn store(&self, track_ids: &[String], force: bool) -> Result<Enqueued, QueueError> {
         let enqueued = {
             let mut conn = lock(&self.db);
             let settings = AnalysisSettings::read(&conn, self.cores)?;
             if let Some(reason) = settings.nothing_to_analyse() {
                 return Err(QueueError::NothingToAnalyse(reason));
             }
-            local_db::enqueue_analysis(
-                &mut conn,
-                track_ids,
-                &settings.engines,
-                &settings.aspects,
-                now_ms(),
-            )?
+            local_db::enqueue_analysis(&mut conn, track_ids, &wanted(&settings), force, now_ms())?
         };
         if enqueued.queued > 0 {
             (self.on_changed)(QueueChange::All);
         }
-        self.pump();
         Ok(enqueued)
     }
 
@@ -193,8 +202,8 @@ impl AnalysisQueue {
 
     /// Fills free slots: while fewer than Parallelism items run, claims
     /// pending items and starts the playable ones. Unplayable ones fail on
-    /// the spot.
-    fn pump(self: &Arc<Self>) {
+    /// the spot. Safe to call from any thread, as often as you like.
+    pub fn pump(self: &Arc<Self>) {
         // One check for the whole pass, so an unplugged drive is looked at
         // once rather than once per Track.
         let mut check = FileCheck::new(|p: &Path| (self.exists)(p));
@@ -288,6 +297,25 @@ impl AnalysisQueue {
             Err(e) => log::warn!("Could not store the analysis of {track_id}: {e}"),
         }
     }
+}
+
+/// Each enabled Engine at its current version, with the enabled Aspects it
+/// supports.
+fn wanted(settings: &AnalysisSettings) -> Vec<WantedEngine> {
+    engines()
+        .iter()
+        .filter(|e| settings.engines.iter().any(|id| id == e.id()))
+        .map(|e| WantedEngine {
+            id: e.id().into(),
+            version: e.version().into(),
+            aspects: settings
+                .aspects
+                .iter()
+                .copied()
+                .filter(|a| e.aspects().contains(a))
+                .collect(),
+        })
+        .collect()
 }
 
 /// What to store for a Queue Item's outcome. One history row per Engine
@@ -567,7 +595,7 @@ mod tests {
     #[test]
     fn results_land_for_each_engine() {
         let s = setup(&["t1"], FakeSpawner::new(ran));
-        let enqueued = s.queue.enqueue(&ids(&["t1"])).unwrap();
+        let enqueued = s.queue.enqueue(&ids(&["t1"]), false).unwrap();
         assert_eq!((enqueued.queued, enqueued.already), (1, 0));
 
         let rows: Vec<(String, String, String, Option<f64>, String)> = lock(&s.db)
@@ -622,7 +650,7 @@ mod tests {
                  BEGIN INSERT INTO phase_log (phase, engine) VALUES (NEW.phase, NEW.phase_engine); END;",
             )
             .unwrap();
-        s.queue.enqueue(&ids(&["t1"])).unwrap();
+        s.queue.enqueue(&ids(&["t1"]), false).unwrap();
         assert_eq!(
             lock(&spawner.jobs)[0].engines,
             ["oximedia"],
@@ -662,7 +690,7 @@ mod tests {
             }
         }
         let s = setup(&["t1", "t2"], FakeSpawner::new(crash_t1));
-        s.queue.enqueue(&ids(&["t1", "t2"])).unwrap();
+        s.queue.enqueue(&ids(&["t1", "t2"]), false).unwrap();
         assert_eq!(s.status("t1"), "failed");
         assert_eq!(s.status("t2"), "done");
         assert_eq!(
@@ -679,7 +707,7 @@ mod tests {
     fn every_change_to_the_queue_is_reported() {
         let spawner = FakeSpawner::holding();
         let s = setup(&["t1"], spawner.clone());
-        s.queue.enqueue(&ids(&["t1"])).unwrap();
+        s.queue.enqueue(&ids(&["t1"]), false).unwrap();
         let item_id: i64 = lock(&s.db)
             .query_row("SELECT id FROM sb_analysis_queue", [], |r| r.get(0))
             .unwrap();
@@ -697,15 +725,15 @@ mod tests {
         );
 
         lock(&s.changes).clear();
-        s.queue.enqueue(&ids(&["missing"])).unwrap();
+        s.queue.enqueue(&ids(&["missing"]), false).unwrap();
         assert!(lock(&s.changes).is_empty(), "nothing was queued");
     }
 
     #[test]
     fn history_is_appended_per_run_and_engine() {
         let s = setup(&["t1"], FakeSpawner::new(ran));
-        s.queue.enqueue(&ids(&["t1"])).unwrap();
-        s.queue.enqueue(&ids(&["t1"])).unwrap();
+        s.queue.enqueue(&ids(&["t1"]), false).unwrap();
+        s.queue.enqueue(&ids(&["t1"]), true).unwrap();
         // Two runs, two Engines each.
         assert_eq!(
             s.count(
@@ -740,7 +768,7 @@ mod tests {
             }
         }
         let s = setup(&["t1", "t2", "t3"], FakeSpawner::new(fail_t2));
-        s.queue.enqueue(&ids(&["t1", "t2", "t3"])).unwrap();
+        s.queue.enqueue(&ids(&["t1", "t2", "t3"]), false).unwrap();
         assert_eq!(s.status("t1"), "done");
         assert_eq!(s.status("t2"), "failed");
         assert_eq!(s.status("t3"), "done");
@@ -787,7 +815,7 @@ mod tests {
             }
         }
         let s = setup(&["t1"], FakeSpawner::new(one_engine_fails));
-        s.queue.enqueue(&ids(&["t1"])).unwrap();
+        s.queue.enqueue(&ids(&["t1"]), false).unwrap();
         assert_eq!(s.status("t1"), "failed");
         assert_eq!(s.count("SELECT COUNT(*) FROM sb_analysis_result"), 2);
         assert_eq!(
@@ -807,9 +835,9 @@ mod tests {
             .execute("UPDATE rb_track SET file_path = NULL WHERE id = 't1'", [])
             .unwrap();
 
-        s.queue.enqueue(&ids(&["t1"])).unwrap();
+        s.queue.enqueue(&ids(&["t1"]), false).unwrap();
         s.online.store(false, Ordering::Relaxed);
-        s.queue.enqueue(&ids(&["t2"])).unwrap();
+        s.queue.enqueue(&ids(&["t2"]), false).unwrap();
 
         let failure = |track: &str| -> (String, String, String) {
             lock(&s.db)
@@ -841,12 +869,12 @@ mod tests {
         let spawner = FakeSpawner::holding();
         let s = setup(&["t1", "t2"], spawner.clone());
         s.set_parallelism(1);
-        s.queue.enqueue(&ids(&["t1", "t2"])).unwrap();
+        s.queue.enqueue(&ids(&["t1", "t2"]), false).unwrap();
         assert_eq!(spawner.job_tracks(), ["t1"]);
         assert_eq!(s.status("t2"), "pending");
 
-        let again = s.queue.enqueue(&ids(&["t1", "t2"])).unwrap();
-        assert_eq!((again.queued, again.already), (0, 2));
+        let again = s.queue.enqueue(&ids(&["t1", "t2"]), false).unwrap();
+        assert_eq!((again.queued, again.skipped, again.already), (0, 0, 2));
 
         spawner.release();
         assert_eq!(spawner.job_tracks(), ["t1", "t2"]);
@@ -876,7 +904,7 @@ mod tests {
     fn a_track_removed_by_sync_mid_run_gets_no_results() {
         let spawner = FakeSpawner::holding();
         let s = setup(&["t1", "t2"], spawner.clone());
-        s.queue.enqueue(&ids(&["t1"])).unwrap();
+        s.queue.enqueue(&ids(&["t1"]), false).unwrap();
         resync(&mut lock(&s.db), &["t2"]);
         spawner.release();
         assert_eq!(s.count("SELECT COUNT(*) FROM sb_analysis_result"), 0);
@@ -884,7 +912,7 @@ mod tests {
         assert_eq!(s.count("SELECT COUNT(*) FROM sb_analysis_queue"), 0);
         assert!(lock(&s.events).is_empty());
         // The queue is free for the next item.
-        s.queue.enqueue(&ids(&["t2"])).unwrap();
+        s.queue.enqueue(&ids(&["t2"]), false).unwrap();
         assert_eq!(spawner.job_tracks(), ["t1", "t2"]);
     }
     fn tracks(n: usize) -> Vec<String> {
@@ -901,7 +929,7 @@ mod tests {
     fn parallelism_defaults_to_two() {
         let spawner = FakeSpawner::holding();
         let s = setup_n(5, spawner.clone());
-        s.queue.enqueue(&tracks(5)).unwrap();
+        s.queue.enqueue(&tracks(5), false).unwrap();
         assert_eq!(spawner.job_tracks(), ["t1", "t2"]);
         assert_eq!(s.running(), 2);
     }
@@ -911,7 +939,7 @@ mod tests {
         let spawner = FakeSpawner::holding();
         let s = setup_n(10, spawner.clone());
         s.set_parallelism(3);
-        s.queue.enqueue(&tracks(10)).unwrap();
+        s.queue.enqueue(&tracks(10), false).unwrap();
         while spawner.running() > 0 {
             assert!(spawner.running() <= 3, "{} running", spawner.running());
             assert_eq!(s.running(), spawner.running() as i64);
@@ -929,7 +957,7 @@ mod tests {
         let spawner = FakeSpawner::holding();
         let s = setup_n(6, spawner.clone());
         s.set_parallelism(1);
-        s.queue.enqueue(&tracks(6)).unwrap();
+        s.queue.enqueue(&tracks(6), false).unwrap();
         assert_eq!(spawner.running(), 1);
         s.set_parallelism(4);
         assert_eq!(spawner.job_tracks(), ["t1", "t2", "t3", "t4"]);
@@ -941,7 +969,7 @@ mod tests {
         let spawner = FakeSpawner::holding();
         let s = setup_n(6, spawner.clone());
         s.set_parallelism(3);
-        s.queue.enqueue(&tracks(6)).unwrap();
+        s.queue.enqueue(&tracks(6), false).unwrap();
         s.set_parallelism(1);
         // Nothing is stopped...
         assert_eq!(spawner.running(), 3);
@@ -979,9 +1007,9 @@ mod tests {
                 .unwrap();
         };
         with_aspects(&[Aspect::Key]);
-        s.queue.enqueue(&ids(&["t1", "t2"])).unwrap();
+        s.queue.enqueue(&ids(&["t1", "t2"]), false).unwrap();
         with_aspects(&[Aspect::Bpm]);
-        s.queue.enqueue(&ids(&["t3"])).unwrap();
+        s.queue.enqueue(&ids(&["t3"]), false).unwrap();
         spawner.release();
         spawner.release();
         let aspects: Vec<(String, Vec<Aspect>)> = lock(&spawner.jobs)
@@ -1009,7 +1037,7 @@ mod tests {
                 ..settings
             })
             .unwrap();
-        let err = s.queue.enqueue(&ids(&["t1"])).unwrap_err();
+        let err = s.queue.enqueue(&ids(&["t1"]), false).unwrap_err();
         assert_eq!(err.to_string(), "No Engine is turned on in Settings.");
         assert_eq!(s.count("SELECT COUNT(*) FROM sb_analysis_queue"), 0);
         assert!(spawner.job_tracks().is_empty());
@@ -1020,5 +1048,154 @@ mod tests {
         let s = setup(&[], FakeSpawner::holding());
         s.set_parallelism(3);
         assert_eq!(*lock(&s.changes), [QueueChange::All]);
+    }
+
+    /// Stores a result for this Track, as if an earlier run had made it.
+    fn store_result(s: &Setup, track: &str, aspect: &str, version: &str) {
+        lock(&s.db)
+            .execute(
+                "INSERT INTO sb_analysis_result
+                 (track_id, engine, aspect, value, engine_version, analysed_at)
+                 VALUES (?1, 'oximedia', ?2, 1, ?3, 1)",
+                [track, aspect, version],
+            )
+            .unwrap();
+    }
+
+    /// The Aspects each started job asked for, by Track.
+    fn job_aspects(spawner: &FakeSpawner) -> Vec<(String, Vec<Aspect>)> {
+        lock(&spawner.jobs)
+            .iter()
+            .map(|j| (j.track_id.clone(), j.aspects.clone()))
+            .collect()
+    }
+
+    const OXIMEDIA: &str = "0.2.1+sb1";
+
+    #[test]
+    fn results_stored_at_the_current_engine_version_are_skipped() {
+        let spawner = FakeSpawner::holding();
+        let s = setup(&["done", "half", "old", "new"], spawner.clone());
+        s.set_parallelism(4);
+        store_result(&s, "done", "bpm", OXIMEDIA);
+        store_result(&s, "done", "key", OXIMEDIA);
+        store_result(&s, "half", "bpm", OXIMEDIA);
+        store_result(&s, "old", "bpm", "0.1.0");
+        store_result(&s, "old", "key", "0.1.0");
+
+        let enqueued = s
+            .queue
+            .enqueue(&ids(&["done", "half", "old", "new"]), false)
+            .unwrap();
+        assert_eq!(
+            enqueued,
+            Enqueued {
+                queued: 3,
+                skipped: 1,
+                already: 0
+            }
+        );
+        assert_eq!(
+            job_aspects(&spawner),
+            [
+                ("half".into(), vec![Aspect::Key]),
+                ("old".into(), vec![Aspect::Bpm, Aspect::Key]),
+                ("new".into(), vec![Aspect::Bpm, Aspect::Key]),
+            ]
+        );
+        assert_eq!(
+            s.count("SELECT COUNT(*) FROM sb_analysis_queue WHERE track_id = 'done'"),
+            0,
+            "a skipped Track gets no Queue Item"
+        );
+    }
+
+    #[test]
+    fn only_enabled_aspects_count_when_skipping() {
+        let spawner = FakeSpawner::holding();
+        let s = setup(&["t1"], spawner.clone());
+        let settings = s.queue.settings().unwrap();
+        s.queue
+            .set_settings(AnalysisSettings {
+                aspects: vec![Aspect::Bpm],
+                ..settings
+            })
+            .unwrap();
+        store_result(&s, "t1", "bpm", OXIMEDIA);
+        let enqueued = s.queue.enqueue(&ids(&["t1"]), false).unwrap();
+        assert_eq!((enqueued.queued, enqueued.skipped), (0, 1));
+        assert!(spawner.job_tracks().is_empty());
+    }
+
+    #[test]
+    fn force_queues_everything_despite_stored_results() {
+        let spawner = FakeSpawner::holding();
+        let s = setup(&["t1", "t2"], spawner.clone());
+        for t in ["t1", "t2"] {
+            store_result(&s, t, "bpm", OXIMEDIA);
+            store_result(&s, t, "key", OXIMEDIA);
+        }
+        let enqueued = s.queue.enqueue(&ids(&["t1", "t2"]), true).unwrap();
+        assert_eq!(
+            enqueued,
+            Enqueued {
+                queued: 2,
+                skipped: 0,
+                already: 0
+            }
+        );
+        assert_eq!(
+            job_aspects(&spawner),
+            [
+                ("t1".into(), vec![Aspect::Bpm, Aspect::Key]),
+                ("t2".into(), vec![Aspect::Bpm, Aspect::Key]),
+            ]
+        );
+    }
+
+    #[test]
+    fn force_never_queues_a_track_twice() {
+        let spawner = FakeSpawner::holding();
+        let s = setup(&["t1", "t2"], spawner.clone());
+        s.set_parallelism(1);
+        s.queue.enqueue(&ids(&["t1", "t2"]), false).unwrap();
+        // t1 running, t2 pending; t2 listed twice.
+        let again = s.queue.enqueue(&ids(&["t1", "t2", "t2"]), true).unwrap();
+        assert_eq!(
+            again,
+            Enqueued {
+                queued: 0,
+                skipped: 0,
+                already: 2
+            }
+        );
+        assert_eq!(s.count("SELECT COUNT(*) FROM sb_analysis_queue"), 2);
+    }
+
+    #[test]
+    fn a_track_listed_twice_is_queued_once() {
+        let spawner = FakeSpawner::holding();
+        let s = setup(&["t1"], spawner.clone());
+        let enqueued = s.queue.enqueue(&ids(&["t1", "t1"]), false).unwrap();
+        assert_eq!((enqueued.queued, enqueued.already), (1, 0));
+        assert_eq!(s.count("SELECT COUNT(*) FROM sb_analysis_queue"), 1);
+    }
+
+    #[test]
+    fn storing_ten_thousand_tracks_is_quick() {
+        let spawner = FakeSpawner::holding();
+        let s = setup_n(10_000, spawner.clone());
+        // Some already analysed, so the skip check runs for every Track.
+        for i in (1..=10_000).step_by(2) {
+            let t = format!("t{i}");
+            store_result(&s, &t, "bpm", OXIMEDIA);
+            store_result(&s, &t, "key", OXIMEDIA);
+        }
+        let start = std::time::Instant::now();
+        let enqueued = s.queue.store(&tracks(10_000), false).unwrap();
+        let took = start.elapsed();
+        assert_eq!((enqueued.queued, enqueued.skipped), (5_000, 5_000));
+        assert!(took.as_millis() < 1_000, "took {took:?}");
+        assert!(spawner.job_tracks().is_empty(), "storing starts nothing");
     }
 }

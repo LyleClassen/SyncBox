@@ -1,7 +1,9 @@
+import { ContextMenu, ContextMenuItem } from "@astryxdesign/core/ContextMenu";
 import { SideNav } from "@astryxdesign/core/SideNav";
 import { Text } from "@astryxdesign/core/Text";
 import { TreeList, type TreeListItemData } from "@astryxdesign/core/TreeList";
-import { useMemo } from "react";
+import { type MouseEvent, useMemo, useState } from "react";
+import type { EnqueueTarget } from "../../analysis/api";
 import type { PlaylistNode } from "../../library/api";
 import { ALL_TRACKS_ID } from "../../library/useLibrary";
 
@@ -10,6 +12,10 @@ interface Props {
   selectedId: string;
   onSelect: (id: string) => void;
   isSyncing: boolean;
+  /** Queue a Playlist or All Tracks; with `force`, ignore stored results. */
+  onAnalyse: (target: EnqueueTarget, force: boolean) => void;
+  /** Why Analyse is unavailable (nothing enabled in Settings), if it is. */
+  analyseDisabledReason?: string | null;
 }
 
 function toItems(
@@ -35,11 +41,30 @@ function toItems(
   );
 }
 
+/** The ids of every Playlist (not folder) in the tree. */
+function playlistIds(nodes: PlaylistNode[], into = new Set<string>()) {
+  for (const n of nodes) {
+    if (n.kind === "folder") playlistIds(n.children, into);
+    else into.add(n.id);
+  }
+  return into;
+}
+
+/** The sidebar row under a right-click, if it's All Tracks or a Playlist. */
+function rowId(e: MouseEvent, playlists: Set<string>): string | null {
+  const id = (e.target as Element)
+    .closest<HTMLElement>("[data-tree-id]")
+    ?.getAttribute("data-tree-id");
+  return id && (id === ALL_TRACKS_ID || playlists.has(id)) ? id : null;
+}
+
 export function PlaylistSidebar({
   tree,
   selectedId,
   onSelect,
   isSyncing,
+  onAnalyse,
+  analyseDisabledReason,
 }: Props) {
   const items = useMemo<TreeListItemData[]>(
     () => [
@@ -53,6 +78,27 @@ export function PlaylistSidebar({
     ],
     [tree, selectedId, onSelect],
   );
+  const playlists = useMemo(() => playlistIds(tree), [tree]);
+  // The row the open right-click menu acts on.
+  const [menuId, setMenuId] = useState<string | null>(null);
+
+  // Only All Tracks and Playlists open the menu; folders and empty space
+  // drop the right-click before the menu sees it.
+  const onContextMenuCapture = (e: MouseEvent) => {
+    if (!rowId(e, playlists)) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  };
+  const onContextMenu = (e: MouseEvent) => setMenuId(rowId(e, playlists));
+
+  const isAll = menuId === ALL_TRACKS_ID;
+  const noun = isAll ? "All Tracks" : "Playlist";
+  const target: EnqueueTarget | null = !menuId
+    ? null
+    : isAll
+      ? { kind: "all" }
+      : { kind: "playlist", playlistId: menuId };
 
   return (
     <SideNav
@@ -64,8 +110,33 @@ export function PlaylistSidebar({
         autoSaveId: "syncbox.sidebar",
       }}
     >
-      <div className="sb-sidebar">
-        <TreeList items={items} density="compact" />
+      <div className="sb-sidebar" onContextMenuCapture={onContextMenuCapture}>
+        <ContextMenu
+          label="Playlist menu"
+          menuWidth={240}
+          size="sm"
+          onContextMenu={onContextMenu}
+          menuContent={
+            target && (
+              <>
+                <ContextMenuItem
+                  label={`Analyse ${noun}`}
+                  isDisabled={!!analyseDisabledReason}
+                  description={analyseDisabledReason ?? undefined}
+                  onClick={() => onAnalyse(target, false)}
+                />
+                <ContextMenuItem
+                  label={`Re-analyse ${noun}`}
+                  isDisabled={!!analyseDisabledReason}
+                  description={analyseDisabledReason ?? "Ignore stored results"}
+                  onClick={() => onAnalyse(target, true)}
+                />
+              </>
+            )
+          }
+        >
+          <TreeList items={items} density="compact" />
+        </ContextMenu>
         {tree.length === 0 && (
           <Text type="supporting" className="sb-sidebar-hint">
             {isSyncing

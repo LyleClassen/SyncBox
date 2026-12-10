@@ -1,4 +1,8 @@
-import { ContextMenu, ContextMenuItem } from "@astryxdesign/core/ContextMenu";
+import {
+  ContextMenu,
+  ContextMenuDivider,
+  ContextMenuItem,
+} from "@astryxdesign/core/ContextMenu";
 import { EmptyState } from "@astryxdesign/core/EmptyState";
 import {
   pixel,
@@ -235,8 +239,10 @@ interface Props {
   emptyTitle: string;
   emptyDescription?: string;
   onLoad: (row: TrackTableRow) => void;
-  /** Queue these Tracks for analysis. */
-  onAnalyse: (trackIds: string[]) => void;
+  /** Queue these Tracks for analysis; with `force`, ignore stored results. */
+  onAnalyse: (trackIds: string[], force: boolean) => void;
+  /** Queue the shown Playlist. Absent when no Playlist is shown. */
+  onAnalysePlaylist?: () => void;
   /** Why Analyse is unavailable (nothing enabled in Settings), if it is. */
   analyseDisabledReason?: string | null;
   /** Changes when another list is shown; clears the selection. */
@@ -254,6 +260,7 @@ export function TrackTable({
   emptyDescription,
   onLoad,
   onAnalyse,
+  onAnalysePlaylist,
   analyseDisabledReason,
   listKey,
   optionalColumns,
@@ -361,16 +368,39 @@ export function TrackTable({
         menuWidth={240}
         size="sm"
         menuContent={
-          <ContextMenuItem
-            label={
-              menuIds.length > 1
-                ? `Analyse ${menuIds.length} Tracks`
-                : "Analyse"
-            }
-            isDisabled={!!analyseDisabledReason}
-            description={analyseDisabledReason ?? undefined}
-            onClick={() => onAnalyse(menuIds)}
-          />
+          <>
+            <ContextMenuItem
+              label={
+                menuIds.length > 1
+                  ? `Analyse ${menuIds.length} Tracks`
+                  : "Analyse"
+              }
+              isDisabled={!!analyseDisabledReason}
+              description={analyseDisabledReason ?? undefined}
+              onClick={() => onAnalyse(menuIds, false)}
+            />
+            <ContextMenuItem
+              label={
+                menuIds.length > 1
+                  ? `Re-analyse ${menuIds.length} Tracks`
+                  : "Re-analyse"
+              }
+              isDisabled={!!analyseDisabledReason}
+              description={analyseDisabledReason ?? "Ignore stored results"}
+              onClick={() => onAnalyse(menuIds, true)}
+            />
+            {onAnalysePlaylist && (
+              <>
+                <ContextMenuDivider />
+                <ContextMenuItem
+                  label="Analyse Playlist"
+                  isDisabled={!!analyseDisabledReason}
+                  description={analyseDisabledReason ?? undefined}
+                  onClick={onAnalysePlaylist}
+                />
+              </>
+            )}
+          </>
         }
         onContextMenu={onContextMenu}
       >
