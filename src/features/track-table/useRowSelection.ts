@@ -13,6 +13,7 @@ import {
   contextClick,
   EMPTY_SELECTION,
   move,
+  only,
   type Selection,
   selectAll,
   selectedInOrder,
@@ -82,8 +83,12 @@ export function useRowSelection(rowIds: readonly string[], clearKey: string) {
     [selection, rowIds],
   );
 
+  /** Selects just this row, as a click would. */
+  const selectOnly = useCallback((id: string) => setSelection(only(id)), []);
+
   return {
     selectedIds: selection.ids,
+    selectOnly,
     onRowClick,
     onRowMouseDown,
     onRowContextMenu,

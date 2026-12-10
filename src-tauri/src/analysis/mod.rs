@@ -6,6 +6,7 @@
 pub mod commands;
 pub mod decode;
 pub mod engine;
+pub mod events;
 pub mod key;
 pub mod oximedia;
 pub mod protocol;

@@ -53,3 +53,70 @@ export function groupResults(results: AnalysisResult[]): ResultsByTrack {
   }
   return out;
 }
+
+// ── Analysis Queue (the Processing tab) ──────────────────────────────────────
+
+/** The Analysis Queue at a glance. */
+export interface QueueSummary {
+  running: number;
+  queued: number;
+  done: number;
+  failed: number;
+  /** Items finished in the current batch. 0 when the queue is idle. */
+  batchFinished: number;
+  /** Finished, running and queued items in the current batch. */
+  batchTotal: number;
+  /** How long the most recent done items took, newest first, in ms. */
+  recentMs: number[];
+  /** When each running item started, ms since the UNIX epoch. */
+  runningStartedAt: number[];
+  /** How many items may run at once. */
+  parallelism: number;
+}
+
+export type QueueItemStatus = "queued" | "running" | "done" | "failed";
+export type QueueFilter = "all" | QueueItemStatus;
+export type PhaseName = "decoding" | "analysing" | "saving";
+
+/** One Queue Item as the Processing tab shows it. */
+export interface QueueItem {
+  id: number;
+  trackId: string;
+  title: string;
+  artist: string;
+  status: QueueItemStatus;
+  /** While running. */
+  phase: PhaseName | null;
+  /** The Engine, while analysing. */
+  engine: string | null;
+  error: string | null;
+  queuedAt: number;
+  startedAt: number | null;
+  finishedAt: number | null;
+}
+
+export interface QueueSnapshot {
+  summary: QueueSummary;
+  /** How many items match the filter. */
+  total: number;
+  offset: number;
+  items: QueueItem[];
+}
+
+export interface QueueChanged {
+  summary: QueueSummary;
+  /** The changed items, or null when the shown pages should be reloaded. */
+  items: QueueItem[] | null;
+}
+
+/** The queue's summary and the items in `range` of the filtered list. */
+export const analysisSnapshot = (
+  filter: QueueFilter,
+  range: { offset: number; limit: number },
+) => invoke<QueueSnapshot>("analysis_snapshot", { filter, range });
+
+/** Sent at most about ten times a second while the queue changes. */
+export const onAnalysisQueueChanged = (
+  handler: (changed: QueueChanged) => void,
+): Promise<UnlistenFn> =>
+  listen<QueueChanged>("analysis-queue-changed", (e) => handler(e.payload));

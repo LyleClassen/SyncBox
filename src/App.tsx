@@ -1,8 +1,10 @@
 import { AppShell } from "@astryxdesign/core/AppShell";
+import { Badge } from "@astryxdesign/core/Badge";
 import { Banner } from "@astryxdesign/core/Banner";
 import { Button } from "@astryxdesign/core/Button";
 import { Heading } from "@astryxdesign/core/Heading";
 import { ProgressBar } from "@astryxdesign/core/ProgressBar";
+import { Tab, TabList } from "@astryxdesign/core/TabList";
 import { Text } from "@astryxdesign/core/Text";
 import { TextInput } from "@astryxdesign/core/TextInput";
 import { useToast } from "@astryxdesign/core/Toast";
@@ -14,14 +16,20 @@ import {
   useMemo,
   useState,
 } from "react";
-import { analyseTracks } from "./analysis/api";
+import { analyseTracks, type QueueFilter } from "./analysis/api";
+import { badgeCount } from "./analysis/queueView";
+import { useAnalysisQueue } from "./analysis/useAnalysisQueue";
 import { PlayerBar } from "./features/player/PlayerBar";
+import { ProcessingView } from "./features/processing/ProcessingView";
 import { PlaylistSidebar } from "./features/sidebar/PlaylistSidebar";
 import {
   ColumnsMenu,
   useOptionalColumns,
 } from "./features/track-table/ColumnsMenu";
-import { TrackTable } from "./features/track-table/TrackTable";
+import {
+  type RevealRequest,
+  TrackTable,
+} from "./features/track-table/TrackTable";
 import type { PlaylistNode } from "./library/api";
 import { overallProgress, progressLabel } from "./library/syncProgress";
 import {
@@ -43,8 +51,14 @@ function findName(nodes: PlaylistNode[], id: string): string | null {
   return null;
 }
 
+type AppTab = "library" | "processing";
+
 export default function App() {
   const library = useLibrary();
+  const queue = useAnalysisQueue();
+  const [tab, setTab] = useState<AppTab>("library");
+  const [queueFilter, setQueueFilter] = useState<QueueFilter>("all");
+  const [reveal, setReveal] = useState<RevealRequest | null>(null);
   const { sync, selectedId, tree, noteReason } = library;
   const toast = useToast();
   const playback = usePlayback((e) =>
@@ -131,6 +145,20 @@ export default function App() {
     [allRows, deferredFilter],
   );
 
+  // From the Processing tab: show the Track in the Library, in the current
+  // list if it's there, otherwise in All Tracks, with the filter cleared.
+  const { tracks, select } = library;
+  const revealTrack = useCallback(
+    (trackId: string) => {
+      setTab("library");
+      setFilter("");
+      if (!tracks.some((t) => t.id === trackId)) select(ALL_TRACKS_ID);
+      setReveal((prev) => ({ trackId, seq: (prev?.seq ?? 0) + 1 }));
+    },
+    [tracks, select],
+  );
+  const queued = badgeCount(queue.summary);
+
   const listName =
     selectedId === ALL_TRACKS_ID
       ? "All Tracks"
@@ -143,6 +171,29 @@ export default function App() {
       <TopNav
         label="SyncBox"
         heading={<Heading level={1}>SyncBox</Heading>}
+        startContent={
+          <TabList
+            className="sb-tabs"
+            aria-label="Views"
+            value={tab}
+            onChange={(v) => setTab(v as AppTab)}
+          >
+            <Tab value="library" label="Library" />
+            <Tab
+              value="processing"
+              label="Processing"
+              endContent={
+                queued > 0 && (
+                  <Badge
+                    variant="info"
+                    label={new Intl.NumberFormat().format(queued)}
+                    aria-label={`${queued} queued or running`}
+                  />
+                )
+              }
+            />
+          </TabList>
+        }
         endContent={
           <Button
             label="Sync"
@@ -199,15 +250,26 @@ export default function App() {
       banner={banner}
       mobileNav={false}
       sideNav={
-        <PlaylistSidebar
-          tree={tree}
-          selectedId={selectedId}
-          onSelect={library.select}
-          isSyncing={isSyncing}
-        />
+        tab === "library" && (
+          <PlaylistSidebar
+            tree={tree}
+            selectedId={selectedId}
+            onSelect={library.select}
+            isSyncing={isSyncing}
+          />
+        )
       }
     >
-      <div className="sb-main">
+      {tab === "processing" && (
+        <ProcessingView
+          summary={queue.summary}
+          lastChange={queue.lastChange}
+          filter={queueFilter}
+          onFilterChange={setQueueFilter}
+          onReveal={revealTrack}
+        />
+      )}
+      <div className="sb-main" hidden={tab !== "library"}>
         <div className="sb-toolbar">
           <Heading level={2}>{listName}</Heading>
           <div className="sb-toolbar-end">
@@ -237,6 +299,7 @@ export default function App() {
           onAnalyse={analyse}
           listKey={selectedId}
           optionalColumns={optionalColumns.visible}
+          reveal={reveal}
           emptyTitle={
             isFiltered
               ? "No Tracks match the filter"
