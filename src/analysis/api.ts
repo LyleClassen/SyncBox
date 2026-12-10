@@ -120,6 +120,8 @@ export interface QueueItem {
   phase: PhaseName | null;
   /** The Engine, while analysing. */
   engine: string | null;
+  /** The Aspects the Engine is computing, while analysing. */
+  aspects: string[] | null;
   error: string | null;
   queuedAt: number;
   startedAt: number | null;

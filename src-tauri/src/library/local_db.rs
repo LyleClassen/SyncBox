@@ -81,6 +81,7 @@ CREATE TABLE IF NOT EXISTS sb_analysis_queue (
     position    INTEGER,           -- queue order of pending items; set when queued
     phase       TEXT,              -- while running: decoding | analysing | saving
     phase_engine TEXT,             -- the Engine, while analysing
+    phase_aspects TEXT,            -- JSON list of the Aspects it is computing, while analysing
     engines     TEXT,              -- JSON list of Engine ids, from Settings when queued; NULL = every Engine
     aspects     TEXT,              -- JSON list of Aspects, likewise; NULL = every Aspect
     error       TEXT,
@@ -151,6 +152,7 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     add_column(conn, "rb_track", "anlz_path", "TEXT")?;
     add_column(conn, "sb_analysis_queue", "phase", "TEXT")?;
     add_column(conn, "sb_analysis_queue", "phase_engine", "TEXT")?;
+    add_column(conn, "sb_analysis_queue", "phase_aspects", "TEXT")?;
     add_column(conn, "sb_analysis_queue", "engines", "TEXT")?;
     add_column(conn, "sb_analysis_queue", "aspects", "TEXT")?;
     add_column(conn, "sb_analysis_queue", "position", "INTEGER")?;
@@ -861,7 +863,7 @@ fn from_json<T: serde::de::DeserializeOwned>(s: Option<String>) -> Option<T> {
 pub fn reset_running_analysis(conn: &Connection) -> rusqlite::Result<usize> {
     conn.execute(
         "UPDATE sb_analysis_queue
-         SET status = 'pending', started_at = NULL, phase = NULL, phase_engine = NULL
+         SET status = 'pending', started_at = NULL, phase = NULL, phase_engine = NULL, phase_aspects = NULL
          WHERE status = 'running'",
         [],
     )
@@ -928,7 +930,7 @@ pub fn retry_failed_analysis(conn: &mut Connection) -> rusqlite::Result<usize> {
         let mut retry = tx.prepare(
             "UPDATE sb_analysis_queue
              SET status = 'pending', error = NULL, started_at = NULL, finished_at = NULL,
-                 phase = NULL, phase_engine = NULL, position = ?2
+                 phase = NULL, phase_engine = NULL, phase_aspects = NULL, position = ?2
              WHERE id = ?1",
         )?;
         for id in &ids {
@@ -1024,8 +1026,8 @@ pub fn set_analysis_phase(
     phase: &crate::analysis::Phase,
 ) -> rusqlite::Result<()> {
     conn.execute(
-        "UPDATE sb_analysis_queue SET phase = ?2, phase_engine = ?3 WHERE id = ?1",
-        params![item_id, phase.as_str(), phase.engine()],
+        "UPDATE sb_analysis_queue SET phase = ?2, phase_engine = ?3, phase_aspects = ?4 WHERE id = ?1",
+        params![item_id, phase.as_str(), phase.engine(), phase.aspects().map(to_json)],
     )?;
     Ok(())
 }
@@ -1122,7 +1124,7 @@ pub fn finish_analysis(conn: &mut Connection, item: &FinishedItem) -> rusqlite::
     }
     tx.execute(
         "UPDATE sb_analysis_queue
-         SET status = ?2, error = ?3, finished_at = ?4, phase = NULL, phase_engine = NULL
+         SET status = ?2, error = ?3, finished_at = ?4, phase = NULL, phase_engine = NULL, phase_aspects = NULL
          WHERE id = ?1",
         params![item.item_id, item.status, item.error, item.now],
     )?;
@@ -1313,6 +1315,8 @@ pub struct QueueItemRow {
     pub phase: Option<String>,
     /// The Engine, while analysing.
     pub engine: Option<String>,
+    /// The Aspects the Engine is computing, while analysing.
+    pub aspects: Option<Vec<Aspect>>,
     pub error: Option<String>,
     pub queued_at: i64,
     pub started_at: Option<i64>,
@@ -1322,7 +1326,8 @@ pub struct QueueItemRow {
 const QUEUE_ITEM_SELECT: &str = "
     SELECT q.id, q.track_id, t.title, a.name,
            CASE q.status WHEN 'pending' THEN 'queued' ELSE q.status END,
-           q.phase, q.phase_engine, q.error, q.queued_at, q.started_at, q.finished_at
+           q.phase, q.phase_engine, q.error, q.queued_at, q.started_at, q.finished_at,
+           q.phase_aspects
     FROM sb_analysis_queue q
     LEFT JOIN rb_track t ON t.id = q.track_id
     LEFT JOIN rb_artist a ON a.id = t.artist_id";
@@ -1336,6 +1341,7 @@ fn queue_item_row(r: &rusqlite::Row) -> rusqlite::Result<QueueItemRow> {
         status: r.get(4)?,
         phase: r.get(5)?,
         engine: r.get(6)?,
+        aspects: from_json(r.get(11)?),
         error: r.get(7)?,
         queued_at: r.get(8)?,
         started_at: r.get(9)?,
@@ -1827,21 +1833,25 @@ mod tests {
         init(&conn).unwrap();
         let phase = crate::analysis::Phase::Analysing {
             engine: "oximedia".into(),
+            aspects: vec![Aspect::Bpm],
         };
         set_analysis_phase(&conn, 1, &phase).unwrap();
-        let stored: (String, String) = conn
+        let stored: (String, String, String) = conn
             .query_row(
-                "SELECT phase, phase_engine FROM sb_analysis_queue WHERE id = 1",
+                "SELECT phase, phase_engine, phase_aspects FROM sb_analysis_queue WHERE id = 1",
                 [],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .unwrap();
-        assert_eq!(stored, ("analysing".into(), "oximedia".into()));
+        assert_eq!(
+            stored,
+            ("analysing".into(), "oximedia".into(), r#"["bpm"]"#.into())
+        );
         reset_running_analysis(&conn).unwrap();
         assert_eq!(
             count(
                 &conn,
-                "SELECT COUNT(*) FROM sb_analysis_queue WHERE phase IS NULL AND phase_engine IS NULL"
+                "SELECT COUNT(*) FROM sb_analysis_queue WHERE phase IS NULL AND phase_engine IS NULL AND phase_aspects IS NULL"
             ),
             1
         );
@@ -2091,7 +2101,8 @@ mod tests {
                  (3, 't3', 'done', NULL, NULL, NULL, 100, 120, 140),
                  (4, 't4', 'running', 'analysing', 'oximedia', NULL, 100, 140, NULL),
                  (5, 't5', 'pending', NULL, NULL, NULL, 100, NULL, NULL),
-                 (6, 't6', 'pending', NULL, NULL, NULL, 100, NULL, NULL);",
+                 (6, 't6', 'pending', NULL, NULL, NULL, 100, NULL, NULL);
+             UPDATE sb_analysis_queue SET phase_aspects = '[\"bpm\",\"key\"]' WHERE id = 4;",
         )
         .unwrap();
         conn
@@ -2319,6 +2330,8 @@ mod tests {
                 Some(140)
             )
         );
+        assert_eq!(running.aspects, Some(vec![Aspect::Bpm, Aspect::Key]));
+        assert_eq!(items[1].aspects, None);
         assert_eq!(items[4].error.as_deref(), Some("Could not decode"));
     }
 

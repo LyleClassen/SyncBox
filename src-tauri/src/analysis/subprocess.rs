@@ -359,15 +359,12 @@ mod tests {
                 _ => None,
             })
             .collect();
-        assert_eq!(
-            phases,
-            [
-                &Phase::Decoding,
-                &Phase::Analysing {
-                    engine: "oximedia".into()
-                }
-            ]
+        assert_eq!(phases[0], &Phase::Decoding);
+        assert!(
+            phases[1..].iter().all(|p| p.engine() == Some("oximedia")),
+            "{phases:?}"
         );
+        assert_eq!(phases[1].aspects().map(<[_]>::len), Some(6), "{phases:?}");
         let Some(WorkerMessage::Done {
             outcome: Outcome::Ran { runs, .. },
         }) = msgs.last()

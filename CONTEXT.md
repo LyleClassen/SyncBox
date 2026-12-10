@@ -71,7 +71,7 @@ One Track's entry in the Analysis Queue: pending (shown as queued), running, don
 _Avoid_: Job, task
 
 **Phase**:
-The stage a running Queue Item is in: checking the file, decoding, analysing with an Engine, or saving. Not the same thing as the phases of a Sync.
+The stage a running Queue Item is in: checking the file, decoding, analysing with an Engine (naming the Aspects it is computing at that moment), or saving. Not the same thing as the phases of a Sync.
 _Avoid_: Step, stage
 
 **Analysis Worker**:

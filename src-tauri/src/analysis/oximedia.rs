@@ -82,7 +82,14 @@ impl Engine for Oximedia {
     }
 
     /// Passes the sample rate straight through: the crate works at any rate.
-    fn analyse(&self, input: Input, aspects: &[Aspect]) -> Result<Vec<AspectResult>, EngineError> {
+    /// Steps: the MIR Aspects together (one pass computes them all), then
+    /// each of the others.
+    fn analyse(
+        &self,
+        input: Input,
+        aspects: &[Aspect],
+        step: &mut dyn FnMut(&[Aspect]),
+    ) -> Result<Vec<AspectResult>, EngineError> {
         let wanted: Vec<Aspect> = ASPECTS
             .into_iter()
             .filter(|a| aspects.contains(a))
@@ -109,6 +116,7 @@ impl Engine for Oximedia {
             // neighbouring samples are, and halves it if it thinks so. An
             // odd-length buffer is always taken as mono, so drop the last
             // sample.
+            step(&mir);
             let odd = if pcm.len().is_multiple_of(2) {
                 &pcm[..pcm.len().saturating_sub(1)]
             } else {
@@ -130,6 +138,9 @@ impl Engine for Oximedia {
             });
         };
         for aspect in wanted {
+            if !MIR_ASPECTS.contains(&aspect) {
+                step(&[aspect]);
+            }
             match aspect {
                 Aspect::Bpm => {
                     if let Some(t) = result.as_ref().and_then(|r| r.tempo.as_ref()) {
@@ -282,7 +293,7 @@ mod tests {
     #[test]
     fn click_track_at_120_bpm() {
         let results = OXIMEDIA
-            .analyse(input(&click_track(30)), &[Aspect::Bpm])
+            .analyse(input(&click_track(30)), &[Aspect::Bpm], &mut |_| {})
             .unwrap();
         let [r] = results.as_slice() else {
             panic!("{results:?}")
@@ -296,7 +307,7 @@ mod tests {
     #[test]
     fn a_minor_is_8a() {
         let results = OXIMEDIA
-            .analyse(input(&a_minor(20)), &[Aspect::Key])
+            .analyse(input(&a_minor(20)), &[Aspect::Key], &mut |_| {})
             .unwrap();
         let [r] = results.as_slice() else {
             panic!("{results:?}")
@@ -308,7 +319,7 @@ mod tests {
     #[test]
     fn only_requested_aspects_come_back() {
         let results = OXIMEDIA
-            .analyse(input(&click_track(10)), &[Aspect::Bpm])
+            .analyse(input(&click_track(10)), &[Aspect::Bpm], &mut |_| {})
             .unwrap();
         assert_eq!(
             results.iter().map(|r| r.aspect).collect::<Vec<_>>(),
@@ -316,7 +327,7 @@ mod tests {
         );
         assert!(
             OXIMEDIA
-                .analyse(input(&click_track(10)), &[])
+                .analyse(input(&click_track(10)), &[], &mut |_| {})
                 .unwrap()
                 .is_empty()
         );
@@ -325,7 +336,8 @@ mod tests {
             OXIMEDIA
                 .analyse(
                     input(&click_track(10)),
-                    &[Aspect::Bitrate, Aspect::Danceability]
+                    &[Aspect::Bitrate, Aspect::Danceability],
+                    &mut |_| {},
                 )
                 .unwrap()
                 .is_empty()
@@ -353,8 +365,12 @@ mod tests {
     #[test]
     fn energy_loudness_and_dynamics_of_a_sine() {
         let levels = [Aspect::Energy, Aspect::Loudness, Aspect::Dynamics];
-        let loud = OXIMEDIA.analyse(input(&sine(1.0, 5)), &levels).unwrap();
-        let quiet = OXIMEDIA.analyse(input(&sine(0.1, 5)), &levels).unwrap();
+        let loud = OXIMEDIA
+            .analyse(input(&sine(1.0, 5)), &levels, &mut |_| {})
+            .unwrap();
+        let quiet = OXIMEDIA
+            .analyse(input(&sine(0.1, 5)), &levels, &mut |_| {})
+            .unwrap();
         assert_eq!(loud.len(), 3, "{loud:?}");
 
         // A full-scale sine's RMS is 1/√2: -3 dBFS, energy 0.95.
@@ -377,7 +393,11 @@ mod tests {
     fn silence_is_the_floor() {
         let silence = vec![0.0; RATE as usize * 3];
         let results = OXIMEDIA
-            .analyse(input(&silence), &[Aspect::Energy, Aspect::Loudness])
+            .analyse(
+                input(&silence),
+                &[Aspect::Energy, Aspect::Loudness],
+                &mut |_| {},
+            )
             .unwrap();
         assert_eq!(number(&results, Aspect::Energy), 0.0);
         assert_eq!(number(&results, Aspect::Loudness), FLOOR_DB);
@@ -386,7 +406,7 @@ mod tests {
     #[test]
     fn genre_is_a_label_with_a_confidence() {
         let results = OXIMEDIA
-            .analyse(input(&click_track(15)), &[Aspect::Genre])
+            .analyse(input(&click_track(15)), &[Aspect::Genre], &mut |_| {})
             .unwrap();
         let [r] = results.as_slice() else {
             panic!("{results:?}")
@@ -397,6 +417,26 @@ mod tests {
         assert!(!label.is_empty());
         let confidence = r.confidence.expect("genre has a confidence");
         assert!((0.0..=1.0).contains(&confidence), "{confidence}");
+    }
+
+    #[test]
+    fn steps_are_the_mir_pass_then_each_level() {
+        let mut steps = Vec::new();
+        OXIMEDIA
+            .analyse(input(&click_track(5)), &ASPECTS, &mut |s| {
+                steps.push(s.to_vec())
+            })
+            .unwrap();
+        use Aspect::*;
+        assert_eq!(
+            steps,
+            [
+                vec![Bpm, Key, Genre],
+                vec![Energy],
+                vec![Loudness],
+                vec![Dynamics]
+            ]
+        );
     }
 
     #[test]

@@ -109,7 +109,13 @@ impl AspectValue {
 #[serde(tag = "phase", rename_all = "camelCase")]
 pub enum Phase {
     Decoding,
-    Analysing { engine: String },
+    /// `aspects` are the ones the Engine is computing now: all it was asked
+    /// for, or fewer when it reports its steps.
+    Analysing {
+        engine: String,
+        #[serde(default)]
+        aspects: Vec<Aspect>,
+    },
     Saving,
 }
 
@@ -126,7 +132,15 @@ impl Phase {
     /// The Engine, for `Analysing`.
     pub fn engine(&self) -> Option<&str> {
         match self {
-            Self::Analysing { engine } => Some(engine),
+            Self::Analysing { engine, .. } => Some(engine),
+            _ => None,
+        }
+    }
+
+    /// The Aspects being computed, for `Analysing`.
+    pub fn aspects(&self) -> Option<&[Aspect]> {
+        match self {
+            Self::Analysing { aspects, .. } => Some(aspects),
             _ => None,
         }
     }
