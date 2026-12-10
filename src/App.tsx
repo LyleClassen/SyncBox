@@ -16,7 +16,12 @@ import {
   useMemo,
   useState,
 } from "react";
-import { analyseTracks, type QueueFilter } from "./analysis/api";
+import {
+  analysisEnqueue,
+  type EnqueueTarget,
+  type QueueFilter,
+} from "./analysis/api";
+import { enqueuedMessage } from "./analysis/enqueued";
 import { badgeCount } from "./analysis/queueView";
 import { useAnalysisQueue } from "./analysis/useAnalysisQueue";
 import { useAnalysisSettings } from "./analysis/useAnalysisSettings";
@@ -125,16 +130,9 @@ export default function App() {
     [load, noteReason, toast],
   );
   const analyse = useCallback(
-    async (trackIds: string[]) => {
+    async (target: EnqueueTarget, force: boolean) => {
       try {
-        const { queued, already } = await analyseTracks(trackIds);
-        const tracks = (n: number) => (n === 1 ? "1 Track" : `${n} Tracks`);
-        const body =
-          queued === 0
-            ? `${tracks(already)} already queued for analysis`
-            : already === 0
-              ? `Queued ${tracks(queued)} for analysis`
-              : `Queued ${tracks(queued)} for analysis; ${tracks(already)} already queued`;
+        const body = enqueuedMessage(await analysisEnqueue(target, force));
         toast({ type: "info", uniqueID: "analysis-queued", body });
       } catch (e) {
         toast({
@@ -145,6 +143,15 @@ export default function App() {
       }
     },
     [toast],
+  );
+  const analyseTracks = useCallback(
+    (trackIds: string[], force: boolean) =>
+      analyse({ kind: "tracks", trackIds }, force),
+    [analyse],
+  );
+  const analysePlaylist = useCallback(
+    () => analyse({ kind: "playlist", playlistId: selectedId }, false),
+    [analyse, selectedId],
   );
 
   const rows = useMemo(
@@ -264,6 +271,8 @@ export default function App() {
             selectedId={selectedId}
             onSelect={library.select}
             isSyncing={isSyncing}
+            onAnalyse={analyse}
+            analyseDisabledReason={analysisSettings.blockedReason}
           />
         )
       }
@@ -313,7 +322,10 @@ export default function App() {
           rows={rows}
           isLoading={library.isLoadingTracks}
           onLoad={loadTrack}
-          onAnalyse={analyse}
+          onAnalyse={analyseTracks}
+          onAnalysePlaylist={
+            selectedId === ALL_TRACKS_ID ? undefined : analysePlaylist
+          }
           analyseDisabledReason={analysisSettings.blockedReason}
           listKey={selectedId}
           optionalColumns={optionalColumns.visible}

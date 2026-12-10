@@ -6,9 +6,17 @@ import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 export interface Enqueued {
   /** Newly queued. */
   queued: number;
+  /** Left out: every result they need is stored at the current Engine version. */
+  skipped: number;
   /** Already queued or running, so left alone. */
   already: number;
 }
+
+/** What to queue for analysis. */
+export type EnqueueTarget =
+  | { kind: "tracks"; trackIds: string[] }
+  | { kind: "playlist"; playlistId: string }
+  | { kind: "all" };
 
 /** One stored Analysis Result: one Engine's value of one Aspect. */
 export interface AnalysisResult {
@@ -25,8 +33,12 @@ export interface ItemFinished {
   status: "done" | "failed";
 }
 
-export const analyseTracks = (trackIds: string[]) =>
-  invoke<Enqueued>("analyse_tracks", { trackIds });
+/**
+ * Queues a target's Tracks. Stored results at the current Engine version are
+ * skipped unless `force` is set. Resolves as soon as the items are stored.
+ */
+export const analysisEnqueue = (target: EnqueueTarget, force = false) =>
+  invoke<Enqueued>("analysis_enqueue", { target, force });
 
 export const getAnalysisResults = (trackIds: string[]) =>
   invoke<AnalysisResult[]>("get_analysis_results", { trackIds });
