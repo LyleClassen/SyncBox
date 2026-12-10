@@ -53,6 +53,16 @@ pub enum Outcome {
     },
 }
 
+/// The `kind` of a killed worker's [`Outcome::Failed`].
+pub const KILLED_KIND: &str = "killed";
+
+impl Outcome {
+    /// Whether the worker was killed rather than finishing.
+    pub fn was_killed(&self) -> bool {
+        matches!(self, Self::Failed { kind, .. } if kind == KILLED_KIND)
+    }
+}
+
 fn ms(since: Instant) -> u64 {
     since.elapsed().as_millis() as u64
 }

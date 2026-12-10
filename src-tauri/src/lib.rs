@@ -10,7 +10,6 @@ use tauri::{Emitter, Manager};
 
 use analysis::events::{QUEUE_CHANGED_EVENT, Throttle, queue_changed};
 use analysis::queue::ITEM_FINISHED_EVENT;
-use analysis::settings;
 use analysis::subprocess::ProcessSpawner;
 use analysis::{AnalysisQueue, commands as analyse};
 use library::{Library, commands, local_db};
@@ -33,8 +32,7 @@ pub fn run() {
                 let handle = handle.clone();
                 move |changes| {
                     let conn = db.lock().unwrap_or_else(|e| e.into_inner());
-                    let parallelism = settings::parallelism(&conn) as i64;
-                    match queue_changed(&conn, &changes, parallelism) {
+                    match queue_changed(&conn, &changes) {
                         Ok(event) => {
                             drop(conn);
                             let _ = handle.emit(QUEUE_CHANGED_EVENT, event);
@@ -53,12 +51,11 @@ pub fn run() {
                 move |change| throttle.notify(change),
             );
             app.manage(library);
-            // Pick up the queue left by the last run. Off the main thread,
-            // because starting the queue checks a Track's file.
+            // Pick up the queue left by the last run, paused.
             std::thread::spawn({
                 let queue = queue.clone();
                 move || {
-                    if let Err(e) = queue.resume() {
+                    if let Err(e) = queue.restore() {
                         log::warn!("Could not resume the Analysis Queue: {e}");
                     }
                 }
@@ -89,6 +86,7 @@ pub fn run() {
             analyse::analysis_settings_get,
             analyse::analysis_settings_set,
             analyse::analysis_engines,
+            analyse::analysis_control,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

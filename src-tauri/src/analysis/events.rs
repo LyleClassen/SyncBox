@@ -15,6 +15,7 @@ use std::time::Duration;
 use rusqlite::Connection;
 use serde::Serialize;
 
+use super::settings;
 use crate::library::local_db::{self, QueueItemRow, QueueSummary};
 
 pub const QUEUE_CHANGED_EVENT: &str = "analysis-queue-changed";
@@ -27,8 +28,10 @@ pub const MAX_EVENT_ITEMS: usize = 100;
 pub enum QueueChange {
     /// These Queue Items changed.
     Items(Vec<i64>),
-    /// Items were added or removed: anything may have moved.
+    /// Items were added, removed or reordered: anything may have moved.
     All,
+    /// Only the summary changed (the queue was paused or resumed).
+    Summary,
 }
 
 /// The changes gathered since the last flush.
@@ -36,6 +39,7 @@ pub enum QueueChange {
 pub struct Changes {
     pub items: BTreeSet<i64>,
     pub all: bool,
+    pub summary: bool,
 }
 
 impl Changes {
@@ -43,11 +47,12 @@ impl Changes {
         match change {
             QueueChange::Items(ids) => self.items.extend(ids),
             QueueChange::All => self.all = true,
+            QueueChange::Summary => self.summary = true,
         }
     }
 
     fn is_empty(&self) -> bool {
-        !self.all && self.items.is_empty()
+        !self.all && !self.summary && self.items.is_empty()
     }
 }
 
@@ -60,12 +65,17 @@ pub struct QueueChanged {
     pub items: Option<Vec<QueueItemRow>>,
 }
 
+/// The queue's summary, with the stored Parallelism and pause.
+pub fn summary(conn: &Connection) -> rusqlite::Result<QueueSummary> {
+    local_db::analysis_summary(
+        conn,
+        settings::parallelism(conn) as i64,
+        settings::paused(conn),
+    )
+}
+
 /// Reads what to send for `changes`.
-pub fn queue_changed(
-    conn: &Connection,
-    changes: &Changes,
-    parallelism: i64,
-) -> rusqlite::Result<QueueChanged> {
+pub fn queue_changed(conn: &Connection, changes: &Changes) -> rusqlite::Result<QueueChanged> {
     let items = if changes.all || changes.items.len() > MAX_EVENT_ITEMS {
         None
     } else {
@@ -73,7 +83,7 @@ pub fn queue_changed(
         Some(local_db::analysis_items_by_id(conn, &ids)?)
     };
     Ok(QueueChanged {
-        summary: local_db::analysis_summary(conn, parallelism)?,
+        summary: summary(conn)?,
         items,
     })
 }
@@ -194,22 +204,32 @@ mod tests {
         .unwrap();
         let some = Changes {
             items: BTreeSet::from([7]),
-            all: false,
+            ..Default::default()
         };
-        let event = queue_changed(&conn, &some, 1).unwrap();
+        let event = queue_changed(&conn, &some).unwrap();
         assert_eq!(event.summary.queued, 1);
         let items = event.items.unwrap();
         assert_eq!((items.len(), items[0].status.as_str()), (1, "queued"));
 
         let many = Changes {
             items: (0..=MAX_EVENT_ITEMS as i64).collect(),
-            all: false,
+            ..Default::default()
         };
-        assert_eq!(queue_changed(&conn, &many, 1).unwrap().items, None);
+        assert_eq!(queue_changed(&conn, &many).unwrap().items, None);
         let all = Changes {
             items: BTreeSet::from([7]),
             all: true,
+            ..Default::default()
         };
-        assert_eq!(queue_changed(&conn, &all, 1).unwrap().items, None);
+        assert_eq!(queue_changed(&conn, &all).unwrap().items, None);
+        let summary_only = Changes {
+            summary: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            queue_changed(&conn, &summary_only).unwrap().items,
+            Some(vec![]),
+            "a summary-only change keeps the loaded pages"
+        );
     }
 }

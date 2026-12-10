@@ -17,8 +17,10 @@ import {
   useState,
 } from "react";
 import {
+  analysisControl,
   analysisEnqueue,
   type EnqueueTarget,
+  type QueueAction,
   type QueueFilter,
 } from "./analysis/api";
 import { enqueuedMessage } from "./analysis/enqueued";
@@ -141,6 +143,18 @@ export default function App() {
           body: `Could not queue analysis. ${String(e)}`,
         });
       }
+    },
+    [toast],
+  );
+  const controlQueue = useCallback(
+    (action: QueueAction) => {
+      analysisControl(action).catch((e) =>
+        toast({
+          type: "error",
+          uniqueID: "analysis-control",
+          body: `Could not change the Analysis Queue. ${String(e)}`,
+        }),
+      );
     },
     [toast],
   );
@@ -284,6 +298,7 @@ export default function App() {
           filter={queueFilter}
           onFilterChange={setQueueFilter}
           onReveal={revealTrack}
+          onControl={controlQueue}
         />
       )}
       {tab === "settings" && (

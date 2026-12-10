@@ -127,9 +127,10 @@ pub fn worker_failed(error: &str) -> Outcome {
     }
 }
 
-fn killed() -> Outcome {
+/// The [`Outcome`] of a worker that was killed.
+pub fn killed() -> Outcome {
     Outcome::Failed {
-        kind: "killed".into(),
+        kind: super::worker::KILLED_KIND.into(),
         error: "The analysis was killed.".into(),
         decode_ms: None,
         total_ms: 0,

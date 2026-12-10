@@ -12,6 +12,9 @@ use crate::library::local_db::{read_setting, write_setting};
 pub const ENGINES_KEY: &str = "analysis.engines";
 pub const ASPECTS_KEY: &str = "analysis.aspects";
 pub const PARALLELISM_KEY: &str = "analysis.parallelism";
+/// Whether the Analysis Queue is paused. Not a Setting the user picks, but
+/// kept here so a restart can come back paused.
+pub const PAUSED_KEY: &str = "analysis.paused";
 
 /// Parallelism until the user picks one (no more than the cores).
 pub const DEFAULT_PARALLELISM: usize = 2;
@@ -120,6 +123,18 @@ pub fn parallelism(conn: &Connection) -> usize {
     AnalysisSettings::read(conn, cores())
         .map(|s| s.parallelism)
         .unwrap_or_else(|_| DEFAULT_PARALLELISM.min(cores()))
+}
+
+/// Whether the Analysis Queue is paused. Unreadable counts as not paused.
+pub fn paused(conn: &Connection) -> bool {
+    read_setting(conn, PAUSED_KEY)
+        .ok()
+        .flatten()
+        .is_some_and(|s| s == "true")
+}
+
+pub fn set_paused(conn: &Connection, paused: bool) -> rusqlite::Result<()> {
+    write_setting(conn, PAUSED_KEY, &to_json(&paused))
 }
 
 fn to_json(v: &impl Serialize) -> String {

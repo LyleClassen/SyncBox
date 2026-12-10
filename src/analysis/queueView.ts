@@ -2,10 +2,12 @@
 // counts, progress and time remaining from a QueueSummary, and keeping a
 // loaded page of Queue Items current as change events arrive.
 import type {
+  QueueAction,
   QueueChanged,
   QueueFilter,
   QueueItem,
   QueueItemStatus,
+  QueueRunState,
   QueueSummary,
 } from "./api";
 
@@ -14,16 +16,99 @@ export const STATUS_LABELS: Record<QueueItemStatus, string> = {
   queued: "Queued",
   done: "Done",
   failed: "Failed",
+  canceled: "Canceled",
+  killed: "Killed",
+};
+
+export const FILTER_LABELS: Record<QueueFilter, string> = {
+  all: "All",
+  running: STATUS_LABELS.running,
+  queued: STATUS_LABELS.queued,
+  done: STATUS_LABELS.done,
+  failed: STATUS_LABELS.failed,
+  stopped: "Stopped",
 };
 
 /** The status filter's choices, in the order the tab shows them. */
-export const FILTERS: { value: QueueFilter; label: string }[] = [
-  { value: "all", label: "All" },
-  { value: "running", label: STATUS_LABELS.running },
-  { value: "queued", label: STATUS_LABELS.queued },
-  { value: "done", label: STATUS_LABELS.done },
-  { value: "failed", label: STATUS_LABELS.failed },
-];
+export const FILTERS: { value: QueueFilter; label: string }[] = (
+  ["all", "running", "queued", "done", "failed", "stopped"] as const
+).map((value) => ({ value, label: FILTER_LABELS[value] }));
+
+export const RUN_STATE_LABELS: Record<QueueRunState, string> = {
+  running: "Running",
+  paused: "Paused",
+  idle: "Idle",
+};
+
+/** Clear queue asks first when more items than this are queued. */
+export const CLEAR_QUEUE_CONFIRM_ABOVE = 20;
+
+/** Which queue-wide controls make sense now. */
+export interface QueueControls {
+  pause: boolean;
+  resume: boolean;
+  stop: boolean;
+  kill: boolean;
+  clearFinished: boolean;
+  clearQueue: boolean;
+  retryFailed: boolean;
+}
+
+export function queueControls(s: QueueSummary | null): QueueControls {
+  if (!s) {
+    return {
+      pause: false,
+      resume: false,
+      stop: false,
+      kill: false,
+      clearFinished: false,
+      clearQueue: false,
+      retryFailed: false,
+    };
+  }
+  return {
+    pause: s.state === "running",
+    resume: s.state === "paused",
+    stop: s.queued > 0,
+    kill: s.running + s.queued > 0,
+    clearFinished: s.done + s.failed + s.canceled + s.killed > 0,
+    clearQueue: s.queued > 0,
+    retryFailed: s.failed > 0,
+  };
+}
+
+/** A control for one Queue Item, as its menu offers it. */
+export interface ItemAction {
+  label: string;
+  action: QueueAction;
+}
+
+/**
+ * What can be done to one item: a running item can be killed; a queued one
+ * moved or removed. Finished items have none.
+ */
+export function itemActions(item: QueueItem): ItemAction[] {
+  const itemId = item.id;
+  switch (item.status) {
+    case "running":
+      return [{ label: "Kill", action: { kind: "killItem", itemId } }];
+    case "queued":
+      return [
+        {
+          label: "Move to front",
+          action: { kind: "moveItem", itemId, to: "front" },
+        },
+        { label: "Move up", action: { kind: "moveItem", itemId, to: "up" } },
+        {
+          label: "Move down",
+          action: { kind: "moveItem", itemId, to: "down" },
+        },
+        { label: "Remove", action: { kind: "removeItem", itemId } },
+      ];
+    default:
+      return [];
+  }
+}
 
 /** What a Queue Item is doing, in words: its Phase while it runs. */
 export function phaseLabel(
@@ -46,22 +131,33 @@ export function phaseLabel(
 export const badgeCount = (s: QueueSummary | null): number =>
   s ? s.running + s.queued : 0;
 
-/** Counts for the summary header, in the order shown. */
+/** Counts for the summary header, in the order shown. Stopped items are
+ * shown only when there are some. */
 export function summaryCounts(
   s: QueueSummary,
-): { status: QueueItemStatus; label: string; count: number }[] {
-  return (["running", "queued", "done", "failed"] as const).map((status) => ({
-    status,
-    label: STATUS_LABELS[status],
-    count: s[status],
-  }));
+): { status: QueueFilter; label: string; count: number }[] {
+  const counts = (["running", "queued", "done", "failed"] as const).map(
+    (status) => ({ status, label: FILTER_LABELS[status], count: s[status] }),
+  );
+  const stopped = filterTotal(s, "stopped");
+  return stopped > 0
+    ? [
+        ...counts,
+        { status: "stopped", label: FILTER_LABELS.stopped, count: stopped },
+      ]
+    : counts;
 }
 
 /** How many items `filter` lists, as the filter's choices show. */
 export function filterTotal(s: QueueSummary, filter: QueueFilter): number {
-  return filter === "all"
-    ? s.running + s.queued + s.done + s.failed
-    : s[filter];
+  switch (filter) {
+    case "all":
+      return s.running + s.queued + s.done + s.failed + s.canceled + s.killed;
+    case "stopped":
+      return s.canceled + s.killed;
+    default:
+      return s[filter];
+  }
 }
 
 /** How far through the current batch the queue is, 0-1. */
@@ -126,7 +222,9 @@ export function needsReload(
     prev.running !== next.running ||
     prev.queued !== next.queued ||
     prev.done !== next.done ||
-    prev.failed !== next.failed
+    prev.failed !== next.failed ||
+    prev.canceled !== next.canceled ||
+    prev.killed !== next.killed
   );
 }
 
