@@ -67,7 +67,7 @@ The stored list of Tracks waiting to be analysed, or being analysed now.
 _Avoid_: Job list, task queue
 
 **Queue Item**:
-One Track's entry in the Analysis Queue: pending, running, done or failed.
+One Track's entry in the Analysis Queue: pending (shown as queued), running, done, failed, canceled (by Stop, before it ran) or killed (its Analysis Worker was terminated; nothing is written for it).
 _Avoid_: Job, task
 
 **Phase**:

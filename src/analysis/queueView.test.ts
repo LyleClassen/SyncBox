@@ -6,11 +6,13 @@ import {
   FILTERS,
   filterTotal,
   formatDuration,
+  itemActions,
   itemElapsedMs,
   needsReload,
   overallProgress,
   patchPage,
   phaseLabel,
+  queueControls,
   summaryCounts,
   timeRemainingMs,
 } from "./queueView";
@@ -21,6 +23,9 @@ function summary(overrides: Partial<QueueSummary> = {}): QueueSummary {
     queued: 3,
     done: 5,
     failed: 2,
+    canceled: 0,
+    killed: 0,
+    state: "running",
     batchFinished: 4,
     batchTotal: 8,
     recentMs: [],
@@ -77,18 +82,100 @@ describe("summary counts", () => {
       summaryCounts(summary()).map((c) => `${c.label} ${c.count}`),
     ).toEqual(["Running 1", "Queued 3", "Done 5", "Failed 2"]);
   });
+
+  test("adds canceled and killed items as stopped when there are some", () => {
+    expect(
+      summaryCounts(summary({ canceled: 2, killed: 1 })).map(
+        (c) => `${c.label} ${c.count}`,
+      ),
+    ).toEqual(["Running 1", "Queued 3", "Done 5", "Failed 2", "Stopped 3"]);
+  });
 });
 
 describe("status filtering", () => {
   test("each filter counts the items it lists", () => {
-    const s = summary();
+    const s = summary({ canceled: 2, killed: 1 });
     expect(FILTERS.map((f) => [f.value, filterTotal(s, f.value)])).toEqual([
-      ["all", 11],
+      ["all", 14],
       ["running", 1],
       ["queued", 3],
       ["done", 5],
       ["failed", 2],
+      ["stopped", 3],
     ]);
+  });
+});
+
+describe("queue controls", () => {
+  test("a running queue can be paused, stopped and killed", () => {
+    const c = queueControls(summary());
+    expect([c.pause, c.resume, c.stop, c.kill]).toEqual([
+      true,
+      false,
+      true,
+      true,
+    ]);
+  });
+
+  test("a paused queue can be resumed", () => {
+    const c = queueControls(summary({ state: "paused" }));
+    expect([c.pause, c.resume]).toEqual([false, true]);
+  });
+
+  test("an idle queue offers only clearing and retrying", () => {
+    const idle = summary({ running: 0, queued: 0, state: "idle" });
+    expect(queueControls(idle)).toEqual({
+      pause: false,
+      resume: false,
+      stop: false,
+      kill: false,
+      clearFinished: true,
+      clearQueue: false,
+      retryFailed: true,
+    });
+    const empty = summary({
+      running: 0,
+      queued: 0,
+      done: 0,
+      failed: 0,
+      state: "idle",
+    });
+    expect(Object.values(queueControls(empty)).some(Boolean)).toBeFalse();
+  });
+
+  test("stopped items alone can be cleared", () => {
+    const s = summary({ done: 0, failed: 0, killed: 1 });
+    expect(queueControls(s).clearFinished).toBeTrue();
+    expect(queueControls(s).retryFailed).toBeFalse();
+  });
+
+  test("nothing is offered before the summary loads", () => {
+    expect(Object.values(queueControls(null)).some(Boolean)).toBeFalse();
+  });
+});
+
+describe("itemActions", () => {
+  test("a running item can be killed", () => {
+    expect(itemActions(item({ id: 4, status: "running" }))).toEqual([
+      { label: "Kill", action: { kind: "killItem", itemId: 4 } },
+    ]);
+  });
+
+  test("a queued item can be moved or removed", () => {
+    expect(
+      itemActions(item({ id: 4 })).map((a) => [a.label, a.action]),
+    ).toEqual([
+      ["Move to front", { kind: "moveItem", itemId: 4, to: "front" }],
+      ["Move up", { kind: "moveItem", itemId: 4, to: "up" }],
+      ["Move down", { kind: "moveItem", itemId: 4, to: "down" }],
+      ["Remove", { kind: "removeItem", itemId: 4 }],
+    ]);
+  });
+
+  test("a finished item has none", () => {
+    for (const status of ["done", "failed", "canceled", "killed"] as const) {
+      expect(itemActions(item({ status }))).toEqual([]);
+    }
   });
 });
 
@@ -179,5 +266,12 @@ describe("keeping loaded pages current", () => {
     expect(needsReload(summary(), { summary: summary(), items: null })).toBe(
       true,
     );
+    const killed = summary({ running: 0, killed: 1 });
+    expect(needsReload(summary(), { summary: killed, items: [] })).toBeTrue();
+  });
+
+  test("a pause or resume alone keeps the pages", () => {
+    const paused = summary({ state: "paused" });
+    expect(needsReload(summary(), { summary: paused, items: [] })).toBeFalse();
   });
 });

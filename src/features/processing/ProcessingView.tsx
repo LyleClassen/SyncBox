@@ -1,6 +1,10 @@
-// The Processing tab: the Analysis Queue's summary, a status filter and a
-// virtualised list of its Queue Items, loaded a page at a time.
+// The Processing tab: the Analysis Queue's summary and controls, a status
+// filter and a virtualised list of its Queue Items, loaded a page at a time.
+// Right-clicking an item offers what can be done to it.
+import { AlertDialog } from "@astryxdesign/core/AlertDialog";
 import { Badge, type BadgeVariant } from "@astryxdesign/core/Badge";
+import { Button } from "@astryxdesign/core/Button";
+import { ContextMenu, ContextMenuItem } from "@astryxdesign/core/ContextMenu";
 import { EmptyState } from "@astryxdesign/core/EmptyState";
 import { Heading } from "@astryxdesign/core/Heading";
 import { ProgressBar } from "@astryxdesign/core/ProgressBar";
@@ -11,25 +15,34 @@ import {
 import { Text } from "@astryxdesign/core/Text";
 import {
   type KeyboardEvent,
+  type MouseEvent,
   useEffect,
   useLayoutEffect,
   useRef,
   useState,
 } from "react";
 import type {
+  QueueAction,
   QueueChanged,
   QueueFilter,
   QueueItem,
   QueueItemStatus,
+  QueueRunState,
   QueueSummary,
 } from "../../analysis/api";
 import {
+  CLEAR_QUEUE_CONFIRM_ABOVE,
+  FILTER_LABELS,
   FILTERS,
   filterTotal,
   formatDuration,
+  type ItemAction,
+  itemActions,
   itemElapsedMs,
   overallProgress,
   phaseLabel,
+  queueControls,
+  RUN_STATE_LABELS,
   STATUS_LABELS,
   summaryCounts,
   timeRemainingMs,
@@ -45,6 +58,14 @@ const STATUS_BADGES: Record<QueueItemStatus, BadgeVariant> = {
   queued: "neutral",
   done: "success",
   failed: "error",
+  canceled: "neutral",
+  killed: "warning",
+};
+
+const RUN_STATE_BADGES: Record<QueueRunState, BadgeVariant> = {
+  running: "info",
+  paused: "warning",
+  idle: "neutral",
 };
 
 const numbers = new Intl.NumberFormat();
@@ -98,13 +119,116 @@ function SummaryHeader({
   );
 }
 
+/** Pause or Resume, Stop and Kill, then the list's clean-up controls. */
+function ControlBar({
+  summary,
+  onControl,
+}: {
+  summary: QueueSummary | null;
+  onControl: (action: QueueAction) => void;
+}) {
+  const [isConfirmingClear, setIsConfirmingClear] = useState(false);
+  const can = queueControls(summary);
+  const queued = summary?.queued ?? 0;
+  const clearQueue = () => {
+    if (queued > CLEAR_QUEUE_CONFIRM_ABOVE) setIsConfirmingClear(true);
+    else onControl({ kind: "clearQueue" });
+  };
+  return (
+    <div className="sb-queue-controls">
+      <div className="sb-queue-controls-group">
+        {summary && (
+          <Badge
+            variant={RUN_STATE_BADGES[summary.state]}
+            label={RUN_STATE_LABELS[summary.state]}
+          />
+        )}
+        {can.resume ? (
+          <Button
+            label="Resume"
+            tooltip="Carry on in queue order"
+            variant="primary"
+            size="sm"
+            onClick={() => onControl({ kind: "resume" })}
+          />
+        ) : (
+          <Button
+            label="Pause"
+            tooltip="Start nothing new; running items finish"
+            variant="secondary"
+            size="sm"
+            isDisabled={!can.pause}
+            onClick={() => onControl({ kind: "pause" })}
+          />
+        )}
+        <Button
+          label="Stop"
+          tooltip="Cancel every queued item; running items finish"
+          variant="secondary"
+          size="sm"
+          isDisabled={!can.stop}
+          onClick={() => onControl({ kind: "stop" })}
+        />
+        <Button
+          label="Kill"
+          tooltip="Stop running items at once (nothing is saved) and cancel every queued item"
+          variant="destructive"
+          size="sm"
+          isDisabled={!can.kill}
+          onClick={() => onControl({ kind: "kill" })}
+        />
+      </div>
+      <div className="sb-queue-controls-group">
+        <Button
+          label="Retry failed"
+          tooltip="Put every failed item back in the queue"
+          variant="secondary"
+          size="sm"
+          isDisabled={!can.retryFailed}
+          onClick={() => onControl({ kind: "retryFailed" })}
+        />
+        <Button
+          label="Clear finished"
+          tooltip="Remove done, failed, canceled and killed items from the list"
+          variant="secondary"
+          size="sm"
+          isDisabled={!can.clearFinished}
+          onClick={() => onControl({ kind: "clearFinished" })}
+        />
+        <Button
+          label="Clear queue"
+          tooltip="Remove every queued item"
+          variant="secondary"
+          size="sm"
+          isDisabled={!can.clearQueue}
+          onClick={clearQueue}
+        />
+      </div>
+      <AlertDialog
+        isOpen={isConfirmingClear}
+        onOpenChange={setIsConfirmingClear}
+        title={`Clear ${numbers.format(queued)} queued items?`}
+        description="They are removed from the Analysis Queue. Running items carry on."
+        actionLabel="Clear queue"
+        actionVariant="destructive"
+        onAction={() => {
+          setIsConfirmingClear(false);
+          onControl({ kind: "clearQueue" });
+        }}
+      />
+    </div>
+  );
+}
+
 function QueueRow({
   item,
+  index,
   top,
   now,
   onReveal,
 }: {
   item: QueueItem | undefined;
+  index: number;
   top: number;
   now: number;
   onReveal: (trackId: string) => void;
@@ -130,7 +254,8 @@ function QueueRow({
       type="button"
       className="sb-queue-row"
       style={{ top }}
-      title="Double-click to show this Track in the Library"
+      data-sb-index={index}
+      title="Double-click to show this Track in the Library. Right-click for more."
       onDoubleClick={reveal}
       onKeyDown={onKeyDown}
     >
@@ -164,6 +289,8 @@ interface Props {
   onFilterChange: (filter: QueueFilter) => void;
   /** Show this Track in the Library. */
   onReveal: (trackId: string) => void;
+  /** Run a queue control. */
+  onControl: (action: QueueAction) => void;
 }
 
 export function ProcessingView({
@@ -172,7 +299,9 @@ export function ProcessingView({
   filter,
   onFilterChange,
   onReveal,
+  onControl,
 }: Props) {
+  const [menuActions, setMenuActions] = useState<ItemAction[]>([]);
   const scrollRef = useRef<HTMLDivElement>(null);
   const [scrollTop, setScrollTop] = useState(0);
   const [viewportHeight, setViewportHeight] = useState(600);
@@ -211,12 +340,28 @@ export function ProcessingView({
       <QueueRow
         key={item ? item.id : `slot-${i}`}
         item={item}
+        index={i}
         top={i * ROW_HEIGHT}
         now={now}
         onReveal={onReveal}
       />,
     );
   }
+
+  const actionsAt = (target: EventTarget): ItemAction[] => {
+    const row = (target as Element).closest<HTMLElement>("[data-sb-index]");
+    const item = row ? rowAt(Number(row.dataset.sbIndex)) : undefined;
+    return item ? itemActions(item) : [];
+  };
+  // Only an item with something to do opens the menu.
+  const onContextMenuCapture = (e: MouseEvent) => {
+    if (actionsAt(e.target).length === 0) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  };
+  // Runs as the menu opens, so it shows that item's actions.
+  const onContextMenu = (e: MouseEvent) => setMenuActions(actionsAt(e.target));
 
   return (
     <div className="sb-main">
@@ -244,6 +389,7 @@ export function ProcessingView({
           </SegmentedControl>
         </div>
       </div>
+      <ControlBar summary={summary} onControl={onControl} />
       {summary && <SummaryHeader summary={summary} now={now} />}
       <div className="sb-queue">
         <div className="sb-queue-row sb-queue-header">
@@ -255,35 +401,51 @@ export function ProcessingView({
           <span className="sb-queue-time">Time</span>
           <span>Error</span>
         </div>
-        <div
-          className="sb-queue-scroll"
-          ref={scrollRef}
-          onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
+        <ContextMenu
+          label="Queue Item menu"
+          menuWidth={200}
+          size="sm"
+          className="sb-queue-menu"
+          menuContent={menuActions.map((a) => (
+            <ContextMenuItem
+              key={a.label}
+              label={a.label}
+              onClick={() => onControl(a.action)}
+            />
+          ))}
+          onContextMenu={onContextMenu}
         >
-          {total === 0 ? (
-            <div className="sb-table-empty">
-              <EmptyState
-                title={
-                  filter === "all"
-                    ? "Nothing in the Analysis Queue"
-                    : `No ${STATUS_LABELS[filter as QueueItemStatus].toLowerCase()} items`
-                }
-                description={
-                  filter === "all"
-                    ? "Right-click Tracks in the Library and choose Analyse."
-                    : undefined
-                }
-              />
-            </div>
-          ) : (
-            <div
-              className="sb-queue-rows"
-              style={{ height: total * ROW_HEIGHT }}
-            >
-              {rows}
-            </div>
-          )}
-        </div>
+          <div
+            className="sb-queue-scroll"
+            ref={scrollRef}
+            onScroll={(e) => setScrollTop(e.currentTarget.scrollTop)}
+            onContextMenuCapture={onContextMenuCapture}
+          >
+            {total === 0 ? (
+              <div className="sb-table-empty">
+                <EmptyState
+                  title={
+                    filter === "all"
+                      ? "Nothing in the Analysis Queue"
+                      : `No ${FILTER_LABELS[filter].toLowerCase()} items`
+                  }
+                  description={
+                    filter === "all"
+                      ? "Right-click Tracks in the Library and choose Analyse."
+                      : undefined
+                  }
+                />
+              </div>
+            ) : (
+              <div
+                className="sb-queue-rows"
+                style={{ height: total * ROW_HEIGHT }}
+              >
+                {rows}
+              </div>
+            )}
+          </div>
+        </ContextMenu>
       </div>
     </div>
   );

@@ -77,7 +77,8 @@ CREATE TABLE IF NOT EXISTS sb_beat_grid (
 CREATE TABLE IF NOT EXISTS sb_analysis_queue (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     track_id    TEXT NOT NULL,     -- Rekordbox Track id (ADR-0003)
-    status      TEXT NOT NULL,     -- pending | running | done | failed
+    status      TEXT NOT NULL,     -- pending | running | done | failed | canceled | killed
+    position    INTEGER,           -- queue order of pending items; set when queued
     phase       TEXT,              -- while running: decoding | analysing | saving
     phase_engine TEXT,             -- the Engine, while analysing
     engines     TEXT,              -- JSON list of Engine ids, from Settings when queued; NULL = every Engine
@@ -152,6 +153,17 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     add_column(conn, "sb_analysis_queue", "phase_engine", "TEXT")?;
     add_column(conn, "sb_analysis_queue", "engines", "TEXT")?;
     add_column(conn, "sb_analysis_queue", "aspects", "TEXT")?;
+    add_column(conn, "sb_analysis_queue", "position", "INTEGER")?;
+    // Here rather than in SCHEMA, which runs before `position` is added.
+    // The trigger gives an item inserted without a position (by an older
+    // SyncBox, or a test) a place at the back.
+    conn.execute_batch(
+        "UPDATE sb_analysis_queue SET position = id WHERE position IS NULL;
+         CREATE INDEX IF NOT EXISTS sb_analysis_queue_order ON sb_analysis_queue (status, position);
+         CREATE TRIGGER IF NOT EXISTS sb_analysis_queue_position
+         AFTER INSERT ON sb_analysis_queue WHEN NEW.position IS NULL
+         BEGIN UPDATE sb_analysis_queue SET position = NEW.id WHERE id = NEW.id; END;",
+    )?;
     Ok(())
 }
 
@@ -708,9 +720,10 @@ pub fn enqueue_analysis(
                 }
             }
         }
+        let mut position = next_position(&tx)?;
         let mut insert = tx.prepare(
-            "INSERT INTO sb_analysis_queue (track_id, status, queued_at, engines, aspects)
-             VALUES (?1, 'pending', ?2, ?3, ?4)",
+            "INSERT INTO sb_analysis_queue (track_id, status, queued_at, engines, aspects, position)
+             VALUES (?1, 'pending', ?2, ?3, ?4, ?5)",
         )?;
         let none = HashSet::new();
         // A Track may be listed twice (a Playlist can hold it twice).
@@ -745,7 +758,14 @@ pub fn enqueue_analysis(
                 .into_iter()
                 .filter(|a| aspects.contains(a))
                 .collect();
-            insert.execute(params![id, now, to_json(&engines), to_json(&aspects)])?;
+            insert.execute(params![
+                id,
+                now,
+                to_json(&engines),
+                to_json(&aspects),
+                position
+            ])?;
+            position += 1;
             counts.queued += 1;
         }
     }
@@ -783,7 +803,16 @@ pub struct ClaimedItem {
     pub aspects: Option<Vec<Aspect>>,
 }
 
-/// Marks the oldest pending Queue Item running and returns it, with its
+/// The position after every Queue Item's: the back of the queue.
+fn next_position(conn: &Connection) -> rusqlite::Result<i64> {
+    conn.query_row(
+        "SELECT COALESCE(MAX(position), 0) + 1 FROM sb_analysis_queue",
+        [],
+        |r| r.get(0),
+    )
+}
+
+/// Marks the first pending Queue Item in queue order running and returns it, with its
 /// Track's file path. `None` when nothing is pending.
 pub fn claim_next_analysis(
     conn: &mut Connection,
@@ -795,7 +824,7 @@ pub fn claim_next_analysis(
         .query_row(
             "SELECT q.id, q.track_id, t.file_path, q.engines, q.aspects FROM sb_analysis_queue q
              LEFT JOIN rb_track t ON t.id = q.track_id
-             WHERE q.status = 'pending' ORDER BY q.id LIMIT 1",
+             WHERE q.status = 'pending' ORDER BY q.position, q.id LIMIT 1",
             [],
             |r| {
                 Ok(ClaimedItem {
@@ -836,6 +865,156 @@ pub fn reset_running_analysis(conn: &Connection) -> rusqlite::Result<usize> {
          WHERE status = 'running'",
         [],
     )
+}
+
+/// Whether any Queue Item is pending or running.
+pub fn analysis_active(conn: &Connection) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sb_analysis_queue WHERE status IN ('pending', 'running'))",
+        [],
+        |r| r.get(0),
+    )
+}
+
+/// Marks every pending Queue Item canceled. Returns how many.
+pub fn cancel_pending_analysis(conn: &Connection, now: i64) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE sb_analysis_queue SET status = 'canceled', finished_at = ?1
+         WHERE status = 'pending'",
+        [now],
+    )
+}
+
+/// Removes every pending Queue Item. Returns how many.
+pub fn clear_pending_analysis(conn: &Connection) -> rusqlite::Result<usize> {
+    conn.execute("DELETE FROM sb_analysis_queue WHERE status = 'pending'", [])
+}
+
+/// Removes a pending Queue Item. Returns whether it was pending.
+pub fn remove_pending_analysis(conn: &Connection, item_id: i64) -> rusqlite::Result<bool> {
+    Ok(conn.execute(
+        "DELETE FROM sb_analysis_queue WHERE id = ?1 AND status = 'pending'",
+        [item_id],
+    )? > 0)
+}
+
+/// Removes every done, failed, canceled and killed Queue Item. Their
+/// Analysis History stays. Returns how many.
+pub fn clear_finished_analysis(conn: &Connection) -> rusqlite::Result<usize> {
+    conn.execute(
+        "DELETE FROM sb_analysis_queue WHERE status IN ('done', 'failed', 'canceled', 'killed')",
+        [],
+    )
+}
+
+/// Puts failed Queue Items back at the end of the queue, in the order they
+/// were queued, with the Engines and Aspects they were queued with. A Track
+/// with several failed items gets its newest back; the older ones are
+/// removed. A Track that is already pending or running is left alone, and
+/// its failed items are removed too. Returns how many were put back.
+pub fn retry_failed_analysis(conn: &mut Connection) -> rusqlite::Result<usize> {
+    let tx = conn.transaction()?;
+    let ids: Vec<i64> = tx
+        .prepare(
+            "SELECT MAX(id) FROM sb_analysis_queue
+             WHERE status = 'failed' AND track_id NOT IN (
+                 SELECT track_id FROM sb_analysis_queue WHERE status IN ('pending', 'running'))
+             GROUP BY track_id ORDER BY MAX(id)",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut position = next_position(&tx)?;
+    {
+        let mut retry = tx.prepare(
+            "UPDATE sb_analysis_queue
+             SET status = 'pending', error = NULL, started_at = NULL, finished_at = NULL,
+                 phase = NULL, phase_engine = NULL, position = ?2
+             WHERE id = ?1",
+        )?;
+        for id in &ids {
+            retry.execute(params![id, position])?;
+            position += 1;
+        }
+    }
+    tx.execute(
+        "DELETE FROM sb_analysis_queue WHERE status = 'failed' AND track_id IN (
+             SELECT track_id FROM sb_analysis_queue WHERE status IN ('pending', 'running'))",
+        [],
+    )?;
+    tx.commit()?;
+    Ok(ids.len())
+}
+
+/// Where to move a pending Queue Item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum QueueMove {
+    /// Before the item ahead of it.
+    Up,
+    /// After the item behind it.
+    Down,
+    /// Ahead of every pending item: it runs next.
+    Front,
+}
+
+/// Moves a pending Queue Item in queue order. Returns whether it moved: not
+/// when it isn't pending, or is already at that end.
+pub fn move_pending_analysis(
+    conn: &mut Connection,
+    item_id: i64,
+    to: QueueMove,
+) -> rusqlite::Result<bool> {
+    use rusqlite::OptionalExtension;
+    let tx = conn.transaction()?;
+    let Some(position): Option<i64> = tx
+        .query_row(
+            "SELECT position FROM sb_analysis_queue WHERE id = ?1 AND status = 'pending'",
+            [item_id],
+            |r| r.get(0),
+        )
+        .optional()?
+    else {
+        return Ok(false);
+    };
+    let neighbour = |sql: &str| -> rusqlite::Result<Option<(i64, i64)>> {
+        tx.query_row(sql, [position], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()
+    };
+    let moved = match to {
+        QueueMove::Front => {
+            let first: i64 = tx.query_row(
+                "SELECT MIN(position) FROM sb_analysis_queue WHERE status = 'pending'",
+                [],
+                |r| r.get(0),
+            )?;
+            let moved = first < position;
+            if moved {
+                tx.execute(
+                    "UPDATE sb_analysis_queue SET position = ?2 WHERE id = ?1",
+                    params![item_id, first - 1],
+                )?;
+            }
+            moved
+        }
+        QueueMove::Up | QueueMove::Down => {
+            let other = neighbour(if to == QueueMove::Up {
+                "SELECT id, position FROM sb_analysis_queue
+                 WHERE status = 'pending' AND position < ?1 ORDER BY position DESC LIMIT 1"
+            } else {
+                "SELECT id, position FROM sb_analysis_queue
+                 WHERE status = 'pending' AND position > ?1 ORDER BY position LIMIT 1"
+            })?;
+            if let Some((other_id, other_position)) = other {
+                let mut set =
+                    tx.prepare("UPDATE sb_analysis_queue SET position = ?2 WHERE id = ?1")?;
+                set.execute(params![item_id, other_position])?;
+                set.execute(params![other_id, position])?;
+            }
+            other.is_some()
+        }
+    };
+    tx.commit()?;
+    Ok(moved)
 }
 
 /// Stores the Phase a running Queue Item is in.
@@ -880,7 +1059,7 @@ pub struct NewHistory {
 pub struct FinishedItem {
     pub item_id: i64,
     pub track_id: String,
-    /// `done` or `failed`.
+    /// `done`, `failed` or `killed`.
     pub status: &'static str,
     pub error: Option<String>,
     pub results: Vec<NewResult>,
@@ -1008,6 +1187,10 @@ pub struct QueueSummary {
     pub queued: i64,
     pub done: i64,
     pub failed: i64,
+    pub canceled: i64,
+    pub killed: i64,
+    /// `running`, `paused` or `idle` (nothing queued or running).
+    pub state: &'static str,
     /// Items finished in the current batch: since the oldest queued or
     /// running item was queued. 0 when the queue is idle.
     pub batch_finished: i64,
@@ -1021,10 +1204,14 @@ pub struct QueueSummary {
     pub parallelism: i64,
 }
 
-pub fn analysis_summary(conn: &Connection, parallelism: i64) -> rusqlite::Result<QueueSummary> {
-    let (running, queued, done, failed, batch_finished): (i64, i64, i64, i64, i64) = conn
-        .query_row(
-            "WITH batch AS (
+/// The queue's summary. `paused` is whether the queue is paused.
+pub fn analysis_summary(
+    conn: &Connection,
+    parallelism: i64,
+    paused: bool,
+) -> rusqlite::Result<QueueSummary> {
+    let (running, queued, done, failed, canceled, killed, batch_finished) = conn.query_row(
+        "WITH batch AS (
                  SELECT MIN(queued_at) AS since FROM sb_analysis_queue
                  WHERE status IN ('pending', 'running'))
              SELECT
@@ -1032,12 +1219,24 @@ pub fn analysis_summary(conn: &Connection, parallelism: i64) -> rusqlite::Result
                  COALESCE(SUM(status = 'pending'), 0),
                  COALESCE(SUM(status = 'done'), 0),
                  COALESCE(SUM(status = 'failed'), 0),
-                 COALESCE(SUM(status IN ('done', 'failed')
+                 COALESCE(SUM(status = 'canceled'), 0),
+                 COALESCE(SUM(status = 'killed'), 0),
+                 COALESCE(SUM(status IN ('done', 'failed', 'canceled', 'killed')
                               AND finished_at >= (SELECT since FROM batch)), 0)
              FROM sb_analysis_queue",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
-        )?;
+        [],
+        |r| -> rusqlite::Result<(i64, i64, i64, i64, i64, i64, i64)> {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+            ))
+        },
+    )?;
     let recent_ms = conn
         .prepare(
             "SELECT finished_at - started_at FROM sb_analysis_queue
@@ -1058,6 +1257,13 @@ pub fn analysis_summary(conn: &Connection, parallelism: i64) -> rusqlite::Result
         queued,
         done,
         failed,
+        canceled,
+        killed,
+        state: match (running + queued > 0, paused) {
+            (false, _) => "idle",
+            (true, true) => "paused",
+            (true, false) => "running",
+        },
         batch_finished,
         batch_total: batch_finished + running + queued,
         recent_ms,
@@ -1076,16 +1282,19 @@ pub enum QueueFilter {
     Queued,
     Done,
     Failed,
+    /// Canceled and killed items.
+    Stopped,
 }
 
 impl QueueFilter {
     fn statuses(self) -> &'static str {
         match self {
-            Self::All => "'pending', 'running', 'done', 'failed'",
+            Self::All => "'pending', 'running', 'done', 'failed', 'canceled', 'killed'",
             Self::Running => "'running'",
             Self::Queued => "'pending'",
             Self::Done => "'done'",
             Self::Failed => "'failed'",
+            Self::Stopped => "'canceled', 'killed'",
         }
     }
 }
@@ -1098,7 +1307,7 @@ pub struct QueueItemRow {
     pub track_id: String,
     pub title: String,
     pub artist: String,
-    /// `queued`, `running`, `done` or `failed`.
+    /// `queued`, `running`, `done`, `failed`, `canceled` or `killed`.
     pub status: String,
     /// While running: `decoding`, `analysing` or `saving`.
     pub phase: Option<String>,
@@ -1154,8 +1363,9 @@ pub fn analysis_items(
             "{QUEUE_ITEM_SELECT}
              WHERE q.status IN ({statuses})
              ORDER BY CASE q.status WHEN 'running' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END,
-                      CASE WHEN q.status IN ('running', 'pending') THEN q.id
-                           ELSE -COALESCE(q.finished_at, 0) END,
+                      CASE q.status WHEN 'running' THEN q.id
+                                    WHEN 'pending' THEN q.position
+                                    ELSE -COALESCE(q.finished_at, 0) END,
                       q.id DESC
              LIMIT ?1 OFFSET ?2"
         ))?
@@ -1891,12 +2101,15 @@ mod tests {
     fn summarises_the_queue_and_the_current_batch() {
         let conn = queue_db();
         assert_eq!(
-            analysis_summary(&conn, 1).unwrap(),
+            analysis_summary(&conn, 1, false).unwrap(),
             QueueSummary {
                 running: 1,
                 queued: 2,
                 done: 2,
                 failed: 1,
+                canceled: 0,
+                killed: 0,
+                state: "running",
                 batch_finished: 2,
                 batch_total: 5,
                 recent_ms: vec![20, 40],
@@ -1909,9 +2122,167 @@ mod tests {
     #[test]
     fn an_idle_queue_has_no_batch() {
         let conn = test_support::synced_db(&["t1"]);
-        let summary = analysis_summary(&conn, 1).unwrap();
+        let summary = analysis_summary(&conn, 1, true).unwrap();
         assert_eq!((summary.batch_finished, summary.batch_total), (0, 0));
         assert!(summary.recent_ms.is_empty());
+        assert_eq!(
+            summary.state, "idle",
+            "a pause on an empty queue shows idle"
+        );
+    }
+
+    #[test]
+    fn a_paused_queue_with_items_says_so() {
+        let conn = queue_db();
+        assert_eq!(analysis_summary(&conn, 1, true).unwrap().state, "paused");
+    }
+
+    #[test]
+    fn canceled_and_killed_items_are_counted_and_listed_as_stopped() {
+        let conn = queue_db();
+        conn.execute_batch(
+            "UPDATE sb_analysis_queue SET status = 'canceled', finished_at = 150 WHERE id = 5;
+             UPDATE sb_analysis_queue SET status = 'killed', finished_at = 160 WHERE id = 4;",
+        )
+        .unwrap();
+        let summary = analysis_summary(&conn, 1, false).unwrap();
+        assert_eq!((summary.canceled, summary.killed), (1, 1));
+        assert_eq!(
+            (summary.batch_finished, summary.batch_total),
+            (4, 5),
+            "stopped items count as finished in the batch"
+        );
+        let (total, items) = analysis_items(&conn, QueueFilter::Stopped, 0, 100).unwrap();
+        assert_eq!(total, 2);
+        assert_eq!(items.iter().map(|i| i.id).collect::<Vec<_>>(), [4, 5]);
+    }
+
+    /// Pending Tracks in queue order.
+    fn queued(conn: &Connection) -> Vec<String> {
+        let (_, items) = analysis_items(conn, QueueFilter::Queued, 0, 100).unwrap();
+        items.into_iter().map(|i| i.track_id).collect()
+    }
+
+    #[test]
+    fn moves_pending_items_in_queue_order() {
+        let mut conn = test_support::synced_db(&["t1", "t2", "t3", "t4"]);
+        enqueue_analysis(
+            &mut conn,
+            &ids(&["t1", "t2", "t3", "t4"]),
+            &all_engines(),
+            false,
+            1,
+        )
+        .unwrap();
+        let id = |t: &str| -> i64 {
+            conn.query_row(
+                "SELECT id FROM sb_analysis_queue WHERE track_id = ?1",
+                [t],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let (t1, t3, t4) = (id("t1"), id("t3"), id("t4"));
+        assert!(move_pending_analysis(&mut conn, t3, QueueMove::Up).unwrap());
+        assert_eq!(queued(&conn), ["t1", "t3", "t2", "t4"]);
+        assert!(move_pending_analysis(&mut conn, t3, QueueMove::Down).unwrap());
+        assert_eq!(queued(&conn), ["t1", "t2", "t3", "t4"]);
+        assert!(move_pending_analysis(&mut conn, t4, QueueMove::Front).unwrap());
+        assert_eq!(queued(&conn), ["t4", "t1", "t2", "t3"]);
+        // At an end already.
+        assert!(!move_pending_analysis(&mut conn, t4, QueueMove::Up).unwrap());
+        assert!(!move_pending_analysis(&mut conn, t4, QueueMove::Front).unwrap());
+        assert!(!move_pending_analysis(&mut conn, t3, QueueMove::Down).unwrap());
+        // New items join at the back.
+        enqueue_analysis(&mut conn, &ids(&["t1"]), &all_engines(), false, 1).unwrap();
+        conn.execute(
+            "UPDATE sb_analysis_queue SET status = 'done' WHERE id = ?1",
+            [t1],
+        )
+        .unwrap();
+        assert_eq!(queued(&conn), ["t4", "t2", "t3"]);
+        assert_eq!(
+            claim_next_analysis(&mut conn, 2).unwrap().unwrap().item_id,
+            t4
+        );
+        // A running item can't move.
+        assert!(!move_pending_analysis(&mut conn, t4, QueueMove::Down).unwrap());
+    }
+
+    #[test]
+    fn retry_puts_each_tracks_newest_failure_back_at_the_end() {
+        let mut conn = test_support::synced_db(&["t1", "t2", "t3", "t4"]);
+        conn.execute_batch(
+            "INSERT INTO sb_analysis_queue (id, track_id, status, error, queued_at, started_at, finished_at, engines)
+             VALUES
+                 (1, 't1', 'failed', 'old', 1, 2, 3, NULL),
+                 (2, 't2', 'failed', 'boom', 1, 2, 3, '[\"oximedia\"]'),
+                 (3, 't1', 'failed', 'new', 1, 2, 3, NULL),
+                 (4, 't3', 'failed', 'boom', 1, 2, 3, NULL),
+                 (5, 't3', 'pending', NULL, 1, NULL, NULL, NULL),
+                 (6, 't4', 'pending', NULL, 1, NULL, NULL, NULL);",
+        )
+        .unwrap();
+        assert_eq!(retry_failed_analysis(&mut conn).unwrap(), 2);
+        assert_eq!(queued(&conn), ["t3", "t4", "t2", "t1"]);
+        type Row = (i64, String, Option<String>, Option<i64>, Option<String>);
+        let rows: Vec<Row> = conn
+            .prepare(
+                "SELECT id, status, error, started_at, engines FROM sb_analysis_queue
+                 WHERE id IN (2, 3) ORDER BY id",
+            )
+            .unwrap()
+            .query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            rows,
+            [
+                (
+                    2,
+                    "pending".into(),
+                    None,
+                    None,
+                    Some("[\"oximedia\"]".into())
+                ),
+                (3, "pending".into(), None, None, None),
+            ]
+        );
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT COUNT(*) FROM sb_analysis_queue WHERE status = 'failed'"
+            ),
+            0,
+            "older failures of a retried or queued Track are removed"
+        );
+    }
+
+    #[test]
+    fn clears_finished_and_pending_items() {
+        let conn = queue_db();
+        conn.execute(
+            "INSERT INTO sb_analysis_history (track_id, queue_item_id, status, finished_at)
+             VALUES ('t1', 1, 'done', 50)",
+            [],
+        )
+        .unwrap();
+        assert_eq!(clear_finished_analysis(&conn).unwrap(), 3);
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM sb_analysis_history"), 1);
+        assert!(remove_pending_analysis(&conn, 5).unwrap());
+        assert!(!remove_pending_analysis(&conn, 4).unwrap(), "4 is running");
+        assert_eq!(clear_pending_analysis(&conn).unwrap(), 1);
+        let left: Vec<String> = conn
+            .prepare("SELECT status FROM sb_analysis_queue")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(left, ["running"]);
     }
 
     #[test]

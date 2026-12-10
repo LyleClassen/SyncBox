@@ -6,7 +6,8 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, State};
 
 use super::engine::engines;
-use super::queue::QueueError;
+use super::events;
+use super::queue::{QueueAction, QueueError};
 use super::settings::{self, AnalysisSettings};
 use super::{AnalysisQueue, Aspect};
 use crate::library::Library;
@@ -59,6 +60,24 @@ pub async fn analysis_enqueue(
         // drive, and fails unplayable ones one by one: not worth waiting for.
         std::thread::spawn(move || queue.pump());
         Ok(enqueued)
+    })
+    .await
+    .unwrap_or(Err(QueueError::Interrupted))
+}
+
+/// Runs one of the Processing tab's queue controls and returns how many
+/// Queue Items it changed.
+#[tauri::command]
+pub async fn analysis_control(
+    queue: State<'_, Arc<AnalysisQueue>>,
+    action: QueueAction,
+) -> Result<usize, QueueError> {
+    let queue = queue.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let changed = queue.apply(action)?;
+        // As for `analysis_enqueue`: starting items checks their files.
+        std::thread::spawn(move || queue.pump());
+        Ok(changed)
     })
     .await
     .unwrap_or(Err(QueueError::Interrupted))
@@ -177,7 +196,7 @@ pub async fn analysis_snapshot(
         let limit = range.limit.clamp(0, MAX_PAGE);
         let (total, items) = local_db::analysis_items(&conn, filter, range.offset, limit)?;
         Ok(QueueSnapshot {
-            summary: local_db::analysis_summary(&conn, settings::parallelism(&conn) as i64)?,
+            summary: events::summary(&conn)?,
             total,
             offset: range.offset,
             items,

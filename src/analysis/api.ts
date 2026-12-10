@@ -68,12 +68,18 @@ export function groupResults(results: AnalysisResult[]): ResultsByTrack {
 
 // ── Analysis Queue (the Processing tab) ──────────────────────────────────────
 
+/** Whether the queue is working through items, held by Pause, or empty. */
+export type QueueRunState = "running" | "paused" | "idle";
+
 /** The Analysis Queue at a glance. */
 export interface QueueSummary {
   running: number;
   queued: number;
   done: number;
   failed: number;
+  canceled: number;
+  killed: number;
+  state: QueueRunState;
   /** Items finished in the current batch. 0 when the queue is idle. */
   batchFinished: number;
   /** Finished, running and queued items in the current batch. */
@@ -86,8 +92,21 @@ export interface QueueSummary {
   parallelism: number;
 }
 
-export type QueueItemStatus = "queued" | "running" | "done" | "failed";
-export type QueueFilter = "all" | QueueItemStatus;
+export type QueueItemStatus =
+  | "queued"
+  | "running"
+  | "done"
+  | "failed"
+  | "canceled"
+  | "killed";
+/** `stopped` lists canceled and killed items. */
+export type QueueFilter =
+  | "all"
+  | "running"
+  | "queued"
+  | "done"
+  | "failed"
+  | "stopped";
 export type PhaseName = "decoding" | "analysing" | "saving";
 
 /** One Queue Item as the Processing tab shows it. */
@@ -126,6 +145,26 @@ export const analysisSnapshot = (
   filter: QueueFilter,
   range: { offset: number; limit: number },
 ) => invoke<QueueSnapshot>("analysis_snapshot", { filter, range });
+
+/** Where to move a queued item. */
+export type QueueMove = "up" | "down" | "front";
+
+/** One of the Processing tab's queue controls. */
+export type QueueAction =
+  | { kind: "pause" }
+  | { kind: "resume" }
+  | { kind: "stop" }
+  | { kind: "kill" }
+  | { kind: "killItem"; itemId: number }
+  | { kind: "removeItem"; itemId: number }
+  | { kind: "moveItem"; itemId: number; to: QueueMove }
+  | { kind: "clearFinished" }
+  | { kind: "clearQueue" }
+  | { kind: "retryFailed" };
+
+/** Runs a queue control; resolves with how many Queue Items it changed. */
+export const analysisControl = (action: QueueAction) =>
+  invoke<number>("analysis_control", { action });
 
 /** Sent at most about ten times a second while the queue changes. */
 export const onAnalysisQueueChanged = (

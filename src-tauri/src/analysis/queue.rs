@@ -13,13 +13,17 @@
 //! change applies to the running queue: raising it starts more items at
 //! once; lowering it lets the extra running items finish without refilling
 //! their slots.
+//!
+//! The Processing tab's controls ([`QueueAction`]) pause, stop and kill the
+//! queue, and reorder, remove, clear and retry its items. Pausing is stored,
+//! so a restart can come back paused ([`AnalysisQueue::restore`]).
 
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use rusqlite::Connection;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use super::engine::engines;
 use super::events::QueueChange;
@@ -27,7 +31,7 @@ use super::settings::{self, AnalysisSettings};
 use super::worker::{Job, Outcome};
 use super::{Aspect, Phase, now_ms};
 use crate::library::local_db::{
-    self, ClaimedItem, Enqueued, FinishedItem, NewHistory, NewResult, WantedEngine,
+    self, ClaimedItem, Enqueued, FinishedItem, NewHistory, NewResult, QueueMove, WantedEngine,
 };
 use crate::library::track_file::FileCheck;
 
@@ -59,6 +63,35 @@ pub struct ItemFinished {
     pub track_id: String,
     /// `done` or `failed`.
     pub status: &'static str,
+}
+
+/// One of the Processing tab's queue controls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "camelCase", tag = "kind")]
+pub enum QueueAction {
+    /// Start nothing new; running items finish.
+    Pause,
+    /// Carry on in queue order.
+    Resume,
+    /// Cancel every queued item; running items finish and save.
+    Stop,
+    /// Terminate every running worker and cancel every queued item.
+    Kill,
+    /// Terminate this running item's worker.
+    #[serde(rename_all = "camelCase")]
+    KillItem { item_id: i64 },
+    /// Take this queued item out of the queue.
+    #[serde(rename_all = "camelCase")]
+    RemoveItem { item_id: i64 },
+    /// Move this queued item.
+    #[serde(rename_all = "camelCase")]
+    MoveItem { item_id: i64, to: QueueMove },
+    /// Remove done, failed, canceled and killed items from the list.
+    ClearFinished,
+    /// Remove every queued item.
+    ClearQueue,
+    /// Put every failed item back in the queue.
+    RetryFailed,
 }
 
 /// Why the queue refused a request.
@@ -95,6 +128,9 @@ pub struct AnalysisQueue {
     /// The running Queue Items' ids. Also serialises claiming, so no more
     /// than Parallelism items are ever claimed.
     running: Mutex<HashSet<i64>>,
+    /// Running items asked to be killed. Their outcome is dropped, whatever
+    /// it is: a killed item writes no result or history.
+    killing: Mutex<HashSet<i64>>,
 }
 
 impl AnalysisQueue {
@@ -135,6 +171,7 @@ impl AnalysisQueue {
             on_changed: Box::new(on_changed),
             cores,
             running: Mutex::default(),
+            killing: Mutex::default(),
         })
     }
 
@@ -163,6 +200,7 @@ impl AnalysisQueue {
             if let Some(reason) = settings.nothing_to_analyse() {
                 return Err(QueueError::NothingToAnalyse(reason));
             }
+            wake_if_idle(&conn)?;
             local_db::enqueue_analysis(&mut conn, track_ids, &wanted(&settings), force, now_ms())?
         };
         if enqueued.queued > 0 {
@@ -192,12 +230,80 @@ impl AnalysisQueue {
     }
 
     /// Picks up a stored queue at startup: items left running by a previous
-    /// run go back to pending, then the queue starts.
-    pub fn resume(self: &Arc<Self>) -> rusqlite::Result<()> {
-        local_db::reset_running_analysis(&lock(&self.db))?;
+    /// run go back to pending, and the queue comes back paused if anything
+    /// is queued, so a long run never restarts by surprise.
+    pub fn restore(self: &Arc<Self>) -> rusqlite::Result<()> {
+        {
+            let conn = lock(&self.db);
+            local_db::reset_running_analysis(&conn)?;
+            settings::set_paused(&conn, local_db::analysis_active(&conn)?)?;
+        }
         (self.on_changed)(QueueChange::All);
-        self.pump();
         Ok(())
+    }
+
+    /// Runs a queue control, then starts what it allows. Returns how many
+    /// Queue Items it changed (for Pause and Resume, 0).
+    pub fn control(self: &Arc<Self>, action: QueueAction) -> Result<usize, QueueError> {
+        let changed = self.apply(action)?;
+        self.pump();
+        Ok(changed)
+    }
+
+    /// [`Self::control`] without starting anything (call [`Self::pump`]).
+    pub fn apply(&self, action: QueueAction) -> Result<usize, QueueError> {
+        let changed = {
+            let mut conn = lock(&self.db);
+            match action {
+                QueueAction::Pause | QueueAction::Resume => {
+                    settings::set_paused(&conn, action == QueueAction::Pause)?;
+                    drop(conn);
+                    (self.on_changed)(QueueChange::Summary);
+                    return Ok(0);
+                }
+                QueueAction::Stop => local_db::cancel_pending_analysis(&conn, now_ms())?,
+                QueueAction::Kill => {
+                    let canceled = local_db::cancel_pending_analysis(&conn, now_ms())?;
+                    drop(conn);
+                    (self.on_changed)(QueueChange::All);
+                    let running: Vec<i64> = lock(&self.running).iter().copied().collect();
+                    return Ok(canceled + running.into_iter().filter(|&id| self.kill(id)).count());
+                }
+                QueueAction::KillItem { item_id } => {
+                    drop(conn);
+                    return Ok(usize::from(self.kill(item_id)));
+                }
+                QueueAction::RemoveItem { item_id } => {
+                    usize::from(local_db::remove_pending_analysis(&conn, item_id)?)
+                }
+                QueueAction::MoveItem { item_id, to } => {
+                    usize::from(local_db::move_pending_analysis(&mut conn, item_id, to)?)
+                }
+                QueueAction::ClearFinished => local_db::clear_finished_analysis(&conn)?,
+                QueueAction::ClearQueue => local_db::clear_pending_analysis(&conn)?,
+                QueueAction::RetryFailed => {
+                    wake_if_idle(&conn)?;
+                    local_db::retry_failed_analysis(&mut conn)?
+                }
+            }
+        };
+        if changed > 0 {
+            (self.on_changed)(QueueChange::All);
+        }
+        Ok(changed)
+    }
+
+    /// Asks the worker running this item to stop at once. Returns whether
+    /// the item was running.
+    fn kill(&self, item_id: i64) -> bool {
+        if !lock(&self.running).contains(&item_id) {
+            return false;
+        }
+        lock(&self.killing).insert(item_id);
+        // A claimed item may not have reached the spawner yet; `start`
+        // kills it once it has.
+        self.spawner.kill(item_id);
+        true
     }
 
     /// Fills free slots: while fewer than Parallelism items run, claims
@@ -213,7 +319,7 @@ impl AnalysisQueue {
                 let mut conn = lock(&self.db);
                 let parallelism =
                     AnalysisSettings::read(&conn, self.cores).map_or(1, |s| s.parallelism);
-                if running.len() >= parallelism {
+                if running.len() >= parallelism || settings::paused(&conn) {
                     return;
                 }
                 match local_db::claim_next_analysis(&mut conn, now_ms()) {
@@ -266,13 +372,38 @@ impl AnalysisQueue {
             Box::new(move |phase| phases.set_phase(item_id, &phase)),
             Box::new(move |outcome| queue.finish(item_id, &track_id, outcome)),
         );
+        if lock(&self.killing).contains(&item_id) {
+            self.spawner.kill(item_id);
+        }
     }
 
     fn finish(self: &Arc<Self>, item_id: i64, track_id: &str, outcome: Outcome) {
-        self.set_phase(item_id, &Phase::Saving);
-        self.record(item_id, track_id, outcome);
+        if outcome.was_killed() || lock(&self.killing).contains(&item_id) {
+            self.record_killed(item_id, track_id);
+        } else {
+            self.set_phase(item_id, &Phase::Saving);
+            self.record(item_id, track_id, outcome);
+        }
         lock(&self.running).remove(&item_id);
+        lock(&self.killing).remove(&item_id);
         self.pump();
+    }
+
+    /// Marks a Queue Item killed. Nothing else is written.
+    fn record_killed(&self, item_id: i64, track_id: &str) {
+        let item = FinishedItem {
+            item_id,
+            track_id: track_id.into(),
+            status: "killed",
+            error: None,
+            results: Vec::new(),
+            history: Vec::new(),
+            now: now_ms(),
+        };
+        if let Err(e) = local_db::finish_analysis(&mut lock(&self.db), &item) {
+            log::warn!("Could not store that Queue Item {item_id} was killed: {e}");
+        }
+        (self.on_changed)(QueueChange::Items(vec![item_id]));
     }
 
     fn set_phase(&self, item_id: i64, phase: &Phase) {
@@ -297,6 +428,15 @@ impl AnalysisQueue {
             Err(e) => log::warn!("Could not store the analysis of {track_id}: {e}"),
         }
     }
+}
+
+/// Lifts a pause left on an idle queue, so new items start: a pause holds
+/// the items queued when it was made, not every item queued from then on.
+fn wake_if_idle(conn: &Connection) -> rusqlite::Result<()> {
+    if settings::paused(conn) && !local_db::analysis_active(conn)? {
+        settings::set_paused(conn, false)?;
+    }
+    Ok(())
 }
 
 /// Each enabled Engine at its current version, with the enabled Aspects it
@@ -417,6 +557,8 @@ mod tests {
         hold: bool,
         jobs: Mutex<Vec<Job>>,
         held: Mutex<Vec<(Job, PhaseFn, DoneFn)>>,
+        /// The item ids asked to be killed, in order.
+        kills: Mutex<Vec<i64>>,
     }
 
     impl FakeSpawner {
@@ -426,6 +568,7 @@ mod tests {
                 hold: false,
                 jobs: Mutex::default(),
                 held: Mutex::default(),
+                kills: Mutex::default(),
             })
         }
 
@@ -435,6 +578,7 @@ mod tests {
                 hold: true,
                 jobs: Mutex::default(),
                 held: Mutex::default(),
+                kills: Mutex::default(),
             })
         }
 
@@ -478,8 +622,18 @@ mod tests {
             }
         }
 
-        fn kill(&self, _: i64) -> bool {
-            false
+        /// Records the kill, and ends a held job the way a killed worker
+        /// does.
+        fn kill(&self, item_id: i64) -> bool {
+            lock(&self.kills).push(item_id);
+            let mut held = lock(&self.held);
+            let Some(i) = held.iter().position(|(j, _, _)| j.item_id == item_id) else {
+                return false;
+            };
+            let (_, _, done) = held.remove(i);
+            drop(held);
+            done(crate::analysis::subprocess::killed());
+            true
         }
     }
 
@@ -563,6 +717,29 @@ mod tests {
     }
 
     impl Setup {
+        fn summary(&self) -> local_db::QueueSummary {
+            crate::analysis::events::summary(&lock(&self.db)).unwrap()
+        }
+
+        /// The Queue Item ids of these Tracks' newest items.
+        fn item(&self, track: &str) -> i64 {
+            lock(&self.db)
+                .query_row(
+                    "SELECT id FROM sb_analysis_queue WHERE track_id = ?1 ORDER BY id DESC",
+                    [track],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        }
+
+        /// Pending Tracks in queue order.
+        fn queued(&self) -> Vec<String> {
+            let (_, items) =
+                local_db::analysis_items(&lock(&self.db), local_db::QueueFilter::Queued, 0, 100)
+                    .unwrap();
+            items.into_iter().map(|i| i.track_id).collect()
+        }
+
         fn set_parallelism(&self, parallelism: usize) {
             let settings = self.queue.settings().unwrap();
             self.queue
@@ -883,21 +1060,36 @@ mod tests {
     }
 
     #[test]
-    fn resume_restarts_items_left_running() {
+    fn a_restart_comes_back_paused_with_running_items_requeued() {
         let spawner = FakeSpawner::holding();
-        let s = setup(&["t1"], spawner.clone());
+        let s = setup(&["t1", "t2"], spawner.clone());
         lock(&s.db)
-            .execute(
-                "INSERT INTO sb_analysis_queue (track_id, status, queued_at, started_at)
-                 VALUES ('t1', 'running', 1, 2)",
-                [],
+            .execute_batch(
+                "INSERT INTO sb_analysis_queue (track_id, status, queued_at, started_at, position)
+                 VALUES ('t1', 'running', 1, 2, 1), ('t2', 'pending', 1, NULL, 2)",
             )
             .unwrap();
-        s.queue.resume().unwrap();
+        s.queue.restore().unwrap();
+        assert!(spawner.job_tracks().is_empty(), "nothing starts");
+        assert_eq!(
+            (s.status("t1"), s.status("t2")),
+            ("pending".into(), "pending".into())
+        );
+        assert_eq!(s.summary().state, "paused");
+
+        s.queue.control(QueueAction::Resume).unwrap();
+        assert_eq!(spawner.job_tracks(), ["t1", "t2"], "in queue order");
+        assert_eq!(s.summary().state, "running");
+    }
+
+    #[test]
+    fn a_restart_with_nothing_queued_is_not_paused() {
+        let spawner = FakeSpawner::holding();
+        let s = setup(&["t1"], spawner.clone());
+        s.queue.control(QueueAction::Pause).unwrap();
+        s.queue.restore().unwrap();
+        s.queue.enqueue(&ids(&["t1"]), false).unwrap();
         assert_eq!(spawner.job_tracks(), ["t1"]);
-        assert_eq!(s.status("t1"), "running");
-        spawner.release();
-        assert_eq!(s.status("t1"), "done");
     }
 
     #[test]
@@ -1197,5 +1389,295 @@ mod tests {
         assert_eq!((enqueued.queued, enqueued.skipped), (5_000, 5_000));
         assert!(took.as_millis() < 1_000, "took {took:?}");
         assert!(spawner.job_tracks().is_empty(), "storing starts nothing");
+    }
+    // ── Queue controls ──────────────────────────────────────────────────────
+
+    fn count_rows(s: &Setup, table: &str, track: &str) -> i64 {
+        s.count(&format!(
+            "SELECT COUNT(*) FROM {table} WHERE track_id = '{track}'"
+        ))
+    }
+
+    #[test]
+    fn pause_lets_running_items_finish_and_starts_nothing_new() {
+        let spawner = FakeSpawner::holding();
+        let s = setup_n(4, spawner.clone());
+        s.queue.enqueue(&tracks(4), false).unwrap();
+        lock(&s.changes).clear();
+        s.queue.control(QueueAction::Pause).unwrap();
+        assert_eq!(*lock(&s.changes), [QueueChange::Summary]);
+        assert_eq!(s.summary().state, "paused");
+
+        spawner.release();
+        spawner.release();
+        assert_eq!(
+            (s.status("t1"), s.status("t2")),
+            ("done".into(), "done".into())
+        );
+        assert_eq!(spawner.job_tracks(), ["t1", "t2"], "nothing new started");
+        assert_eq!(s.queued(), ["t3", "t4"]);
+
+        s.queue.control(QueueAction::Resume).unwrap();
+        assert_eq!(spawner.job_tracks(), tracks(4), "carries on in queue order");
+        assert_eq!(s.summary().state, "running");
+    }
+
+    #[test]
+    fn a_pause_on_an_idle_queue_is_lifted_by_new_items() {
+        let spawner = FakeSpawner::holding();
+        let s = setup(&["t1", "t2"], spawner.clone());
+        s.queue.enqueue(&ids(&["t1"]), false).unwrap();
+        s.queue.control(QueueAction::Pause).unwrap();
+        s.queue.enqueue(&ids(&["t2"]), false).unwrap();
+        spawner.release();
+        assert_eq!(spawner.job_tracks(), ["t1"], "the pause holds t2");
+
+        s.queue.control(QueueAction::ClearQueue).unwrap();
+        assert_eq!(s.summary().state, "idle");
+        s.queue.enqueue(&ids(&["t2"]), false).unwrap();
+        assert_eq!(spawner.job_tracks(), ["t1", "t2"]);
+    }
+
+    #[test]
+    fn stop_cancels_queued_items_and_running_ones_save() {
+        let spawner = FakeSpawner::holding();
+        let s = setup_n(4, spawner.clone());
+        s.queue.enqueue(&tracks(4), false).unwrap();
+        assert_eq!(s.queue.control(QueueAction::Stop).unwrap(), 2);
+        assert_eq!(
+            (s.status("t3"), s.status("t4")),
+            ("canceled".into(), "canceled".into())
+        );
+        assert_eq!(s.running(), 2, "running items carry on");
+
+        spawner.release();
+        spawner.release();
+        assert_eq!(
+            (s.status("t1"), s.status("t2")),
+            ("done".into(), "done".into())
+        );
+        assert_eq!(count_rows(&s, "sb_analysis_result", "t1"), 3);
+        assert_eq!(spawner.job_tracks(), ["t1", "t2"]);
+        assert_eq!(s.summary().state, "idle");
+        assert_eq!(s.summary().canceled, 2);
+    }
+
+    #[test]
+    fn kill_terminates_every_worker_and_writes_nothing() {
+        let spawner = FakeSpawner::holding();
+        let s = setup_n(4, spawner.clone());
+        s.queue.enqueue(&tracks(4), false).unwrap();
+        let (t1, t2) = (s.item("t1"), s.item("t2"));
+        lock(&s.events).clear();
+
+        assert_eq!(s.queue.control(QueueAction::Kill).unwrap(), 4);
+        let mut kills = lock(&spawner.kills).clone();
+        kills.sort_unstable();
+        assert_eq!(
+            kills,
+            [t1, t2],
+            "the spawner was asked to kill both workers"
+        );
+        assert_eq!(spawner.running(), 0);
+        assert_eq!(
+            (s.status("t1"), s.status("t2")),
+            ("killed".into(), "killed".into())
+        );
+        assert_eq!(
+            (s.status("t3"), s.status("t4")),
+            ("canceled".into(), "canceled".into())
+        );
+        assert_eq!(s.count("SELECT COUNT(*) FROM sb_analysis_result"), 0);
+        assert_eq!(s.count("SELECT COUNT(*) FROM sb_analysis_history"), 0);
+        assert!(lock(&s.events).is_empty(), "no result to show");
+        assert_eq!(spawner.job_tracks(), ["t1", "t2"], "nothing else started");
+        let summary = s.summary();
+        assert_eq!(
+            (summary.killed, summary.canceled, summary.state),
+            (2, 2, "idle")
+        );
+    }
+
+    #[test]
+    fn killing_one_item_frees_its_slot() {
+        let spawner = FakeSpawner::holding();
+        let s = setup_n(3, spawner.clone());
+        s.queue.enqueue(&tracks(3), false).unwrap();
+        let t1 = s.item("t1");
+        assert_eq!(
+            s.queue
+                .control(QueueAction::KillItem { item_id: t1 })
+                .unwrap(),
+            1
+        );
+        assert_eq!(*lock(&spawner.kills), [t1]);
+        assert_eq!(s.status("t1"), "killed");
+        assert_eq!(count_rows(&s, "sb_analysis_history", "t1"), 0);
+        assert_eq!(s.status("t2"), "running", "the other item carries on");
+        assert_eq!(
+            spawner.job_tracks(),
+            ["t1", "t2", "t3"],
+            "t3 takes the slot"
+        );
+
+        // Only a running item can be killed.
+        spawner.release();
+        assert_eq!(
+            s.queue
+                .control(QueueAction::KillItem {
+                    item_id: s.item("t2")
+                })
+                .unwrap(),
+            0
+        );
+        assert_eq!(s.status("t2"), "done");
+        assert_eq!(s.status("t3"), "running");
+    }
+
+    #[test]
+    fn a_killed_worker_that_finished_anyway_writes_nothing() {
+        // The kill lands as the worker is sending its result: the result is
+        // dropped, so killing always means nothing written.
+        let spawner = FakeSpawner::holding();
+        let s = setup(&["t1"], spawner.clone());
+        s.queue.enqueue(&ids(&["t1"]), false).unwrap();
+        let t1 = s.item("t1");
+        lock(&s.queue.killing).insert(t1);
+        spawner.release();
+        assert_eq!(s.status("t1"), "killed");
+        assert_eq!(s.count("SELECT COUNT(*) FROM sb_analysis_result"), 0);
+        assert!(lock(&s.queue.killing).is_empty());
+    }
+
+    #[test]
+    fn remove_takes_out_only_queued_items() {
+        let spawner = FakeSpawner::holding();
+        let s = setup_n(4, spawner.clone());
+        s.queue.enqueue(&tracks(4), false).unwrap();
+        let remove = |t: &str| {
+            s.queue
+                .control(QueueAction::RemoveItem { item_id: s.item(t) })
+                .unwrap()
+        };
+        assert_eq!(remove("t3"), 1);
+        assert_eq!(remove("t1"), 0, "t1 is running");
+        assert_eq!(s.queued(), ["t4"]);
+        spawner.release();
+        assert_eq!(spawner.job_tracks(), ["t1", "t2", "t4"]);
+    }
+
+    #[test]
+    fn reordering_changes_what_starts_next() {
+        let spawner = FakeSpawner::holding();
+        let s = setup_n(5, spawner.clone());
+        s.set_parallelism(1);
+        s.queue.enqueue(&tracks(5), false).unwrap();
+        let mv = |t: &str, to| {
+            s.queue
+                .control(QueueAction::MoveItem {
+                    item_id: s.item(t),
+                    to,
+                })
+                .unwrap()
+        };
+        assert_eq!(mv("t5", QueueMove::Front), 1);
+        assert_eq!(mv("t2", QueueMove::Down), 1);
+        assert_eq!(mv("t4", QueueMove::Up), 1);
+        assert_eq!(s.queued(), ["t5", "t3", "t4", "t2"]);
+        assert_eq!(mv("t1", QueueMove::Front), 0, "a running item doesn't move");
+        while spawner.running() > 0 {
+            spawner.release();
+        }
+        assert_eq!(spawner.job_tracks(), ["t1", "t5", "t3", "t4", "t2"]);
+    }
+
+    #[test]
+    fn clear_finished_and_clear_queue() {
+        let spawner = FakeSpawner::holding();
+        let s = setup_n(6, spawner.clone());
+        s.set_parallelism(1);
+        s.queue.enqueue(&tracks(6), false).unwrap();
+        spawner.release();
+        s.queue
+            .control(QueueAction::KillItem {
+                item_id: s.item("t2"),
+            })
+            .unwrap();
+        s.queue
+            .control(QueueAction::RemoveItem {
+                item_id: s.item("t6"),
+            })
+            .unwrap();
+        // t1 done, t2 killed, t3 running, t4 and t5 queued.
+        assert_eq!(s.queue.control(QueueAction::ClearFinished).unwrap(), 2);
+        assert_eq!(s.queue.control(QueueAction::ClearQueue).unwrap(), 2);
+        let left: Vec<(String, String)> = lock(&s.db)
+            .prepare("SELECT track_id, status FROM sb_analysis_queue")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(left, [("t3".into(), "running".into())]);
+        assert_eq!(
+            count_rows(&s, "sb_analysis_history", "t1"),
+            2,
+            "history outlives the queue"
+        );
+    }
+
+    #[test]
+    fn retry_failed_runs_failed_items_again() {
+        fn fail_t2(job: &Job) -> Outcome {
+            if job.track_id == "t2" {
+                crate::analysis::subprocess::worker_failed("boom")
+            } else {
+                ran(job)
+            }
+        }
+        let s = setup(&["t1", "t2"], FakeSpawner::new(fail_t2));
+        s.queue.enqueue(&ids(&["t1", "t2"]), false).unwrap();
+        assert_eq!(s.status("t2"), "failed");
+        let failed = s.item("t2");
+        assert_eq!(s.queue.control(QueueAction::RetryFailed).unwrap(), 1);
+        // It fails again (the fake always fails t2), as the same item.
+        assert_eq!(s.item("t2"), failed);
+        assert_eq!(s.status("t2"), "failed");
+        assert_eq!(count_rows(&s, "sb_analysis_history", "t2"), 2);
+        assert_eq!(s.status("t1"), "done", "done items stay done");
+    }
+
+    #[test]
+    fn retry_failed_lifts_a_pause_on_an_idle_queue() {
+        let s = setup(
+            &["t1"],
+            FakeSpawner::new(|_| crate::analysis::subprocess::worker_failed("boom")),
+        );
+        s.queue.enqueue(&ids(&["t1"]), false).unwrap();
+        s.queue.control(QueueAction::Pause).unwrap();
+        s.queue.control(QueueAction::RetryFailed).unwrap();
+        assert_eq!(
+            count_rows(&s, "sb_analysis_history", "t1"),
+            2,
+            "it ran again"
+        );
+    }
+
+    #[test]
+    fn queue_actions_parse_from_the_ui() {
+        let parse = |json: &str| serde_json::from_str::<QueueAction>(json).unwrap();
+        assert_eq!(parse(r#"{"kind":"pause"}"#), QueueAction::Pause);
+        assert_eq!(parse(r#"{"kind":"retryFailed"}"#), QueueAction::RetryFailed);
+        assert_eq!(
+            parse(r#"{"kind":"moveItem","itemId":3,"to":"front"}"#),
+            QueueAction::MoveItem {
+                item_id: 3,
+                to: QueueMove::Front
+            }
+        );
+        assert_eq!(
+            parse(r#"{"kind":"killItem","itemId":7}"#),
+            QueueAction::KillItem { item_id: 7 }
+        );
     }
 }
