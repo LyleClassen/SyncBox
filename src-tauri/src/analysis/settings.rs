@@ -159,7 +159,7 @@ mod tests {
         let conn = synced_db(&[]);
         assert_eq!(
             AnalysisSettings::read(&conn, 8).unwrap(),
-            settings(&["oximedia"], &Aspect::ALL, 2)
+            settings(&["oximedia", "syncbox"], &Aspect::ALL, 2)
         );
         // Never more than the cores.
         assert_eq!(AnalysisSettings::read(&conn, 1).unwrap().parallelism, 1);
@@ -193,11 +193,11 @@ mod tests {
     fn unreadable_or_unknown_values_fall_back() {
         let conn = synced_db(&[]);
         write_setting(&conn, ENGINES_KEY, "not json").unwrap();
-        write_setting(&conn, ASPECTS_KEY, r#"["key", "danceability"]"#).unwrap();
+        write_setting(&conn, ASPECTS_KEY, r#"["key", "valence"]"#).unwrap();
         write_setting(&conn, PARALLELISM_KEY, r#""three""#).unwrap();
         assert_eq!(
             AnalysisSettings::read(&conn, 8).unwrap(),
-            settings(&["oximedia"], &[Aspect::Key], 2)
+            settings(&["oximedia", "syncbox"], &[Aspect::Key], 2)
         );
     }
 
@@ -214,6 +214,16 @@ mod tests {
         assert_eq!(
             settings(&["oximedia"], &[], 1).nothing_to_analyse(),
             Some("No Aspect is turned on in Settings.")
+        );
+        // No Engine computes danceability; bitrate is only syncbox's.
+        let unsupported = Some("No enabled Engine supports the Aspects turned on in Settings.");
+        assert_eq!(
+            settings(&["oximedia", "syncbox"], &[Aspect::Danceability], 1).nothing_to_analyse(),
+            unsupported
+        );
+        assert_eq!(
+            settings(&["oximedia"], &[Aspect::Bitrate], 1).nothing_to_analyse(),
+            unsupported
         );
     }
 }

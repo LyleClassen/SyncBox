@@ -1,8 +1,11 @@
 //! The Engine interface and the static registry of Engines.
 
+use std::path::Path;
+
 use serde::{Deserialize, Serialize};
 
 use super::oximedia::OXIMEDIA;
+use super::syncbox::SYNCBOX;
 use super::{Aspect, AspectValue};
 
 /// One Aspect's value from one Engine run.
@@ -22,6 +25,16 @@ pub enum EngineError {
     Failed(String),
 }
 
+/// What an Engine analyses: one Track's file and its decoded audio.
+#[derive(Debug, Clone, Copy)]
+pub struct Input<'a> {
+    pub path: &'a Path,
+    /// Mono PCM in [-1, 1] at `sample_rate`. Empty when no Engine in the run
+    /// needs it (see [`Engine::needs_pcm`]).
+    pub pcm: &'a [f32],
+    pub sample_rate: u32,
+}
+
 /// An analyser, usually one crate behind an adapter.
 ///
 /// Contract: [`Engine::analyse`] returns results only for Aspects it was
@@ -33,16 +46,15 @@ pub trait Engine: Send + Sync {
     /// result so a changed Engine's results can be told apart.
     fn version(&self) -> &'static str;
     fn aspects(&self) -> &'static [Aspect];
-    /// Analyses mono PCM in [-1, 1] at `sample_rate`.
-    fn analyse(
-        &self,
-        pcm: &[f32],
-        sample_rate: u32,
-        aspects: &[Aspect],
-    ) -> Result<Vec<AspectResult>, EngineError>;
+    /// Whether computing `aspects` needs the decoded audio. When no Engine
+    /// in a run needs it, the Track isn't decoded.
+    fn needs_pcm(&self, _aspects: &[Aspect]) -> bool {
+        true
+    }
+    fn analyse(&self, input: Input, aspects: &[Aspect]) -> Result<Vec<AspectResult>, EngineError>;
 }
 
-static ENGINES: [&dyn Engine; 1] = [&OXIMEDIA];
+static ENGINES: [&dyn Engine; 2] = [&OXIMEDIA, &SYNCBOX];
 
 /// Every Engine SyncBox has. Adding a crate means adding its adapter here.
 pub fn engines() -> &'static [&'static dyn Engine] {
@@ -58,10 +70,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn registry_has_oximedia() {
+    fn registry_has_oximedia_and_syncbox() {
         let e = engine("oximedia").expect("oximedia is registered");
-        assert_eq!(e.aspects(), &[Aspect::Bpm, Aspect::Key]);
+        assert_eq!(
+            e.aspects(),
+            &[
+                Aspect::Bpm,
+                Aspect::Key,
+                Aspect::Energy,
+                Aspect::Loudness,
+                Aspect::Dynamics,
+                Aspect::Genre
+            ]
+        );
         assert!(e.version().starts_with("0.2.1+"));
+        let s = engine("syncbox").expect("syncbox is registered");
+        assert_eq!(s.aspects(), &[Aspect::Bitrate]);
+        assert!(!s.needs_pcm(&[Aspect::Bitrate]));
         assert!(engine("nope").is_none());
+    }
+
+    #[test]
+    fn no_engine_computes_danceability() {
+        assert!(
+            engines()
+                .iter()
+                .all(|e| !e.aspects().contains(&Aspect::Danceability))
+        );
     }
 }

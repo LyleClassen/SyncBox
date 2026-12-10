@@ -10,7 +10,7 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 
 use super::decode::{DecodeError, decode_mono};
-use super::engine::{AspectResult, Engine};
+use super::engine::{AspectResult, Engine, Input};
 use super::{Aspect, Phase};
 
 /// One Queue Item to run.
@@ -67,9 +67,10 @@ fn ms(since: Instant) -> u64 {
     since.elapsed().as_millis() as u64
 }
 
-/// Decodes `job`'s file and runs every Engine that supports one of the
-/// requested Aspects, each asked only for the Aspects it supports. Calls
-/// `on_phase` as each Phase starts.
+/// Runs every Engine that supports one of the requested Aspects, each asked
+/// only for the Aspects it supports, on one decode of `job`'s file. The file
+/// is decoded only if one of those Engines needs the audio (`decode_ms` is 0
+/// otherwise). Calls `on_phase` as each Phase starts.
 pub fn run_job(
     job: &Job,
     engines: &[&dyn Engine],
@@ -77,49 +78,60 @@ pub fn run_job(
     on_phase: &mut dyn FnMut(Phase),
 ) -> Outcome {
     let start = Instant::now();
-    on_phase(Phase::Decoding);
-    let (pcm, rate) = match decode_mono(&job.path, cancel) {
-        Ok(decoded) => decoded,
-        Err(e) => {
-            return Outcome::Failed {
-                kind: match e {
-                    DecodeError::Cancelled => "cancelled",
-                    _ => "decode",
-                }
-                .into(),
-                error: e.to_string(),
-                decode_ms: Some(ms(start)),
-                total_ms: ms(start),
-            };
-        }
-    };
-    let decode_ms = ms(start);
-
-    let runs = engines
+    let planned: Vec<(&dyn Engine, Vec<Aspect>)> = engines
         .iter()
-        .filter_map(|engine| {
+        .filter_map(|&engine| {
             let aspects: Vec<Aspect> = job
                 .aspects
                 .iter()
                 .copied()
                 .filter(|a| engine.aspects().contains(a))
                 .collect();
-            if aspects.is_empty() {
-                return None;
+            (!aspects.is_empty()).then_some((engine, aspects))
+        })
+        .collect();
+
+    let (pcm, rate) = if planned.iter().any(|(e, a)| e.needs_pcm(a)) {
+        on_phase(Phase::Decoding);
+        match decode_mono(&job.path, cancel) {
+            Ok(decoded) => decoded,
+            Err(e) => {
+                return Outcome::Failed {
+                    kind: match e {
+                        DecodeError::Cancelled => "cancelled",
+                        _ => "decode",
+                    }
+                    .into(),
+                    error: e.to_string(),
+                    decode_ms: Some(ms(start)),
+                    total_ms: ms(start),
+                };
             }
+        }
+    } else {
+        (Vec::new(), 0)
+    };
+    let decode_ms = ms(start);
+    let input = Input {
+        path: &job.path,
+        pcm: &pcm,
+        sample_rate: rate,
+    };
+
+    let runs = planned
+        .into_iter()
+        .map(|(engine, aspects)| {
             on_phase(Phase::Analysing {
                 engine: engine.id().into(),
             });
             let analyse_start = Instant::now();
-            let result = engine
-                .analyse(&pcm, rate, &aspects)
-                .map_err(|e| e.to_string());
-            Some(EngineRun {
+            let result = engine.analyse(input, &aspects).map_err(|e| e.to_string());
+            EngineRun {
                 engine: engine.id().into(),
                 version: engine.version().into(),
                 analyse_ms: ms(analyse_start),
                 result,
-            })
+            }
         })
         .collect();
     Outcome::Ran {
@@ -154,8 +166,7 @@ mod tests {
         }
         fn analyse(
             &self,
-            pcm: &[f32],
-            _: u32,
+            input: Input,
             aspects: &[Aspect],
         ) -> Result<Vec<AspectResult>, EngineError> {
             if self.fail {
@@ -165,11 +176,81 @@ mod tests {
                 .iter()
                 .map(|&aspect| AspectResult {
                     aspect,
-                    value: AspectValue::Number(pcm.len() as f64),
+                    value: AspectValue::Number(input.pcm.len() as f64),
                     confidence: None,
                 })
                 .collect())
         }
+    }
+
+    /// An Engine that reads only the file, like the bitrate.
+    struct FileOnly;
+
+    impl Engine for FileOnly {
+        fn id(&self) -> &'static str {
+            "file-only"
+        }
+        fn version(&self) -> &'static str {
+            "1"
+        }
+        fn aspects(&self) -> &'static [Aspect] {
+            &[Aspect::Bitrate]
+        }
+        fn needs_pcm(&self, _: &[Aspect]) -> bool {
+            false
+        }
+        fn analyse(&self, input: Input, _: &[Aspect]) -> Result<Vec<AspectResult>, EngineError> {
+            Ok(vec![AspectResult {
+                aspect: Aspect::Bitrate,
+                value: AspectValue::Text(input.path.display().to_string()),
+                confidence: None,
+            }])
+        }
+    }
+
+    #[test]
+    fn no_decode_when_no_engine_needs_the_audio() {
+        // The path doesn't exist, so a decode would fail the item.
+        let mut phases = Vec::new();
+        let outcome = run_job(
+            &job("Z:/not/here.wav".into(), &[Aspect::Bitrate]),
+            &[&FileOnly],
+            &AtomicBool::new(false),
+            &mut |p| phases.push(p),
+        );
+        let Outcome::Ran { runs, .. } = outcome else {
+            panic!("{outcome:?}")
+        };
+        assert_eq!(
+            phases,
+            [Phase::Analysing {
+                engine: "file-only".into()
+            }]
+        );
+        assert!(runs[0].result.is_ok());
+    }
+
+    #[test]
+    fn one_decode_when_any_engine_needs_the_audio() {
+        let path = write_temp("worker-mixed.wav", &wav());
+        let bpm = Fake {
+            id: "bpm",
+            aspects: &[Aspect::Bpm],
+            fail: false,
+        };
+        let mut phases = Vec::new();
+        let outcome = run_job(
+            &job(path.clone(), &[Aspect::Bpm, Aspect::Bitrate]),
+            &[&FileOnly, &bpm],
+            &AtomicBool::new(false),
+            &mut |p| phases.push(p),
+        );
+        assert_eq!(phases.first(), Some(&Phase::Decoding));
+        let Outcome::Ran { runs, .. } = outcome else {
+            panic!("{outcome:?}")
+        };
+        assert_eq!(runs.len(), 2);
+        let _ = std::fs::remove_file(&path);
     }
 
     fn job(path: PathBuf, aspects: &[Aspect]) -> Job {
@@ -265,9 +346,14 @@ mod tests {
 
     #[test]
     fn undecodable_file_fails() {
+        let bpm = Fake {
+            id: "bpm",
+            aspects: &[Aspect::Bpm],
+            fail: false,
+        };
         let outcome = run_job(
             &job("Z:/not/here.mp3".into(), &Aspect::ALL),
-            &[],
+            &[&bpm],
             &AtomicBool::new(false),
             &mut |_| {},
         );

@@ -59,7 +59,7 @@ One thing the user chooses to compute for each Track, such as BPM or key. It nam
 _Avoid_: Feature, metric
 
 **Engine**:
-One implementation that computes Aspects, usually one crate behind an adapter. It has a stable id, a version (the crate version plus the adapter's own) and the Aspects it supports. `oximedia` is the first.
+One implementation that computes Aspects, usually one crate behind an adapter. It has a stable id, a version (the crate version plus the adapter's own) and the Aspects it supports. `oximedia` is the first. The built-in `syncbox` Engine computes what SyncBox can work out itself, such as the bitrate.
 _Avoid_: Backend, provider, analyser
 
 **Analysis Queue**:

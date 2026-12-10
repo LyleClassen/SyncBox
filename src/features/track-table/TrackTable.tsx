@@ -18,6 +18,7 @@ import { type MouseEvent, useEffect, useMemo, useRef, useState } from "react";
 import {
   ANALYSIS_COLUMNS,
   type AnalysisColumnId,
+  isNumericAspect,
   type SortEntry,
   sortRows,
   type TrackTableRow,
@@ -83,7 +84,7 @@ function effectiveColumns(
       header: c.header,
       width: pixel(116),
       // Numbers line up on the right, like Rekordbox's BPM.
-      align: c.aspect === "bpm" ? "end" : undefined,
+      align: isNumericAspect(c.aspect) ? "end" : undefined,
       sortable: true,
     }),
   );

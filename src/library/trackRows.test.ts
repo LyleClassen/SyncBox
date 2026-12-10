@@ -5,6 +5,8 @@ import {
   formatBpm,
   formatLength,
   formatRating,
+  isNumericAspect,
+  type SortKey,
   sortRows,
   statusLabel,
   toTableRows,
@@ -186,5 +188,56 @@ describe("Analysis Results", () => {
       sortRows(rows, [{ sortKey, direction: "ascending" }]).map((r) => r.id);
     expect(ids("oximediaBpm")).toEqual(["b", "a", "c"]);
     expect(ids("oximediaKey")).toEqual(["a", "b", "c"]);
+  });
+});
+
+describe("More Aspects", () => {
+  const results = {
+    a: {
+      "syncbox:bitrate": 320,
+      "oximedia:energy": 0.95,
+      "oximedia:loudness": -8.04,
+      "oximedia:dynamics": 9.25,
+      "oximedia:genre": "rock",
+    },
+    b: {
+      "syncbox:bitrate": 128,
+      "oximedia:energy": 0,
+      "oximedia:loudness": -20,
+      "oximedia:dynamics": 14,
+      "oximedia:genre": "electronic",
+    },
+  };
+  const rows = toTableRows(
+    [track({ id: "a" }), track({ id: "b" }), track({ id: "c" })],
+    {},
+    results,
+  );
+
+  test("each Aspect is formatted", () => {
+    expect(rows[0].syncboxBitrate).toBe("320");
+    expect(rows[0].oximediaEnergy).toBe("10");
+    expect(rows[1].oximediaEnergy).toBe("1");
+    expect(rows[0].oximediaLoudness).toBe("-8.0 dB");
+    expect(rows[0].oximediaDynamics).toBe("9.3 dB");
+    expect(rows[0].oximediaGenre).toBe("rock");
+    expect(rows[2].oximediaGenre).toBe("");
+    expect(rows[2].syncboxBitrate).toBe("");
+  });
+
+  test("numbers sort as numbers and genre as text", () => {
+    const ids = (sortKey: SortKey) =>
+      sortRows(rows, [{ sortKey, direction: "ascending" }]).map((r) => r.id);
+    expect(ids("syncboxBitrate")).toEqual(["b", "a", "c"]);
+    expect(ids("oximediaLoudness")).toEqual(["b", "a", "c"]);
+    expect(ids("oximediaDynamics")).toEqual(["a", "b", "c"]);
+    expect(ids("oximediaGenre")).toEqual(["b", "a", "c"]);
+  });
+
+  test("numeric columns line up on the right", () => {
+    expect(isNumericAspect("bitrate")).toBe(true);
+    expect(isNumericAspect("loudness")).toBe(true);
+    expect(isNumericAspect("key")).toBe(false);
+    expect(isNumericAspect("genre")).toBe(false);
   });
 });

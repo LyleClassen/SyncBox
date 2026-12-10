@@ -13,6 +13,7 @@ pub mod protocol;
 pub mod queue;
 pub mod settings;
 pub mod subprocess;
+pub mod syncbox;
 pub mod worker;
 
 use rusqlite::types::Value;
@@ -26,15 +27,43 @@ pub use queue::AnalysisQueue;
 pub enum Aspect {
     Bpm,
     Key,
+    /// The true average bitrate, in kbps.
+    Bitrate,
+    /// 0–1: how loud the Track is moment to moment.
+    Energy,
+    /// Integrated loudness, in dBFS.
+    Loudness,
+    /// Dynamic range (the crest factor), in dB.
+    Dynamics,
+    /// No Engine computes it yet, so Settings shows it as unavailable.
+    Danceability,
+    /// The top genre label, as text.
+    Genre,
 }
 
 impl Aspect {
-    pub const ALL: [Aspect; 2] = [Aspect::Bpm, Aspect::Key];
+    /// Every Aspect, in display order.
+    pub const ALL: [Aspect; 8] = [
+        Aspect::Bpm,
+        Aspect::Key,
+        Aspect::Bitrate,
+        Aspect::Energy,
+        Aspect::Loudness,
+        Aspect::Dynamics,
+        Aspect::Danceability,
+        Aspect::Genre,
+    ];
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Bpm => "bpm",
             Self::Key => "key",
+            Self::Bitrate => "bitrate",
+            Self::Energy => "energy",
+            Self::Loudness => "loudness",
+            Self::Dynamics => "dynamics",
+            Self::Danceability => "danceability",
+            Self::Genre => "genre",
         }
     }
 
@@ -43,8 +72,9 @@ impl Aspect {
     }
 }
 
-/// An Analysis Result's value. BPM is a number; key is a canonical key name
-/// such as `Am` or `F#` (see [`key::Key::canonical`]).
+/// An Analysis Result's value. Key is a canonical key name such as `Am` or
+/// `F#` (see [`key::Key::canonical`]) and genre is a label; the rest are
+/// numbers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum AspectValue {
@@ -119,7 +149,7 @@ mod tests {
         for a in Aspect::ALL {
             assert_eq!(Aspect::parse(a.as_str()), Some(a));
         }
-        assert_eq!(Aspect::parse("danceability"), None);
+        assert_eq!(Aspect::parse("valence"), None);
     }
 
     #[test]

@@ -31,7 +31,44 @@ export const ANALYSIS_COLUMNS = [
     aspect: "key",
     header: "Key · oximedia",
   },
+  {
+    id: "syncboxBitrate",
+    engine: "syncbox",
+    aspect: "bitrate",
+    header: "Bitrate · syncbox",
+  },
+  {
+    id: "oximediaEnergy",
+    engine: "oximedia",
+    aspect: "energy",
+    header: "Energy · oximedia",
+  },
+  {
+    id: "oximediaLoudness",
+    engine: "oximedia",
+    aspect: "loudness",
+    header: "Loudness · oximedia",
+  },
+  {
+    id: "oximediaDynamics",
+    engine: "oximedia",
+    aspect: "dynamics",
+    header: "Dynamics · oximedia",
+  },
+  {
+    id: "oximediaGenre",
+    engine: "oximedia",
+    aspect: "genre",
+    header: "Genre · oximedia",
+  },
 ] as const;
+
+/** Aspects whose values are text, sorted alphabetically rather than as numbers. */
+const TEXT_ASPECTS = new Set<string>(["genre"]);
+
+/** Whether an analysis column holds numbers, which line up on the right. */
+export const isNumericAspect = (aspect: string) =>
+  aspect !== "key" && !TEXT_ASPECTS.has(aspect);
 
 export type AnalysisColumnId = (typeof ANALYSIS_COLUMNS)[number]["id"];
 
@@ -117,7 +154,23 @@ function analysed(
     const camelot = toCamelot(value);
     return [camelot, camelotOrder(camelot)];
   }
-  return ["", null];
+  if (aspect === "genre" && typeof value === "string") {
+    // Sorted by its text, so no sort value.
+    return [value, null];
+  }
+  if (typeof value !== "number" || !Number.isFinite(value)) return ["", null];
+  switch (aspect) {
+    case "bitrate":
+      return [value > 0 ? String(Math.round(value)) : "", value];
+    case "energy":
+      // 0–1, shown 1–10 as mixxxa did.
+      return [String(Math.round(value * 9 + 1)), value];
+    case "loudness":
+    case "dynamics":
+      return [`${value.toFixed(1)} dB`, value];
+    default:
+      return ["", null];
+  }
 }
 
 export function toTableRows(
@@ -212,7 +265,9 @@ const NUMERIC_KEYS = new Set<string>([
   "bitrate",
   "rating",
   "key",
-  ...ANALYSIS_COLUMNS.map((c) => c.id),
+  ...ANALYSIS_COLUMNS.filter((c) => !TEXT_ASPECTS.has(c.aspect)).map(
+    (c) => c.id,
+  ),
 ]);
 
 function compare(a: TrackTableRow, b: TrackTableRow, key: SortKey): number {
@@ -225,7 +280,7 @@ function compare(a: TrackTableRow, b: TrackTableRow, key: SortKey): number {
     if (bv == null) return -1;
     return av - bv;
   }
-  type TextKey = "title" | "artist" | "album" | "status";
+  type TextKey = "title" | "artist" | "album" | "status" | "oximediaGenre";
   const av = a[key as TextKey];
   const bv = b[key as TextKey];
   if (!av && !bv) return 0;
