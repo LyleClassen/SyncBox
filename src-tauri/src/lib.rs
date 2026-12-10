@@ -9,7 +9,8 @@ use std::time::Duration;
 use tauri::{Emitter, Manager};
 
 use analysis::events::{QUEUE_CHANGED_EVENT, Throttle, queue_changed};
-use analysis::queue::{ITEM_FINISHED_EVENT, PARALLELISM};
+use analysis::queue::ITEM_FINISHED_EVENT;
+use analysis::settings;
 use analysis::subprocess::ProcessSpawner;
 use analysis::{AnalysisQueue, commands as analyse};
 use library::{Library, commands, local_db};
@@ -32,7 +33,8 @@ pub fn run() {
                 let handle = handle.clone();
                 move |changes| {
                     let conn = db.lock().unwrap_or_else(|e| e.into_inner());
-                    match queue_changed(&conn, &changes, PARALLELISM) {
+                    let parallelism = settings::parallelism(&conn) as i64;
+                    match queue_changed(&conn, &changes, parallelism) {
                         Ok(event) => {
                             drop(conn);
                             let _ = handle.emit(QUEUE_CHANGED_EVENT, event);
@@ -84,6 +86,9 @@ pub fn run() {
             analyse::analyse_tracks,
             analyse::get_analysis_results,
             analyse::analysis_snapshot,
+            analyse::analysis_settings_get,
+            analyse::analysis_settings_set,
+            analyse::analysis_engines,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

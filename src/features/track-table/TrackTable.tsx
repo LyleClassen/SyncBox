@@ -237,6 +237,8 @@ interface Props {
   onLoad: (row: TrackTableRow) => void;
   /** Queue these Tracks for analysis. */
   onAnalyse: (trackIds: string[]) => void;
+  /** Why Analyse is unavailable (nothing enabled in Settings), if it is. */
+  analyseDisabledReason?: string | null;
   /** Changes when another list is shown; clears the selection. */
   listKey: string;
   /** The optional columns to show (see ColumnsMenu). */
@@ -252,6 +254,7 @@ export function TrackTable({
   emptyDescription,
   onLoad,
   onAnalyse,
+  analyseDisabledReason,
   listKey,
   optionalColumns,
   reveal,
@@ -355,7 +358,7 @@ export function TrackTable({
     >
       <ContextMenu
         label="Track menu"
-        menuWidth={200}
+        menuWidth={240}
         size="sm"
         menuContent={
           <ContextMenuItem
@@ -364,6 +367,8 @@ export function TrackTable({
                 ? `Analyse ${menuIds.length} Tracks`
                 : "Analyse"
             }
+            isDisabled={!!analyseDisabledReason}
+            description={analyseDisabledReason ?? undefined}
             onClick={() => onAnalyse(menuIds)}
           />
         }

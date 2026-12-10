@@ -11,6 +11,7 @@ pub mod key;
 pub mod oximedia;
 pub mod protocol;
 pub mod queue;
+pub mod settings;
 pub mod subprocess;
 pub mod worker;
 

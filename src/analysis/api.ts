@@ -120,3 +120,42 @@ export const onAnalysisQueueChanged = (
   handler: (changed: QueueChanged) => void,
 ): Promise<UnlistenFn> =>
   listen<QueueChanged>("analysis-queue-changed", (e) => handler(e.payload));
+
+// ── Settings ─────────────────────────────────────────────────────────────────
+
+/** Which Engines run, which Aspects are computed, and the Parallelism. */
+export interface AnalysisSettings {
+  /** Enabled Engine ids. */
+  engines: string[];
+  /** Enabled Aspects. */
+  aspects: string[];
+  /** How many Queue Items may run at once: 1 up to the cores. */
+  parallelism: number;
+}
+
+/** One Engine in the registry. */
+export interface EngineInfo {
+  id: string;
+  version: string;
+  /** The Aspects it can compute. */
+  aspects: string[];
+}
+
+/** What the Settings tab offers. */
+export interface EngineCatalog {
+  engines: EngineInfo[];
+  /** Every Aspect SyncBox knows, in display order. */
+  aspects: string[];
+  /** The most Parallelism allowed. */
+  cores: number;
+}
+
+export const getAnalysisSettings = () =>
+  invoke<AnalysisSettings>("analysis_settings_get");
+
+/** Stores Settings; resolves with them as stored (put in range). */
+export const setAnalysisSettings = (settings: AnalysisSettings) =>
+  invoke<AnalysisSettings>("analysis_settings_set", { settings });
+
+export const getAnalysisEngines = () =>
+  invoke<EngineCatalog>("analysis_engines");
