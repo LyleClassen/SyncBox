@@ -74,6 +74,10 @@ _Avoid_: Job, task
 The stage a running Queue Item is in: checking the file, decoding, analysing with an Engine, or saving. Not the same thing as the phases of a Sync.
 _Avoid_: Step, stage
 
+**Analysis Worker**:
+The child process that decodes and analyses one Queue Item: the SyncBox executable itself, started with a hidden argument. It reports Phases and its result to SyncBox and never touches the Local DB (ADR-0005).
+_Avoid_: Sidecar, job runner
+
 **Parallelism**:
 How many Queue Items may run at once. Fixed at 1 for now.
 _Avoid_: Concurrency, threads, workers

@@ -4989,6 +4989,7 @@ dependencies = [
  "diesel",
  "log",
  "oximedia-mir",
+ "rayon",
  "rbox",
  "rodio",
  "rusqlite",

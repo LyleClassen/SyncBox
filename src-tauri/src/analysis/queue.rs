@@ -2,21 +2,21 @@
 //! run one at a time (Parallelism 1 for now).
 //!
 //! The queue checks each Track's file, hands playable ones to a
-//! [`WorkerSpawner`] and writes the [`Outcome`] when the worker is done. It
+//! [`WorkerSpawner`] (in the app, an Analysis Worker process), stores each
+//! Phase the worker reports, and writes the [`Outcome`] when it is done. It
 //! holds the Local DB lock only for the short claim and finish transactions;
 //! decoding and analysing hold no lock, so reads (and playback, which never
 //! touches the Local DB) stay responsive.
 
 use std::path::Path;
-use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use rusqlite::Connection;
 use serde::Serialize;
 
 use super::engine::engines;
-use super::worker::{Job, Outcome, run_job};
-use super::{Aspect, now_ms};
+use super::worker::{Job, Outcome};
+use super::{Aspect, Phase, now_ms};
 use crate::library::local_db::{self, Enqueued, FinishedItem, NewHistory, NewResult};
 use crate::library::track_file::FileCheck;
 
@@ -25,51 +25,20 @@ pub const ITEM_FINISHED_EVENT: &str = "analysis-item-finished";
 
 pub type SharedDb = Arc<Mutex<Connection>>;
 
+/// Called with each Phase a worker reports.
+pub type PhaseFn = Box<dyn FnMut(Phase) + Send>;
+/// Called with a worker's outcome.
+pub type DoneFn = Box<dyn FnOnce(Outcome) + Send>;
+
 /// Runs a Queue Item somewhere other than the caller's thread.
 pub trait WorkerSpawner: Send + Sync {
-    /// Starts `job` and calls `done` with its outcome, exactly once.
-    fn spawn(&self, job: Job, done: Box<dyn FnOnce(Outcome) + Send>);
-}
+    /// Starts `job`. Calls `on_phase` as each Phase starts, then `done`
+    /// with its outcome, exactly once.
+    fn spawn(&self, job: Job, on_phase: PhaseFn, done: DoneFn);
 
-/// Runs each Queue Item on its own background thread.
-///
-/// The release build has `panic = "abort"`, so a panic inside an Engine
-/// there takes the whole app down; `catch_unwind` only helps in dev builds.
-/// Running the worker in a subprocess removes that risk.
-pub struct ThreadSpawner;
-
-impl WorkerSpawner for ThreadSpawner {
-    fn spawn(&self, job: Job, done: Box<dyn FnOnce(Outcome) + Send>) {
-        let done = Arc::new(Mutex::new(Some(done)));
-        let in_thread = done.clone();
-        let spawned = std::thread::Builder::new()
-            .name("syncbox-analysis".into())
-            .spawn(move || {
-                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    run_job(&job, engines(), &AtomicBool::new(false))
-                }))
-                .unwrap_or_else(|_| worker_failed("The analysis worker crashed."));
-                if let Some(done) = lock(&in_thread).take() {
-                    done(outcome);
-                }
-            });
-        if let Err(e) = spawned
-            && let Some(done) = lock(&done).take()
-        {
-            done(worker_failed(&format!(
-                "Could not start the analysis worker: {e}"
-            )));
-        }
-    }
-}
-
-fn worker_failed(error: &str) -> Outcome {
-    Outcome::Failed {
-        kind: "worker".into(),
-        error: error.into(),
-        decode_ms: None,
-        total_ms: 0,
-    }
+    /// Terminates the worker running this Queue Item, if there is one. Its
+    /// `done` then gets a `killed` outcome. Returns whether one was running.
+    fn kill(&self, item_id: i64) -> bool;
 }
 
 /// Sent to the UI when a Queue Item ends.
@@ -168,11 +137,15 @@ impl AnalysisQueue {
                         item_id: item.item_id,
                         track_id: item.track_id.clone(),
                         path,
+                        engines: engines().iter().map(|e| e.id().into()).collect(),
                         aspects: Aspect::ALL.to_vec(),
                     };
                     let queue = Arc::clone(self);
+                    let phases = Arc::clone(self);
+                    let item_id = item.item_id;
                     self.spawner.spawn(
                         job,
+                        Box::new(move |phase| phases.set_phase(item_id, &phase)),
                         Box::new(move |outcome| {
                             queue.finish(item.item_id, &item.track_id, outcome)
                         }),
@@ -184,9 +157,16 @@ impl AnalysisQueue {
     }
 
     fn finish(self: &Arc<Self>, item_id: i64, track_id: &str, outcome: Outcome) {
+        self.set_phase(item_id, &Phase::Saving);
         self.record(item_id, track_id, outcome);
         *lock(&self.running) = None;
         self.pump();
+    }
+
+    fn set_phase(&self, item_id: i64, phase: &Phase) {
+        if let Err(e) = local_db::set_analysis_phase(&lock(&self.db), item_id, phase) {
+            log::warn!("Could not store the Phase of Queue Item {item_id}: {e}");
+        }
     }
 
     /// Writes how a Queue Item ended and tells the UI.
@@ -288,7 +268,7 @@ fn finished_item(item_id: i64, track_id: &str, outcome: Outcome, now: i64) -> Fi
 
 #[cfg(test)]
 mod tests {
-    use std::sync::atomic::Ordering;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::*;
     use crate::analysis::AspectValue;
@@ -296,15 +276,13 @@ mod tests {
     use crate::analysis::worker::EngineRun;
     use crate::library::local_db::test_support::{count, resync, synced_db};
 
-    type Done = Box<dyn FnOnce(Outcome) + Send>;
-
     /// Records jobs. Runs them at once with `outcome`, or holds them until
     /// [`FakeSpawner::release`] when `hold` is set.
     struct FakeSpawner {
         outcome: fn(&Job) -> Outcome,
         hold: bool,
         jobs: Mutex<Vec<Job>>,
-        held: Mutex<Vec<Done>>,
+        held: Mutex<Vec<(PhaseFn, DoneFn)>>,
     }
 
     impl FakeSpawner {
@@ -335,20 +313,35 @@ mod tests {
 
         /// Finishes the oldest held job.
         fn release(&self) {
-            let done = lock(&self.held).remove(0);
+            let (on_phase, done) = lock(&self.held).remove(0);
             let job = lock(&self.jobs).last().cloned().unwrap();
-            done((self.outcome)(&job));
+            self.run(&job, on_phase, done);
+        }
+
+        /// Reports the Phases a real worker would, then the outcome.
+        fn run(&self, job: &Job, mut on_phase: PhaseFn, done: DoneFn) {
+            on_phase(Phase::Decoding);
+            for engine in &job.engines {
+                on_phase(Phase::Analysing {
+                    engine: engine.clone(),
+                });
+            }
+            done((self.outcome)(job));
         }
     }
 
     impl WorkerSpawner for FakeSpawner {
-        fn spawn(&self, job: Job, done: Done) {
+        fn spawn(&self, job: Job, on_phase: PhaseFn, done: DoneFn) {
             lock(&self.jobs).push(job.clone());
             if self.hold {
-                lock(&self.held).push(done);
+                lock(&self.held).push((on_phase, done));
             } else {
-                done((self.outcome)(&job));
+                self.run(&job, on_phase, done);
             }
+        }
+
+        fn kill(&self, _: i64) -> bool {
+            false
         }
     }
 
@@ -479,6 +472,71 @@ mod tests {
                 track_id: "t1".into(),
                 status: "done"
             }]
+        );
+    }
+
+    #[test]
+    fn phases_are_stored_as_the_worker_reports_them() {
+        let spawner = FakeSpawner::holding();
+        let s = setup(&["t1"], spawner.clone());
+        // Log every Phase written to the queue, in order.
+        lock(&s.db)
+            .execute_batch(
+                "CREATE TABLE phase_log (n INTEGER PRIMARY KEY, phase TEXT, engine TEXT);
+                 CREATE TRIGGER log_phase AFTER UPDATE OF phase ON sb_analysis_queue
+                 BEGIN INSERT INTO phase_log (phase, engine) VALUES (NEW.phase, NEW.phase_engine); END;",
+            )
+            .unwrap();
+        s.queue.enqueue(&ids(&["t1"])).unwrap();
+        assert_eq!(
+            lock(&spawner.jobs)[0].engines,
+            ["oximedia"],
+            "the worker is asked for every Engine"
+        );
+        spawner.release();
+        let log: Vec<(Option<String>, Option<String>)> = lock(&s.db)
+            .prepare("SELECT phase, engine FROM phase_log ORDER BY n")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let p = |phase: &str, engine: Option<&str>| (Some(phase.into()), engine.map(Into::into));
+        assert_eq!(
+            log,
+            [
+                p("decoding", None),
+                p("analysing", Some("oximedia")),
+                p("saving", None),
+                // A finished item has no Phase.
+                (None, None),
+            ]
+        );
+        assert_eq!(s.status("t1"), "done");
+    }
+
+    #[test]
+    fn a_worker_crash_fails_only_its_item() {
+        fn crash_t1(job: &Job) -> Outcome {
+            if job.track_id == "t1" {
+                crate::analysis::subprocess::worker_failed(
+                    "The analysis worker stopped unexpectedly (exit code: 101).",
+                )
+            } else {
+                ran(job)
+            }
+        }
+        let s = setup(&["t1", "t2"], FakeSpawner::new(crash_t1));
+        s.queue.enqueue(&ids(&["t1", "t2"])).unwrap();
+        assert_eq!(s.status("t1"), "failed");
+        assert_eq!(s.status("t2"), "done");
+        assert_eq!(
+            s.count(
+                "SELECT COUNT(*) FROM sb_analysis_history
+                 WHERE track_id = 't1' AND error_kind = 'worker'
+                   AND error LIKE 'The analysis worker stopped unexpectedly%'"
+            ),
+            1
         );
     }
 

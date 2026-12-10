@@ -75,6 +75,8 @@ CREATE TABLE IF NOT EXISTS sb_analysis_queue (
     id          INTEGER PRIMARY KEY AUTOINCREMENT,
     track_id    TEXT NOT NULL,     -- Rekordbox Track id (ADR-0003)
     status      TEXT NOT NULL,     -- pending | running | done | failed
+    phase       TEXT,              -- while running: decoding | analysing | saving
+    phase_engine TEXT,             -- the Engine, while analysing
     error       TEXT,
     queued_at   INTEGER NOT NULL,  -- ms since UNIX epoch
     started_at  INTEGER,
@@ -135,14 +137,22 @@ pub fn init(conn: &Connection) -> rusqlite::Result<()> {
 /// Brings a Local DB made by an older SyncBox up to [`SCHEMA`]. `CREATE TABLE
 /// IF NOT EXISTS` never adds columns to a table that already exists.
 fn migrate(conn: &Connection) -> rusqlite::Result<()> {
-    let has_anlz_path: bool = conn.query_row(
-        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('rb_track') WHERE name = 'anlz_path')",
-        [],
+    // Filled in by the next Sync; until then these Tracks show no Beat Grid.
+    add_column(conn, "rb_track", "anlz_path", "TEXT")?;
+    add_column(conn, "sb_analysis_queue", "phase", "TEXT")?;
+    add_column(conn, "sb_analysis_queue", "phase_engine", "TEXT")?;
+    Ok(())
+}
+
+/// Adds a nullable column to `table` unless it already has it.
+fn add_column(conn: &Connection, table: &str, column: &str, ty: &str) -> rusqlite::Result<()> {
+    let has: bool = conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info(?1) WHERE name = ?2)",
+        [table, column],
         |r| r.get(0),
     )?;
-    if !has_anlz_path {
-        // Filled in by the next Sync; until then these Tracks show no Beat Grid.
-        conn.execute("ALTER TABLE rb_track ADD COLUMN anlz_path TEXT", [])?;
+    if !has {
+        conn.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {ty}"), [])?;
     }
     Ok(())
 }
@@ -683,9 +693,24 @@ pub fn claim_next_analysis(
 /// crashed) back to pending. Returns how many.
 pub fn reset_running_analysis(conn: &Connection) -> rusqlite::Result<usize> {
     conn.execute(
-        "UPDATE sb_analysis_queue SET status = 'pending', started_at = NULL WHERE status = 'running'",
+        "UPDATE sb_analysis_queue
+         SET status = 'pending', started_at = NULL, phase = NULL, phase_engine = NULL
+         WHERE status = 'running'",
         [],
     )
+}
+
+/// Stores the Phase a running Queue Item is in.
+pub fn set_analysis_phase(
+    conn: &Connection,
+    item_id: i64,
+    phase: &crate::analysis::Phase,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE sb_analysis_queue SET phase = ?2, phase_engine = ?3 WHERE id = ?1",
+        params![item_id, phase.as_str(), phase.engine()],
+    )?;
+    Ok(())
 }
 
 /// One Analysis Result to store.
@@ -779,7 +804,9 @@ pub fn finish_analysis(conn: &mut Connection, item: &FinishedItem) -> rusqlite::
         }
     }
     tx.execute(
-        "UPDATE sb_analysis_queue SET status = ?2, error = ?3, finished_at = ?4 WHERE id = ?1",
+        "UPDATE sb_analysis_queue
+         SET status = ?2, error = ?3, finished_at = ?4, phase = NULL, phase_engine = NULL
+         WHERE id = ?1",
         params![item.item_id, item.status, item.error, item.now],
     )?;
     tx.commit()?;
@@ -1254,6 +1281,42 @@ mod tests {
         assert_eq!(
             track_anlz_path(&conn, "t1").unwrap().as_deref(),
             Some("x.DAT")
+        );
+    }
+
+    #[test]
+    fn migrates_old_analysis_queue_without_phase() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sb_analysis_queue (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, track_id TEXT NOT NULL,
+                status TEXT NOT NULL, error TEXT, queued_at INTEGER NOT NULL,
+                started_at INTEGER, finished_at INTEGER
+             );
+             INSERT INTO sb_analysis_queue (track_id, status, queued_at) VALUES ('t1', 'running', 1);",
+        )
+        .unwrap();
+        init(&conn).unwrap();
+        init(&conn).unwrap();
+        let phase = crate::analysis::Phase::Analysing {
+            engine: "oximedia".into(),
+        };
+        set_analysis_phase(&conn, 1, &phase).unwrap();
+        let stored: (String, String) = conn
+            .query_row(
+                "SELECT phase, phase_engine FROM sb_analysis_queue WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(stored, ("analysing".into(), "oximedia".into()));
+        reset_running_analysis(&conn).unwrap();
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT COUNT(*) FROM sb_analysis_queue WHERE phase IS NULL AND phase_engine IS NULL"
+            ),
+            1
         );
     }
 

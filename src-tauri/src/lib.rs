@@ -7,7 +7,8 @@ use std::sync::Arc;
 
 use tauri::{Emitter, Manager};
 
-use analysis::queue::{ITEM_FINISHED_EVENT, ThreadSpawner};
+use analysis::queue::ITEM_FINISHED_EVENT;
+use analysis::subprocess::ProcessSpawner;
 use analysis::{AnalysisQueue, commands as analyse};
 use library::{Library, commands, local_db};
 use playback::commands as play;
@@ -25,7 +26,7 @@ pub fn run() {
             let handle = app.handle().clone();
             let queue = AnalysisQueue::new(
                 library.shared_db(),
-                Arc::new(ThreadSpawner),
+                Arc::new(ProcessSpawner::from_current_exe()?),
                 std::path::Path::exists,
                 move |finished| {
                     let _ = handle.emit(ITEM_FINISHED_EVENT, finished);
