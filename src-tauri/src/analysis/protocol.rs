@@ -100,6 +100,7 @@ mod tests {
             Phase::Decoding,
             Phase::Analysing {
                 engine: "oximedia".into(),
+                aspects: vec![Aspect::Bpm, Aspect::Key],
             },
         ] {
             let msg = WorkerMessage::Phase {
@@ -118,6 +119,7 @@ mod tests {
             &WorkerMessage::Phase {
                 phase: Phase::Analysing {
                     engine: "oximedia".into(),
+                    aspects: vec![Aspect::Bpm],
                 },
                 elapsed_ms: 5,
             },
@@ -125,7 +127,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             String::from_utf8(buf).unwrap(),
-            "{\"type\":\"phase\",\"phase\":{\"phase\":\"analysing\",\"engine\":\"oximedia\"},\"elapsedMs\":5}\n"
+            "{\"type\":\"phase\",\"phase\":{\"phase\":\"analysing\",\"engine\":\"oximedia\",\"aspects\":[\"bpm\"]},\"elapsedMs\":5}\n"
         );
     }
 

@@ -121,11 +121,26 @@ pub fn run_job(
     let runs = planned
         .into_iter()
         .map(|(engine, aspects)| {
+            // Every planned Aspect first, then each step the Engine reports,
+            // skipping a step that names the same Aspects as the last.
+            let mut last = aspects.clone();
             on_phase(Phase::Analysing {
                 engine: engine.id().into(),
+                aspects: last.clone(),
             });
+            let mut step = |now: &[Aspect]| {
+                if now != last.as_slice() {
+                    last = now.to_vec();
+                    on_phase(Phase::Analysing {
+                        engine: engine.id().into(),
+                        aspects: last.clone(),
+                    });
+                }
+            };
             let analyse_start = Instant::now();
-            let result = engine.analyse(input, &aspects).map_err(|e| e.to_string());
+            let result = engine
+                .analyse(input, &aspects, &mut step)
+                .map_err(|e| e.to_string());
             EngineRun {
                 engine: engine.id().into(),
                 version: engine.version().into(),
@@ -168,9 +183,14 @@ mod tests {
             &self,
             input: Input,
             aspects: &[Aspect],
+            step: &mut dyn FnMut(&[Aspect]),
         ) -> Result<Vec<AspectResult>, EngineError> {
             if self.fail {
                 return Err(EngineError::Failed("boom".into()));
+            }
+            // One step per Aspect.
+            for &a in aspects {
+                step(&[a]);
             }
             Ok(aspects
                 .iter()
@@ -199,7 +219,12 @@ mod tests {
         fn needs_pcm(&self, _: &[Aspect]) -> bool {
             false
         }
-        fn analyse(&self, input: Input, _: &[Aspect]) -> Result<Vec<AspectResult>, EngineError> {
+        fn analyse(
+            &self,
+            input: Input,
+            _: &[Aspect],
+            _: &mut dyn FnMut(&[Aspect]),
+        ) -> Result<Vec<AspectResult>, EngineError> {
             Ok(vec![AspectResult {
                 aspect: Aspect::Bitrate,
                 value: AspectValue::Text(input.path.display().to_string()),
@@ -224,7 +249,8 @@ mod tests {
         assert_eq!(
             phases,
             [Phase::Analysing {
-                engine: "file-only".into()
+                engine: "file-only".into(),
+                aspects: vec![Aspect::Bitrate],
             }]
         );
         assert!(runs[0].result.is_ok());
@@ -319,8 +345,45 @@ mod tests {
             &AtomicBool::new(false),
             &mut |p| phases.push(p),
         );
-        let analysing = |e: &str| Phase::Analysing { engine: e.into() };
-        assert_eq!(phases, [Phase::Decoding, analysing("a"), analysing("b")]);
+        let analysing = |e: &str, a: Aspect| Phase::Analysing {
+            engine: e.into(),
+            aspects: vec![a],
+        };
+        assert_eq!(
+            phases,
+            [
+                Phase::Decoding,
+                analysing("a", Aspect::Bpm),
+                analysing("b", Aspect::Key)
+            ]
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn reports_every_planned_aspect_then_each_step() {
+        let path = write_temp("worker-steps.wav", &wav());
+        let both = Fake {
+            id: "both",
+            aspects: &[Aspect::Bpm, Aspect::Key],
+            fail: false,
+        };
+        let mut phases = Vec::new();
+        run_job(
+            &job(path.clone(), &Aspect::ALL),
+            &[&both],
+            &AtomicBool::new(false),
+            &mut |p| phases.push(p),
+        );
+        let aspects: Vec<_> = phases.iter().filter_map(Phase::aspects).collect();
+        assert_eq!(
+            aspects,
+            [
+                &[Aspect::Bpm, Aspect::Key][..],
+                &[Aspect::Bpm],
+                &[Aspect::Key]
+            ]
+        );
         let _ = std::fs::remove_file(&path);
     }
 

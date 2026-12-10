@@ -44,6 +44,7 @@ function item(overrides: Partial<QueueItem> = {}): QueueItem {
     status: "queued",
     phase: null,
     engine: null,
+    aspects: null,
     error: null,
     queuedAt: 0,
     startedAt: null,
@@ -61,6 +62,23 @@ describe("phaseLabel", () => {
     expect(running("analysing", "oximedia")).toBe("Analysing with oximedia");
     expect(running("analysing")).toBe("Analysing");
     expect(running("saving")).toBe("Saving");
+  });
+
+  test("names the Aspects being analysed", () => {
+    const analysing = (aspects: string[]) =>
+      phaseLabel(
+        item({
+          status: "running",
+          phase: "analysing",
+          engine: "oximedia",
+          aspects,
+        }),
+      );
+    expect(analysing(["bpm", "key", "genre"])).toBe(
+      "Analysing BPM, Key, Genre with oximedia",
+    );
+    expect(analysing(["loudness"])).toBe("Analysing Loudness with oximedia");
+    expect(analysing([])).toBe("Analysing with oximedia");
   });
 
   test("names the status of an item that isn't running", () => {

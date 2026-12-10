@@ -606,6 +606,7 @@ mod tests {
             for engine in &job.engines {
                 on_phase(Phase::Analysing {
                     engine: engine.clone(),
+                    aspects: job.aspects.clone(),
                 });
             }
             done((self.outcome)(job));
@@ -832,9 +833,10 @@ mod tests {
         // Log every Phase written to the queue, in order.
         lock(&s.db)
             .execute_batch(
-                "CREATE TABLE phase_log (n INTEGER PRIMARY KEY, phase TEXT, engine TEXT);
+                "CREATE TABLE phase_log (n INTEGER PRIMARY KEY, phase TEXT, engine TEXT, aspects TEXT);
                  CREATE TRIGGER log_phase AFTER UPDATE OF phase ON sb_analysis_queue
-                 BEGIN INSERT INTO phase_log (phase, engine) VALUES (NEW.phase, NEW.phase_engine); END;",
+                 BEGIN INSERT INTO phase_log (phase, engine, aspects)
+                       VALUES (NEW.phase, NEW.phase_engine, NEW.phase_aspects); END;",
             )
             .unwrap();
         s.queue.enqueue(&ids(&["t1"]), false).unwrap();
@@ -844,22 +846,29 @@ mod tests {
             "the worker is asked for every Engine"
         );
         spawner.release();
-        let log: Vec<(Option<String>, Option<String>)> = lock(&s.db)
-            .prepare("SELECT phase, engine FROM phase_log ORDER BY n")
+        type Row = (Option<String>, Option<String>, Option<String>);
+        let log: Vec<Row> = lock(&s.db)
+            .prepare("SELECT phase, engine, aspects FROM phase_log ORDER BY n")
             .unwrap()
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
             .unwrap()
             .collect::<rusqlite::Result<_>>()
             .unwrap();
-        let p = |phase: &str, engine: Option<&str>| (Some(phase.into()), engine.map(Into::into));
+        let p = |phase: &str, engine: Option<&str>, aspects: Option<&str>| {
+            (
+                Some(phase.into()),
+                engine.map(Into::into),
+                aspects.map(Into::into),
+            )
+        };
         assert_eq!(
             log,
             [
-                p("decoding", None),
-                p("analysing", Some("oximedia")),
-                p("saving", None),
+                p("decoding", None, None),
+                p("analysing", Some("oximedia"), Some(r#"["bpm","key"]"#)),
+                p("saving", None, None),
                 // A finished item has no Phase.
-                (None, None),
+                (None, None, None),
             ]
         );
         assert_eq!(s.status("t1"), "done");

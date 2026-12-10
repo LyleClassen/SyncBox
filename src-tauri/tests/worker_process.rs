@@ -75,10 +75,18 @@ fn start(spawner: &ProcessSpawner, job: Job) -> (Arc<Mutex<Vec<Phase>>>, mpsc::R
     (phases, rx)
 }
 
-fn analysing() -> Phase {
+/// oximedia's Aspects at once, or just `step`.
+fn oximedia(step: &[Aspect]) -> Phase {
     Phase::Analysing {
         engine: "oximedia".into(),
+        aspects: step.to_vec(),
     }
+}
+
+/// The first Analysing Phase: every Aspect oximedia was asked for.
+fn analysing() -> Phase {
+    use Aspect::*;
+    oximedia(&[Bpm, Key, Energy, Loudness, Dynamics, Genre])
 }
 
 #[test]
@@ -91,7 +99,18 @@ fn a_worker_analyses_a_file_and_exits() {
     };
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0].engine, "oximedia");
-    assert_eq!(*phases.lock().unwrap(), [Phase::Decoding, analysing()]);
+    use Aspect::*;
+    assert_eq!(
+        *phases.lock().unwrap(),
+        [
+            Phase::Decoding,
+            analysing(),
+            oximedia(&[Bpm, Key, Genre]),
+            oximedia(&[Energy]),
+            oximedia(&[Loudness]),
+            oximedia(&[Dynamics]),
+        ]
+    );
     // `done` comes after the process has been waited on: nothing to kill.
     assert!(!spawner.kill(1));
 }

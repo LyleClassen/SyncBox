@@ -39,6 +39,8 @@ pub struct Input<'a> {
 ///
 /// Contract: [`Engine::analyse`] returns results only for Aspects it was
 /// asked for, and silently ignores requested Aspects it doesn't support.
+/// It may call `step` with the Aspects it is starting on, so the queue can
+/// show them; an Engine that never calls it shows every requested Aspect.
 pub trait Engine: Send + Sync {
     /// Stable id, stored with every result (e.g. `oximedia`).
     fn id(&self) -> &'static str;
@@ -51,7 +53,12 @@ pub trait Engine: Send + Sync {
     fn needs_pcm(&self, _aspects: &[Aspect]) -> bool {
         true
     }
-    fn analyse(&self, input: Input, aspects: &[Aspect]) -> Result<Vec<AspectResult>, EngineError>;
+    fn analyse(
+        &self,
+        input: Input,
+        aspects: &[Aspect],
+        step: &mut dyn FnMut(&[Aspect]),
+    ) -> Result<Vec<AspectResult>, EngineError>;
 }
 
 static ENGINES: [&dyn Engine; 2] = [&OXIMEDIA, &SYNCBOX];

@@ -10,6 +10,7 @@ import type {
   QueueRunState,
   QueueSummary,
 } from "./api";
+import { aspectLabel } from "./settingsView";
 
 export const STATUS_LABELS: Record<QueueItemStatus, string> = {
   running: "Running",
@@ -112,14 +113,18 @@ export function itemActions(item: QueueItem): ItemAction[] {
 
 /** What a Queue Item is doing, in words: its Phase while it runs. */
 export function phaseLabel(
-  item: Pick<QueueItem, "status" | "phase" | "engine">,
+  item: Pick<QueueItem, "status" | "phase" | "engine" | "aspects">,
 ): string {
   if (item.status !== "running") return STATUS_LABELS[item.status];
   switch (item.phase) {
     case "decoding":
       return "Decoding";
-    case "analysing":
-      return item.engine ? `Analysing with ${item.engine}` : "Analysing";
+    case "analysing": {
+      const what = item.aspects?.length
+        ? `Analysing ${item.aspects.map(aspectLabel).join(", ")}`
+        : "Analysing";
+      return item.engine ? `${what} with ${item.engine}` : what;
+    }
     case "saving":
       return "Saving";
     default:

@@ -43,7 +43,12 @@ impl Engine for Syncbox {
         false
     }
 
-    fn analyse(&self, input: Input, aspects: &[Aspect]) -> Result<Vec<AspectResult>, EngineError> {
+    fn analyse(
+        &self,
+        input: Input,
+        aspects: &[Aspect],
+        _step: &mut dyn FnMut(&[Aspect]),
+    ) -> Result<Vec<AspectResult>, EngineError> {
         if !aspects.contains(&Aspect::Bitrate) {
             return Ok(Vec::new());
         }
@@ -143,7 +148,9 @@ mod tests {
         // Two seconds of 16-bit stereo at 8 kHz: 8000 × 16 × 2 = 256 kbps.
         let samples = vec![0i16; (RATE * 2 * 2) as usize];
         let path = write_temp("bitrate-stereo.wav", &wav_samples(2, RATE, &samples));
-        let results = SYNCBOX.analyse(input(&path), &[Aspect::Bitrate]).unwrap();
+        let results = SYNCBOX
+            .analyse(input(&path), &[Aspect::Bitrate], &mut |_| {})
+            .unwrap();
         assert_eq!(
             results,
             [AspectResult {
@@ -172,7 +179,11 @@ mod tests {
     fn only_bitrate_is_computed() {
         assert!(
             SYNCBOX
-                .analyse(input(Path::new("Z:/not/here.wav")), &[Aspect::Bpm])
+                .analyse(
+                    input(Path::new("Z:/not/here.wav")),
+                    &[Aspect::Bpm],
+                    &mut |_| {}
+                )
                 .unwrap()
                 .is_empty()
         );
