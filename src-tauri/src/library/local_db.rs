@@ -859,6 +859,188 @@ pub fn analysis_results(
     Ok(out)
 }
 
+/// How many recent Queue Items the time-remaining estimate averages over.
+const RECENT_ITEMS: i64 = 20;
+
+/// The Analysis Queue at a glance, for the Processing tab.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueSummary {
+    pub running: i64,
+    pub queued: i64,
+    pub done: i64,
+    pub failed: i64,
+    /// Items finished in the current batch: since the oldest queued or
+    /// running item was queued. 0 when the queue is idle.
+    pub batch_finished: i64,
+    /// Finished, running and queued items in the current batch.
+    pub batch_total: i64,
+    /// How long the most recent done items took, newest first, in ms.
+    pub recent_ms: Vec<i64>,
+    /// When each running item started, ms since the UNIX epoch.
+    pub running_started_at: Vec<i64>,
+    /// How many items may run at once.
+    pub parallelism: i64,
+}
+
+pub fn analysis_summary(conn: &Connection, parallelism: i64) -> rusqlite::Result<QueueSummary> {
+    let (running, queued, done, failed, batch_finished): (i64, i64, i64, i64, i64) = conn
+        .query_row(
+            "WITH batch AS (
+                 SELECT MIN(queued_at) AS since FROM sb_analysis_queue
+                 WHERE status IN ('pending', 'running'))
+             SELECT
+                 COALESCE(SUM(status = 'running'), 0),
+                 COALESCE(SUM(status = 'pending'), 0),
+                 COALESCE(SUM(status = 'done'), 0),
+                 COALESCE(SUM(status = 'failed'), 0),
+                 COALESCE(SUM(status IN ('done', 'failed')
+                              AND finished_at >= (SELECT since FROM batch)), 0)
+             FROM sb_analysis_queue",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )?;
+    let recent_ms = conn
+        .prepare(
+            "SELECT finished_at - started_at FROM sb_analysis_queue
+             WHERE status = 'done' AND started_at IS NOT NULL AND finished_at IS NOT NULL
+             ORDER BY finished_at DESC, id DESC LIMIT ?1",
+        )?
+        .query_map([RECENT_ITEMS], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let running_started_at = conn
+        .prepare(
+            "SELECT started_at FROM sb_analysis_queue
+             WHERE status = 'running' AND started_at IS NOT NULL ORDER BY id",
+        )?
+        .query_map([], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok(QueueSummary {
+        running,
+        queued,
+        done,
+        failed,
+        batch_finished,
+        batch_total: batch_finished + running + queued,
+        recent_ms,
+        running_started_at,
+        parallelism,
+    })
+}
+
+/// Which Queue Items the Processing tab lists.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum QueueFilter {
+    #[default]
+    All,
+    Running,
+    Queued,
+    Done,
+    Failed,
+}
+
+impl QueueFilter {
+    fn statuses(self) -> &'static str {
+        match self {
+            Self::All => "'pending', 'running', 'done', 'failed'",
+            Self::Running => "'running'",
+            Self::Queued => "'pending'",
+            Self::Done => "'done'",
+            Self::Failed => "'failed'",
+        }
+    }
+}
+
+/// One Queue Item as the Processing tab shows it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct QueueItemRow {
+    pub id: i64,
+    pub track_id: String,
+    pub title: String,
+    pub artist: String,
+    /// `queued`, `running`, `done` or `failed`.
+    pub status: String,
+    /// While running: `decoding`, `analysing` or `saving`.
+    pub phase: Option<String>,
+    /// The Engine, while analysing.
+    pub engine: Option<String>,
+    pub error: Option<String>,
+    pub queued_at: i64,
+    pub started_at: Option<i64>,
+    pub finished_at: Option<i64>,
+}
+
+const QUEUE_ITEM_SELECT: &str = "
+    SELECT q.id, q.track_id, t.title, a.name,
+           CASE q.status WHEN 'pending' THEN 'queued' ELSE q.status END,
+           q.phase, q.phase_engine, q.error, q.queued_at, q.started_at, q.finished_at
+    FROM sb_analysis_queue q
+    LEFT JOIN rb_track t ON t.id = q.track_id
+    LEFT JOIN rb_artist a ON a.id = t.artist_id";
+
+fn queue_item_row(r: &rusqlite::Row) -> rusqlite::Result<QueueItemRow> {
+    Ok(QueueItemRow {
+        id: r.get(0)?,
+        track_id: r.get(1)?,
+        title: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+        artist: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+        status: r.get(4)?,
+        phase: r.get(5)?,
+        engine: r.get(6)?,
+        error: r.get(7)?,
+        queued_at: r.get(8)?,
+        started_at: r.get(9)?,
+        finished_at: r.get(10)?,
+    })
+}
+
+/// A page of Queue Items matching `filter`, and how many match in all.
+/// Running items come first, then queued ones in queue order, then finished
+/// ones, most recent first.
+pub fn analysis_items(
+    conn: &Connection,
+    filter: QueueFilter,
+    offset: i64,
+    limit: i64,
+) -> rusqlite::Result<(i64, Vec<QueueItemRow>)> {
+    let statuses = filter.statuses();
+    let total = conn.query_row(
+        &format!("SELECT COUNT(*) FROM sb_analysis_queue WHERE status IN ({statuses})"),
+        [],
+        |r| r.get(0),
+    )?;
+    let items = conn
+        .prepare(&format!(
+            "{QUEUE_ITEM_SELECT}
+             WHERE q.status IN ({statuses})
+             ORDER BY CASE q.status WHEN 'running' THEN 0 WHEN 'pending' THEN 1 ELSE 2 END,
+                      CASE WHEN q.status IN ('running', 'pending') THEN q.id
+                           ELSE -COALESCE(q.finished_at, 0) END,
+                      q.id DESC
+             LIMIT ?1 OFFSET ?2"
+        ))?
+        .query_map([limit.max(0), offset.max(0)], queue_item_row)?
+        .collect::<rusqlite::Result<_>>()?;
+    Ok((total, items))
+}
+
+/// These Queue Items, in id order. Ids no longer in the queue are left out.
+pub fn analysis_items_by_id(conn: &Connection, ids: &[i64]) -> rusqlite::Result<Vec<QueueItemRow>> {
+    let mut stmt = conn.prepare(&format!("{QUEUE_ITEM_SELECT} WHERE q.id = ?1"))?;
+    let mut sorted = ids.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut out = Vec::new();
+    for id in sorted {
+        if let Some(row) = stmt.query_map([id], queue_item_row)?.next().transpose()? {
+            out.push(row);
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 pub mod test_support {
     //! A small Local DB for tests in other modules.
@@ -1488,5 +1670,112 @@ mod tests {
         assert!(!finish_analysis(&mut conn, &finished).unwrap());
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM sb_analysis_result"), 0);
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM sb_analysis_history"), 0);
+    }
+
+    /// A queue of: t1 done (took 40 ms, before this batch), t2 failed and t3
+    /// done (both in this batch), t4 running, t5 and t6 pending.
+    fn queue_db() -> Connection {
+        let conn = test_support::synced_db(&["t1", "t2", "t3", "t4", "t5", "t6"]);
+        conn.execute_batch(
+            "INSERT INTO sb_analysis_queue
+                 (id, track_id, status, phase, phase_engine, error, queued_at, started_at, finished_at)
+             VALUES
+                 (1, 't1', 'done', NULL, NULL, NULL, 1, 10, 50),
+                 (2, 't2', 'failed', NULL, NULL, 'Could not decode', 100, 110, 120),
+                 (3, 't3', 'done', NULL, NULL, NULL, 100, 120, 140),
+                 (4, 't4', 'running', 'analysing', 'oximedia', NULL, 100, 140, NULL),
+                 (5, 't5', 'pending', NULL, NULL, NULL, 100, NULL, NULL),
+                 (6, 't6', 'pending', NULL, NULL, NULL, 100, NULL, NULL);",
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn summarises_the_queue_and_the_current_batch() {
+        let conn = queue_db();
+        assert_eq!(
+            analysis_summary(&conn, 1).unwrap(),
+            QueueSummary {
+                running: 1,
+                queued: 2,
+                done: 2,
+                failed: 1,
+                batch_finished: 2,
+                batch_total: 5,
+                recent_ms: vec![20, 40],
+                running_started_at: vec![140],
+                parallelism: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn an_idle_queue_has_no_batch() {
+        let conn = test_support::synced_db(&["t1"]);
+        let summary = analysis_summary(&conn, 1).unwrap();
+        assert_eq!((summary.batch_finished, summary.batch_total), (0, 0));
+        assert!(summary.recent_ms.is_empty());
+    }
+
+    #[test]
+    fn lists_running_then_queued_then_most_recently_finished() {
+        let conn = queue_db();
+        let (total, items) = analysis_items(&conn, QueueFilter::All, 0, 100).unwrap();
+        assert_eq!(total, 6);
+        let order: Vec<(i64, &str)> = items.iter().map(|i| (i.id, i.status.as_str())).collect();
+        assert_eq!(
+            order,
+            [
+                (4, "running"),
+                (5, "queued"),
+                (6, "queued"),
+                (3, "done"),
+                (2, "failed"),
+                (1, "done"),
+            ]
+        );
+        let running = &items[0];
+        assert_eq!(
+            (
+                running.title.as_str(),
+                running.artist.as_str(),
+                running.phase.as_deref(),
+                running.engine.as_deref(),
+                running.started_at
+            ),
+            (
+                "Title t4",
+                "Artist",
+                Some("analysing"),
+                Some("oximedia"),
+                Some(140)
+            )
+        );
+        assert_eq!(items[4].error.as_deref(), Some("Could not decode"));
+    }
+
+    #[test]
+    fn pages_and_filters_queue_items() {
+        let conn = queue_db();
+        let (total, page) = analysis_items(&conn, QueueFilter::All, 2, 2).unwrap();
+        assert_eq!(total, 6);
+        assert_eq!(page.iter().map(|i| i.id).collect::<Vec<_>>(), [6, 3]);
+
+        let ids = |f| {
+            let (total, items) = analysis_items(&conn, f, 0, 100).unwrap();
+            (total, items.iter().map(|i| i.id).collect::<Vec<_>>())
+        };
+        assert_eq!(ids(QueueFilter::Running), (1, vec![4]));
+        assert_eq!(ids(QueueFilter::Queued), (2, vec![5, 6]));
+        assert_eq!(ids(QueueFilter::Done), (2, vec![3, 1]));
+        assert_eq!(ids(QueueFilter::Failed), (1, vec![2]));
+    }
+
+    #[test]
+    fn reads_queue_items_by_id() {
+        let conn = queue_db();
+        let items = analysis_items_by_id(&conn, &[5, 99, 2, 5]).unwrap();
+        assert_eq!(items.iter().map(|i| i.id).collect::<Vec<_>>(), [2, 5]);
     }
 }

@@ -4,10 +4,12 @@ pub mod playback;
 pub mod waveform;
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use tauri::{Emitter, Manager};
 
-use analysis::queue::ITEM_FINISHED_EVENT;
+use analysis::events::{QUEUE_CHANGED_EVENT, Throttle, queue_changed};
+use analysis::queue::{ITEM_FINISHED_EVENT, PARALLELISM};
 use analysis::subprocess::ProcessSpawner;
 use analysis::{AnalysisQueue, commands as analyse};
 use library::{Library, commands, local_db};
@@ -24,6 +26,21 @@ pub fn run() {
             let conn = local_db::open(&data_dir.join("library.db"))?;
             let library = Library::new(conn);
             let handle = app.handle().clone();
+            // About ten queue-changed events a second at most.
+            let throttle = Throttle::start(Duration::from_millis(100), {
+                let db = library.shared_db();
+                let handle = handle.clone();
+                move |changes| {
+                    let conn = db.lock().unwrap_or_else(|e| e.into_inner());
+                    match queue_changed(&conn, &changes, PARALLELISM) {
+                        Ok(event) => {
+                            drop(conn);
+                            let _ = handle.emit(QUEUE_CHANGED_EVENT, event);
+                        }
+                        Err(e) => log::warn!("Could not read the Analysis Queue: {e}"),
+                    }
+                }
+            });
             let queue = AnalysisQueue::new(
                 library.shared_db(),
                 Arc::new(ProcessSpawner::from_current_exe()?),
@@ -31,6 +48,7 @@ pub fn run() {
                 move |finished| {
                     let _ = handle.emit(ITEM_FINISHED_EVENT, finished);
                 },
+                move |change| throttle.notify(change),
             );
             app.manage(library);
             // Pick up the queue left by the last run. Off the main thread,
@@ -65,6 +83,7 @@ pub fn run() {
             waveform::commands::get_waveform_data,
             analyse::analyse_tracks,
             analyse::get_analysis_results,
+            analyse::analysis_snapshot,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

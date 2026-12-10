@@ -15,10 +15,14 @@ use rusqlite::Connection;
 use serde::Serialize;
 
 use super::engine::engines;
+use super::events::QueueChange;
 use super::worker::{Job, Outcome};
 use super::{Aspect, Phase, now_ms};
 use crate::library::local_db::{self, Enqueued, FinishedItem, NewHistory, NewResult};
 use crate::library::track_file::FileCheck;
+
+/// How many Queue Items may run at once.
+pub const PARALLELISM: i64 = 1;
 
 /// Event sent with an [`ItemFinished`] payload when a Queue Item ends.
 pub const ITEM_FINISHED_EVENT: &str = "analysis-item-finished";
@@ -60,24 +64,28 @@ pub struct AnalysisQueue {
     spawner: Arc<dyn WorkerSpawner>,
     exists: Box<dyn Fn(&Path) -> bool + Send + Sync>,
     on_finished: Box<dyn Fn(ItemFinished) + Send + Sync>,
+    on_changed: Box<dyn Fn(QueueChange) + Send + Sync>,
     /// The running Queue Item's id. Also serialises claiming.
     running: Mutex<Option<i64>>,
 }
 
 impl AnalysisQueue {
     /// `exists` stands in for the filesystem when checking Track files
-    /// (production passes `Path::exists`).
+    /// (production passes `Path::exists`). `on_changed` hears of every
+    /// change to the stored queue, for the Processing tab.
     pub fn new(
         db: SharedDb,
         spawner: Arc<dyn WorkerSpawner>,
         exists: impl Fn(&Path) -> bool + Send + Sync + 'static,
         on_finished: impl Fn(ItemFinished) + Send + Sync + 'static,
+        on_changed: impl Fn(QueueChange) + Send + Sync + 'static,
     ) -> Arc<Self> {
         Arc::new(Self {
             db,
             spawner,
             exists: Box::new(exists),
             on_finished: Box::new(on_finished),
+            on_changed: Box::new(on_changed),
             running: Mutex::new(None),
         })
     }
@@ -86,6 +94,9 @@ impl AnalysisQueue {
     /// Tracks already pending or running are left alone.
     pub fn enqueue(self: &Arc<Self>, track_ids: &[String]) -> rusqlite::Result<Enqueued> {
         let enqueued = local_db::enqueue_analysis(&mut lock(&self.db), track_ids, now_ms())?;
+        if enqueued.queued > 0 {
+            (self.on_changed)(QueueChange::All);
+        }
         self.pump();
         Ok(enqueued)
     }
@@ -94,6 +105,7 @@ impl AnalysisQueue {
     /// run go back to pending, then the queue starts.
     pub fn resume(self: &Arc<Self>) -> rusqlite::Result<()> {
         local_db::reset_running_analysis(&lock(&self.db))?;
+        (self.on_changed)(QueueChange::All);
         self.pump();
         Ok(())
     }
@@ -118,6 +130,7 @@ impl AnalysisQueue {
                     return;
                 }
             };
+            (self.on_changed)(QueueChange::Items(vec![item.item_id]));
             match check.resolve(item.file_path.as_deref()) {
                 Err(reason) => {
                     let outcome = Outcome::Failed {
@@ -167,12 +180,15 @@ impl AnalysisQueue {
         if let Err(e) = local_db::set_analysis_phase(&lock(&self.db), item_id, phase) {
             log::warn!("Could not store the Phase of Queue Item {item_id}: {e}");
         }
+        (self.on_changed)(QueueChange::Items(vec![item_id]));
     }
 
     /// Writes how a Queue Item ended and tells the UI.
     fn record(&self, item_id: i64, track_id: &str, outcome: Outcome) {
         let item = finished_item(item_id, track_id, outcome, now_ms());
-        match local_db::finish_analysis(&mut lock(&self.db), &item) {
+        let stored = local_db::finish_analysis(&mut lock(&self.db), &item);
+        (self.on_changed)(QueueChange::Items(vec![item_id]));
+        match stored {
             Ok(true) => (self.on_finished)(ItemFinished {
                 track_id: track_id.into(),
                 status: item.status,
@@ -382,12 +398,14 @@ mod tests {
         queue: Arc<AnalysisQueue>,
         db: SharedDb,
         events: Arc<Mutex<Vec<ItemFinished>>>,
+        changes: Arc<Mutex<Vec<QueueChange>>>,
         online: Arc<AtomicBool>,
     }
 
     fn setup(tracks: &[&str], spawner: Arc<FakeSpawner>) -> Setup {
         let db: SharedDb = Arc::new(Mutex::new(synced_db(tracks)));
         let events = Arc::new(Mutex::new(Vec::new()));
+        let changes = Arc::new(Mutex::new(Vec::new()));
         let online = Arc::new(AtomicBool::new(true));
         let queue = AnalysisQueue::new(
             db.clone(),
@@ -400,11 +418,16 @@ mod tests {
                 let events = events.clone();
                 move |e| lock(&events).push(e)
             },
+            {
+                let changes = changes.clone();
+                move |c| lock(&changes).push(c)
+            },
         );
         Setup {
             queue,
             db,
             events,
+            changes,
             online,
         }
     }
@@ -538,6 +561,32 @@ mod tests {
             ),
             1
         );
+    }
+
+    #[test]
+    fn every_change_to_the_queue_is_reported() {
+        let spawner = FakeSpawner::holding();
+        let s = setup(&["t1"], spawner.clone());
+        s.queue.enqueue(&ids(&["t1"])).unwrap();
+        let item_id: i64 = lock(&s.db)
+            .query_row("SELECT id FROM sb_analysis_queue", [], |r| r.get(0))
+            .unwrap();
+        // Queued (anything may move), then claimed.
+        assert_eq!(
+            *lock(&s.changes),
+            [QueueChange::All, QueueChange::Items(vec![item_id])]
+        );
+        lock(&s.changes).clear();
+        spawner.release();
+        // Decoding, analysing, saving, then finished.
+        assert_eq!(
+            *lock(&s.changes),
+            vec![QueueChange::Items(vec![item_id]); 4]
+        );
+
+        lock(&s.changes).clear();
+        s.queue.enqueue(&ids(&["missing"])).unwrap();
+        assert!(lock(&s.changes).is_empty(), "nothing was queued");
     }
 
     #[test]

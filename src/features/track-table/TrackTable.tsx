@@ -10,7 +10,7 @@ import {
   useTableRowsVirtualization,
   useTableSortable,
 } from "@astryxdesign/core/Table";
-import { type MouseEvent, useMemo, useState } from "react";
+import { type MouseEvent, useEffect, useMemo, useRef, useState } from "react";
 import {
   ANALYSIS_COLUMNS,
   type AnalysisColumnId,
@@ -184,6 +184,51 @@ function writeWidths(widths: Record<string, number>) {
 /** Compact density row pitch, including the row divider. */
 const ROW_HEIGHT = 33;
 
+/** The element that scrolls the table inside `container`. */
+function findScroller(container: HTMLElement): HTMLElement | undefined {
+  return [container, ...container.querySelectorAll<HTMLElement>("*")].find(
+    (el) => {
+      const { overflowY } = getComputedStyle(el);
+      return (
+        (overflowY === "auto" || overflowY === "scroll") &&
+        el.scrollHeight > el.clientHeight
+      );
+    },
+  );
+}
+
+/**
+ * Brings the row at `index` to the middle of the table. A list that has just
+ * arrived may not be laid out yet, which clamps the scroll, so keep scrolling
+ * for a few frames until the row is rendered.
+ */
+function scrollToRow(container: HTMLElement, index: number, id: string) {
+  let frames = 0;
+  const step = () => {
+    const row = container.querySelector(`[data-sb-row="${CSS.escape(id)}"]`);
+    if (row) {
+      row.scrollIntoView({ block: "center" });
+      return;
+    }
+    const scroller = findScroller(container);
+    if (scroller) {
+      scroller.scrollTop = Math.max(
+        0,
+        index * ROW_HEIGHT - scroller.clientHeight / 2,
+      );
+    }
+    if (++frames < 30) requestAnimationFrame(step);
+  };
+  requestAnimationFrame(step);
+}
+
+/** A request to select a Track and bring it into view. */
+export interface RevealRequest {
+  trackId: string;
+  /** Distinguishes repeated requests for the same Track. */
+  seq: number;
+}
+
 interface Props {
   rows: TrackTableRow[];
   isLoading: boolean;
@@ -196,6 +241,8 @@ interface Props {
   listKey: string;
   /** The optional columns to show (see ColumnsMenu). */
   optionalColumns: ReadonlySet<AnalysisColumnId>;
+  /** Select this Track and scroll to it, once it is in `rows`. */
+  reveal?: RevealRequest | null;
 }
 
 export function TrackTable({
@@ -207,6 +254,7 @@ export function TrackTable({
   onAnalyse,
   listKey,
   optionalColumns,
+  reveal,
 }: Props) {
   const [sort, setSort] = useState<SortEntry[]>([]);
   const [columnWidths, setColumnWidths] = useState(readWidths);
@@ -241,8 +289,27 @@ export function TrackTable({
   const sorted = useMemo(() => sortRows(rows, sort), [rows, sort]);
   const rowIds = useMemo(() => sorted.map((r) => r.id), [sorted]);
   const selection = useRowSelection(rowIds, listKey);
-  const { onRowClick, onRowMouseDown, onRowContextMenu, selectedIds } =
-    selection;
+  const {
+    onRowClick,
+    onRowMouseDown,
+    onRowContextMenu,
+    selectedIds,
+    selectOnly,
+  } = selection;
+
+  // Waits for the Track to arrive: the list may still be loading or filtered.
+  const containerRef = useRef<HTMLDivElement>(null);
+  const revealed = useRef<number | null>(null);
+  useEffect(() => {
+    if (!reveal || revealed.current === reveal.seq) return;
+    const index = rowIds.indexOf(reveal.trackId);
+    if (index === -1) return;
+    revealed.current = reveal.seq;
+    selectOnly(reveal.trackId);
+    if (containerRef.current) {
+      scrollToRow(containerRef.current, index, reveal.trackId);
+    }
+  }, [reveal, rowIds, selectOnly]);
   const behaviour = useMemo(
     () =>
       rowBehaviour({
@@ -281,6 +348,7 @@ export function TrackTable({
   return (
     // biome-ignore lint/a11y/noStaticElementInteractions: keyboard selection for the rows inside.
     <div
+      ref={containerRef}
       className="sb-table"
       onKeyDown={selection.onKeyDown}
       onContextMenuCapture={onContextMenuCapture}
