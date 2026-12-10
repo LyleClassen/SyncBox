@@ -1,13 +1,20 @@
 //! The Analysis Queue: a stored list of Queue Items in `sb_analysis_queue`,
-//! run one at a time (Parallelism 1 for now).
+//! up to Parallelism of them running at once.
 //!
-//! The queue checks each Track's file, hands playable ones to a
-//! [`WorkerSpawner`] (in the app, an Analysis Worker process), stores each
-//! Phase the worker reports, and writes the [`Outcome`] when it is done. It
-//! holds the Local DB lock only for the short claim and finish transactions;
-//! decoding and analysing hold no lock, so reads (and playback, which never
-//! touches the Local DB) stay responsive.
+//! Each Queue Item carries the Engines and Aspects that were enabled in
+//! Settings when it was queued. The queue checks each Track's file, hands
+//! playable ones to a [`WorkerSpawner`] (in the app, an Analysis Worker
+//! process), stores each Phase the worker reports, and writes the
+//! [`Outcome`] when it is done. It holds the Local DB lock only for the short
+//! claim and finish transactions; decoding and analysing hold no lock, so
+//! reads (and playback, which never touches the Local DB) stay responsive.
+//!
+//! Parallelism is read from Settings each time a slot could be filled, so a
+//! change applies to the running queue: raising it starts more items at
+//! once; lowering it lets the extra running items finish without refilling
+//! their slots.
 
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
@@ -16,13 +23,11 @@ use serde::Serialize;
 
 use super::engine::engines;
 use super::events::QueueChange;
+use super::settings::{self, AnalysisSettings};
 use super::worker::{Job, Outcome};
 use super::{Aspect, Phase, now_ms};
-use crate::library::local_db::{self, Enqueued, FinishedItem, NewHistory, NewResult};
+use crate::library::local_db::{self, ClaimedItem, Enqueued, FinishedItem, NewHistory, NewResult};
 use crate::library::track_file::FileCheck;
-
-/// How many Queue Items may run at once.
-pub const PARALLELISM: i64 = 1;
 
 /// Event sent with an [`ItemFinished`] payload when a Queue Item ends.
 pub const ITEM_FINISHED_EVENT: &str = "analysis-item-finished";
@@ -54,6 +59,24 @@ pub struct ItemFinished {
     pub status: &'static str,
 }
 
+/// Why the queue refused a request.
+#[derive(Debug, thiserror::Error)]
+pub enum QueueError {
+    /// Settings leave nothing to analyse; the message says why.
+    #[error("{0}")]
+    NothingToAnalyse(&'static str),
+    #[error("Could not use the Local DB: {0}")]
+    LocalDb(#[from] rusqlite::Error),
+    #[error("The request was interrupted.")]
+    Interrupted,
+}
+
+impl Serialize for QueueError {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&self.to_string())
+    }
+}
+
 /// A poisoned lock is safe to reuse: every write is one transaction.
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
@@ -65,8 +88,11 @@ pub struct AnalysisQueue {
     exists: Box<dyn Fn(&Path) -> bool + Send + Sync>,
     on_finished: Box<dyn Fn(ItemFinished) + Send + Sync>,
     on_changed: Box<dyn Fn(QueueChange) + Send + Sync>,
-    /// The running Queue Item's id. Also serialises claiming.
-    running: Mutex<Option<i64>>,
+    /// The most Parallelism allowed: the machine's cores.
+    cores: usize,
+    /// The running Queue Items' ids. Also serialises claiming, so no more
+    /// than Parallelism items are ever claimed.
+    running: Mutex<HashSet<i64>>,
 }
 
 impl AnalysisQueue {
@@ -80,25 +106,80 @@ impl AnalysisQueue {
         on_finished: impl Fn(ItemFinished) + Send + Sync + 'static,
         on_changed: impl Fn(QueueChange) + Send + Sync + 'static,
     ) -> Arc<Self> {
+        Self::with_cores(
+            db,
+            spawner,
+            exists,
+            on_finished,
+            on_changed,
+            settings::cores(),
+        )
+    }
+
+    /// [`Self::new`] for a machine with this many cores.
+    pub fn with_cores(
+        db: SharedDb,
+        spawner: Arc<dyn WorkerSpawner>,
+        exists: impl Fn(&Path) -> bool + Send + Sync + 'static,
+        on_finished: impl Fn(ItemFinished) + Send + Sync + 'static,
+        on_changed: impl Fn(QueueChange) + Send + Sync + 'static,
+        cores: usize,
+    ) -> Arc<Self> {
         Arc::new(Self {
             db,
             spawner,
             exists: Box::new(exists),
             on_finished: Box::new(on_finished),
             on_changed: Box::new(on_changed),
-            running: Mutex::new(None),
+            cores,
+            running: Mutex::default(),
         })
     }
 
-    /// Queues these Tracks for every Aspect and starts the queue if it's idle.
-    /// Tracks already pending or running are left alone.
-    pub fn enqueue(self: &Arc<Self>, track_ids: &[String]) -> rusqlite::Result<Enqueued> {
-        let enqueued = local_db::enqueue_analysis(&mut lock(&self.db), track_ids, now_ms())?;
+    /// Queues these Tracks with the Engines and Aspects enabled in Settings
+    /// now, and starts as many as Parallelism allows. Tracks already pending
+    /// or running are left alone. Refused when Settings leave nothing to
+    /// analyse.
+    pub fn enqueue(self: &Arc<Self>, track_ids: &[String]) -> Result<Enqueued, QueueError> {
+        let enqueued = {
+            let mut conn = lock(&self.db);
+            let settings = AnalysisSettings::read(&conn, self.cores)?;
+            if let Some(reason) = settings.nothing_to_analyse() {
+                return Err(QueueError::NothingToAnalyse(reason));
+            }
+            local_db::enqueue_analysis(
+                &mut conn,
+                track_ids,
+                &settings.engines,
+                &settings.aspects,
+                now_ms(),
+            )?
+        };
         if enqueued.queued > 0 {
             (self.on_changed)(QueueChange::All);
         }
         self.pump();
         Ok(enqueued)
+    }
+
+    /// The stored Settings.
+    pub fn settings(&self) -> rusqlite::Result<AnalysisSettings> {
+        AnalysisSettings::read(&lock(&self.db), self.cores)
+    }
+
+    /// Stores these Settings (put in range first) and returns what was
+    /// stored. A new Parallelism applies at once; new Engines and Aspects
+    /// apply to Tracks queued from now on.
+    pub fn set_settings(
+        self: &Arc<Self>,
+        settings: AnalysisSettings,
+    ) -> rusqlite::Result<AnalysisSettings> {
+        let settings = settings.normalised(self.cores);
+        settings.write(&lock(&self.db))?;
+        // The summary carries the Parallelism.
+        (self.on_changed)(QueueChange::All);
+        self.pump();
+        Ok(settings)
     }
 
     /// Picks up a stored queue at startup: items left running by a previous
@@ -110,24 +191,29 @@ impl AnalysisQueue {
         Ok(())
     }
 
-    /// If nothing is running, claims pending items until one is playable and
-    /// starts it. Unplayable ones fail on the spot.
+    /// Fills free slots: while fewer than Parallelism items run, claims
+    /// pending items and starts the playable ones. Unplayable ones fail on
+    /// the spot.
     fn pump(self: &Arc<Self>) {
-        let mut running = lock(&self.running);
-        if running.is_some() {
-            return;
-        }
         // One check for the whole pass, so an unplugged drive is looked at
         // once rather than once per Track.
         let mut check = FileCheck::new(|p: &Path| (self.exists)(p));
         loop {
-            let claimed = local_db::claim_next_analysis(&mut lock(&self.db), now_ms());
-            let item = match claimed {
-                Ok(Some(item)) => item,
-                Ok(None) => return,
-                Err(e) => {
-                    log::warn!("Could not read the Analysis Queue: {e}");
+            let mut running = lock(&self.running);
+            let item = {
+                let mut conn = lock(&self.db);
+                let parallelism =
+                    AnalysisSettings::read(&conn, self.cores).map_or(1, |s| s.parallelism);
+                if running.len() >= parallelism {
                     return;
+                }
+                match local_db::claim_next_analysis(&mut conn, now_ms()) {
+                    Ok(Some(item)) => item,
+                    Ok(None) => return,
+                    Err(e) => {
+                        log::warn!("Could not read the Analysis Queue: {e}");
+                        return;
+                    }
                 }
             };
             (self.on_changed)(QueueChange::Items(vec![item.item_id]));
@@ -142,37 +228,41 @@ impl AnalysisQueue {
                     self.record(item.item_id, &item.track_id, outcome);
                 }
                 Ok(path) => {
-                    *running = Some(item.item_id);
+                    running.insert(item.item_id);
                     // Never hold a lock while spawning: a spawner may call
                     // `done` straight away, which pumps again.
                     drop(running);
-                    let job = Job {
-                        item_id: item.item_id,
-                        track_id: item.track_id.clone(),
-                        path,
-                        engines: engines().iter().map(|e| e.id().into()).collect(),
-                        aspects: Aspect::ALL.to_vec(),
-                    };
-                    let queue = Arc::clone(self);
-                    let phases = Arc::clone(self);
-                    let item_id = item.item_id;
-                    self.spawner.spawn(
-                        job,
-                        Box::new(move |phase| phases.set_phase(item_id, &phase)),
-                        Box::new(move |outcome| {
-                            queue.finish(item.item_id, &item.track_id, outcome)
-                        }),
-                    );
-                    return;
+                    self.start(item, path);
                 }
             }
         }
     }
 
+    fn start(self: &Arc<Self>, item: ClaimedItem, path: std::path::PathBuf) {
+        let job = Job {
+            item_id: item.item_id,
+            track_id: item.track_id.clone(),
+            path,
+            engines: item
+                .engines
+                .unwrap_or_else(|| engines().iter().map(|e| e.id().into()).collect()),
+            aspects: item.aspects.unwrap_or_else(|| Aspect::ALL.to_vec()),
+        };
+        let queue = Arc::clone(self);
+        let phases = Arc::clone(self);
+        let item_id = item.item_id;
+        let track_id = item.track_id;
+        self.spawner.spawn(
+            job,
+            Box::new(move |phase| phases.set_phase(item_id, &phase)),
+            Box::new(move |outcome| queue.finish(item_id, &track_id, outcome)),
+        );
+    }
+
     fn finish(self: &Arc<Self>, item_id: i64, track_id: &str, outcome: Outcome) {
         self.set_phase(item_id, &Phase::Saving);
         self.record(item_id, track_id, outcome);
-        *lock(&self.running) = None;
+        lock(&self.running).remove(&item_id);
         self.pump();
     }
 
@@ -298,7 +388,7 @@ mod tests {
         outcome: fn(&Job) -> Outcome,
         hold: bool,
         jobs: Mutex<Vec<Job>>,
-        held: Mutex<Vec<(PhaseFn, DoneFn)>>,
+        held: Mutex<Vec<(Job, PhaseFn, DoneFn)>>,
     }
 
     impl FakeSpawner {
@@ -329,9 +419,13 @@ mod tests {
 
         /// Finishes the oldest held job.
         fn release(&self) {
-            let (on_phase, done) = lock(&self.held).remove(0);
-            let job = lock(&self.jobs).last().cloned().unwrap();
+            let (job, on_phase, done) = lock(&self.held).remove(0);
             self.run(&job, on_phase, done);
+        }
+
+        /// How many held jobs are still running.
+        fn running(&self) -> usize {
+            lock(&self.held).len()
         }
 
         /// Reports the Phases a real worker would, then the outcome.
@@ -350,7 +444,7 @@ mod tests {
         fn spawn(&self, job: Job, on_phase: PhaseFn, done: DoneFn) {
             lock(&self.jobs).push(job.clone());
             if self.hold {
-                lock(&self.held).push((on_phase, done));
+                lock(&self.held).push((job, on_phase, done));
             } else {
                 self.run(&job, on_phase, done);
             }
@@ -407,7 +501,7 @@ mod tests {
         let events = Arc::new(Mutex::new(Vec::new()));
         let changes = Arc::new(Mutex::new(Vec::new()));
         let online = Arc::new(AtomicBool::new(true));
-        let queue = AnalysisQueue::new(
+        let queue = AnalysisQueue::with_cores(
             db.clone(),
             spawner,
             {
@@ -422,6 +516,7 @@ mod tests {
                 let changes = changes.clone();
                 move |c| lock(&changes).push(c)
             },
+            CORES,
         );
         Setup {
             queue,
@@ -432,11 +527,28 @@ mod tests {
         }
     }
 
+    /// The most Parallelism the tests' machine allows.
+    const CORES: usize = 8;
+
     fn ids(ids: &[&str]) -> Vec<String> {
         ids.iter().map(|s| (*s).to_owned()).collect()
     }
 
     impl Setup {
+        fn set_parallelism(&self, parallelism: usize) {
+            let settings = self.queue.settings().unwrap();
+            self.queue
+                .set_settings(AnalysisSettings {
+                    parallelism,
+                    ..settings
+                })
+                .unwrap();
+        }
+
+        fn running(&self) -> i64 {
+            self.count("SELECT COUNT(*) FROM sb_analysis_queue WHERE status = 'running'")
+        }
+
         fn count(&self, sql: &str) -> i64 {
             count(&lock(&self.db), sql)
         }
@@ -725,9 +837,10 @@ mod tests {
     }
 
     #[test]
-    fn runs_one_item_at_a_time_and_skips_queued_tracks() {
+    fn skips_tracks_already_queued_or_running() {
         let spawner = FakeSpawner::holding();
         let s = setup(&["t1", "t2"], spawner.clone());
+        s.set_parallelism(1);
         s.queue.enqueue(&ids(&["t1", "t2"])).unwrap();
         assert_eq!(spawner.job_tracks(), ["t1"]);
         assert_eq!(s.status("t2"), "pending");
@@ -773,5 +886,139 @@ mod tests {
         // The queue is free for the next item.
         s.queue.enqueue(&ids(&["t2"])).unwrap();
         assert_eq!(spawner.job_tracks(), ["t1", "t2"]);
+    }
+    fn tracks(n: usize) -> Vec<String> {
+        (1..=n).map(|i| format!("t{i}")).collect()
+    }
+
+    fn setup_n(n: usize, spawner: Arc<FakeSpawner>) -> Setup {
+        let ids = tracks(n);
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        setup(&refs, spawner)
+    }
+
+    #[test]
+    fn parallelism_defaults_to_two() {
+        let spawner = FakeSpawner::holding();
+        let s = setup_n(5, spawner.clone());
+        s.queue.enqueue(&tracks(5)).unwrap();
+        assert_eq!(spawner.job_tracks(), ["t1", "t2"]);
+        assert_eq!(s.running(), 2);
+    }
+
+    #[test]
+    fn never_runs_more_than_parallelism_items() {
+        let spawner = FakeSpawner::holding();
+        let s = setup_n(10, spawner.clone());
+        s.set_parallelism(3);
+        s.queue.enqueue(&tracks(10)).unwrap();
+        while spawner.running() > 0 {
+            assert!(spawner.running() <= 3, "{} running", spawner.running());
+            assert_eq!(s.running(), spawner.running() as i64);
+            spawner.release();
+        }
+        assert_eq!(spawner.job_tracks(), tracks(10), "in queue order");
+        assert_eq!(
+            s.count("SELECT COUNT(*) FROM sb_analysis_queue WHERE status = 'done'"),
+            10
+        );
+    }
+
+    #[test]
+    fn raising_parallelism_mid_run_starts_more_items_at_once() {
+        let spawner = FakeSpawner::holding();
+        let s = setup_n(6, spawner.clone());
+        s.set_parallelism(1);
+        s.queue.enqueue(&tracks(6)).unwrap();
+        assert_eq!(spawner.running(), 1);
+        s.set_parallelism(4);
+        assert_eq!(spawner.job_tracks(), ["t1", "t2", "t3", "t4"]);
+        assert_eq!(s.running(), 4);
+    }
+
+    #[test]
+    fn lowering_parallelism_mid_run_lets_running_items_finish() {
+        let spawner = FakeSpawner::holding();
+        let s = setup_n(6, spawner.clone());
+        s.set_parallelism(3);
+        s.queue.enqueue(&tracks(6)).unwrap();
+        s.set_parallelism(1);
+        // Nothing is stopped...
+        assert_eq!(spawner.running(), 3);
+        // ...and the freed slots stay empty until only one item runs.
+        spawner.release();
+        spawner.release();
+        assert_eq!((spawner.running(), spawner.job_tracks().len()), (1, 3));
+        spawner.release();
+        assert_eq!((spawner.running(), spawner.job_tracks().len()), (1, 4));
+        assert_eq!(s.status("t4"), "running");
+        assert_eq!(s.status("t5"), "pending");
+    }
+
+    #[test]
+    fn parallelism_is_clamped_to_the_cores() {
+        let s = setup(&[], FakeSpawner::holding());
+        s.set_parallelism(99);
+        assert_eq!(s.queue.settings().unwrap().parallelism, CORES);
+        s.set_parallelism(0);
+        assert_eq!(s.queue.settings().unwrap().parallelism, 1);
+    }
+
+    #[test]
+    fn queued_items_keep_the_settings_they_were_queued_with() {
+        let spawner = FakeSpawner::holding();
+        let s = setup(&["t1", "t2", "t3"], spawner.clone());
+        s.set_parallelism(1);
+        let with_aspects = |aspects: &[Aspect]| {
+            let settings = s.queue.settings().unwrap();
+            s.queue
+                .set_settings(AnalysisSettings {
+                    aspects: aspects.to_vec(),
+                    ..settings
+                })
+                .unwrap();
+        };
+        with_aspects(&[Aspect::Key]);
+        s.queue.enqueue(&ids(&["t1", "t2"])).unwrap();
+        with_aspects(&[Aspect::Bpm]);
+        s.queue.enqueue(&ids(&["t3"])).unwrap();
+        spawner.release();
+        spawner.release();
+        let aspects: Vec<(String, Vec<Aspect>)> = lock(&spawner.jobs)
+            .iter()
+            .map(|j| (j.track_id.clone(), j.aspects.clone()))
+            .collect();
+        assert_eq!(
+            aspects,
+            [
+                ("t1".into(), vec![Aspect::Key]),
+                ("t2".into(), vec![Aspect::Key]),
+                ("t3".into(), vec![Aspect::Bpm]),
+            ]
+        );
+    }
+
+    #[test]
+    fn refuses_to_queue_when_nothing_is_enabled() {
+        let spawner = FakeSpawner::holding();
+        let s = setup(&["t1"], spawner.clone());
+        let settings = s.queue.settings().unwrap();
+        s.queue
+            .set_settings(AnalysisSettings {
+                engines: vec![],
+                ..settings
+            })
+            .unwrap();
+        let err = s.queue.enqueue(&ids(&["t1"])).unwrap_err();
+        assert_eq!(err.to_string(), "No Engine is turned on in Settings.");
+        assert_eq!(s.count("SELECT COUNT(*) FROM sb_analysis_queue"), 0);
+        assert!(spawner.job_tracks().is_empty());
+    }
+
+    #[test]
+    fn changing_settings_is_reported() {
+        let s = setup(&[], FakeSpawner::holding());
+        s.set_parallelism(3);
+        assert_eq!(*lock(&s.changes), [QueueChange::All]);
     }
 }

@@ -399,3 +399,25 @@ body {
 .sb-queue-error {
   color: var(--color-text-error);
 }
+
+/* Settings tab: groups of switches, scrolling if the window is short. */
+.sb-settings {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-6);
+  padding: var(--spacing-4);
+  max-width: 640px;
+}
+
+.sb-settings-group {
+  display: flex;
+  flex-direction: column;
+  gap: var(--spacing-3);
+}
+
+.sb-settings-number {
+  width: 240px;
+}

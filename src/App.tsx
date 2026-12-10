@@ -19,8 +19,10 @@ import {
 import { analyseTracks, type QueueFilter } from "./analysis/api";
 import { badgeCount } from "./analysis/queueView";
 import { useAnalysisQueue } from "./analysis/useAnalysisQueue";
+import { useAnalysisSettings } from "./analysis/useAnalysisSettings";
 import { PlayerBar } from "./features/player/PlayerBar";
 import { ProcessingView } from "./features/processing/ProcessingView";
+import { SettingsView } from "./features/settings/SettingsView";
 import { PlaylistSidebar } from "./features/sidebar/PlaylistSidebar";
 import {
   ColumnsMenu,
@@ -51,7 +53,7 @@ function findName(nodes: PlaylistNode[], id: string): string | null {
   return null;
 }
 
-type AppTab = "library" | "processing";
+type AppTab = "library" | "processing" | "settings";
 
 export default function App() {
   const library = useLibrary();
@@ -64,6 +66,11 @@ export default function App() {
   const playback = usePlayback((e) =>
     toast({ type: "error", uniqueID: "playback", body: e.message }),
   );
+  const settingsError = useCallback(
+    (body: string) => toast({ type: "error", uniqueID: "settings", body }),
+    [toast],
+  );
+  const analysisSettings = useAnalysisSettings(settingsError);
   // The latest Track asked for. Only the latest load can win, so when the
   // engine reports a loaded Track it's this one.
   const [requested, setRequested] = useState<TrackTableRow | null>(null);
@@ -192,6 +199,7 @@ export default function App() {
                 )
               }
             />
+            <Tab value="settings" label="Settings" />
           </TabList>
         }
         endContent={
@@ -269,6 +277,15 @@ export default function App() {
           onReveal={revealTrack}
         />
       )}
+      {tab === "settings" && (
+        <SettingsView
+          catalog={analysisSettings.catalog}
+          settings={analysisSettings.settings}
+          loadError={analysisSettings.loadError}
+          blockedReason={analysisSettings.blockedReason}
+          onChange={analysisSettings.update}
+        />
+      )}
       <div className="sb-main" hidden={tab !== "library"}>
         <div className="sb-toolbar">
           <Heading level={2}>{listName}</Heading>
@@ -297,6 +314,7 @@ export default function App() {
           isLoading={library.isLoadingTracks}
           onLoad={loadTrack}
           onAnalyse={analyse}
+          analyseDisabledReason={analysisSettings.blockedReason}
           listKey={selectedId}
           optionalColumns={optionalColumns.visible}
           reveal={reveal}

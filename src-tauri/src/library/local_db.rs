@@ -10,6 +10,8 @@
 //!   `sb_peaks` holds each Track's Peaks; `sb_beat_grid` holds each Track's
 //!   Beat Grid as read from its ANLZ file. `sb_analysis_*` hold the Analysis
 //!   Queue, Analysis Results and Analysis History.
+//! - `sb_settings` holds Settings as key/value pairs. It has no `track_id`,
+//!   so a Sync leaves it alone.
 
 use std::path::Path;
 
@@ -18,6 +20,7 @@ use serde::Serialize;
 
 use super::snapshot::{PlaylistKind, Snapshot};
 use super::sync::{Phase, Progress};
+use crate::analysis::Aspect;
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS rb_playlist (
@@ -77,6 +80,8 @@ CREATE TABLE IF NOT EXISTS sb_analysis_queue (
     status      TEXT NOT NULL,     -- pending | running | done | failed
     phase       TEXT,              -- while running: decoding | analysing | saving
     phase_engine TEXT,             -- the Engine, while analysing
+    engines     TEXT,              -- JSON list of Engine ids, from Settings when queued; NULL = every Engine
+    aspects     TEXT,              -- JSON list of Aspects, likewise; NULL = every Aspect
     error       TEXT,
     queued_at   INTEGER NOT NULL,  -- ms since UNIX epoch
     started_at  INTEGER,
@@ -106,6 +111,10 @@ CREATE TABLE IF NOT EXISTS sb_analysis_history (
     analyse_ms     INTEGER,        -- this Engine only
     total_ms       INTEGER,        -- the whole run
     finished_at    INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS sb_settings (
+    key   TEXT PRIMARY KEY,       -- no track_id, so a Sync leaves it alone
+    value TEXT NOT NULL           -- JSON
 );
 "#;
 
@@ -141,6 +150,8 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     add_column(conn, "rb_track", "anlz_path", "TEXT")?;
     add_column(conn, "sb_analysis_queue", "phase", "TEXT")?;
     add_column(conn, "sb_analysis_queue", "phase_engine", "TEXT")?;
+    add_column(conn, "sb_analysis_queue", "engines", "TEXT")?;
+    add_column(conn, "sb_analysis_queue", "aspects", "TEXT")?;
     Ok(())
 }
 
@@ -599,6 +610,25 @@ pub fn track_cues(conn: &Connection, track_id: &str) -> rusqlite::Result<Vec<Cue
     .collect()
 }
 
+// ── Settings ─────────────────────────────────────────────────────────────────
+
+/// A stored Setting's JSON, or `None` if it was never set.
+pub fn read_setting(conn: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
+    use rusqlite::OptionalExtension;
+    conn.query_row("SELECT value FROM sb_settings WHERE key = ?1", [key], |r| {
+        r.get(0)
+    })
+    .optional()
+}
+
+pub fn write_setting(conn: &Connection, key: &str, json: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO sb_settings (key, value) VALUES (?1, ?2)",
+        [key, json],
+    )?;
+    Ok(())
+}
+
 // ── Analysis ─────────────────────────────────────────────────────────────────
 
 /// What adding Tracks to the Analysis Queue did.
@@ -610,13 +640,18 @@ pub struct Enqueued {
     pub already: usize,
 }
 
-/// Adds a pending Queue Item for each Track. Skips Tracks not in the Local
-/// DB, and Tracks that already have a pending or running item.
+/// Adds a pending Queue Item for each Track, to run these Engines for these
+/// Aspects. Skips Tracks not in the Local DB, and Tracks that already have a
+/// pending or running item.
 pub fn enqueue_analysis(
     conn: &mut Connection,
     track_ids: &[String],
+    engines: &[String],
+    aspects: &[Aspect],
     now: i64,
 ) -> rusqlite::Result<Enqueued> {
+    let engines = to_json(engines);
+    let aspects = to_json(aspects);
     let tx = conn.transaction()?;
     let mut counts = Enqueued {
         queued: 0,
@@ -629,7 +664,8 @@ pub fn enqueue_analysis(
              WHERE track_id = ?1 AND status IN ('pending', 'running'))",
         )?;
         let mut insert = tx.prepare(
-            "INSERT INTO sb_analysis_queue (track_id, status, queued_at) VALUES (?1, 'pending', ?2)",
+            "INSERT INTO sb_analysis_queue (track_id, status, queued_at, engines, aspects)
+             VALUES (?1, 'pending', ?2, ?3, ?4)",
         )?;
         for id in track_ids {
             if !known.query_row([id], |r| r.get::<_, bool>(0))? {
@@ -639,7 +675,7 @@ pub fn enqueue_analysis(
                 counts.already += 1;
                 continue;
             }
-            insert.execute(params![id, now])?;
+            insert.execute(params![id, now, engines, aspects])?;
             counts.queued += 1;
         }
     }
@@ -654,6 +690,10 @@ pub struct ClaimedItem {
     pub track_id: String,
     /// The raw Rekordbox file path.
     pub file_path: Option<String>,
+    /// The Engines and Aspects it was queued with. `None` for an item queued
+    /// before they were stored, which runs every Engine for every Aspect.
+    pub engines: Option<Vec<String>>,
+    pub aspects: Option<Vec<Aspect>>,
 }
 
 /// Marks the oldest pending Queue Item running and returns it, with its
@@ -666,7 +706,7 @@ pub fn claim_next_analysis(
     let tx = conn.transaction()?;
     let item = tx
         .query_row(
-            "SELECT q.id, q.track_id, t.file_path FROM sb_analysis_queue q
+            "SELECT q.id, q.track_id, t.file_path, q.engines, q.aspects FROM sb_analysis_queue q
              LEFT JOIN rb_track t ON t.id = q.track_id
              WHERE q.status = 'pending' ORDER BY q.id LIMIT 1",
             [],
@@ -675,6 +715,8 @@ pub fn claim_next_analysis(
                     item_id: r.get(0)?,
                     track_id: r.get(1)?,
                     file_path: r.get(2)?,
+                    engines: from_json(r.get(3)?),
+                    aspects: from_json(r.get(4)?),
                 })
             },
         )
@@ -687,6 +729,15 @@ pub fn claim_next_analysis(
     }
     tx.commit()?;
     Ok(item)
+}
+
+fn to_json<T: Serialize + ?Sized>(v: &T) -> String {
+    serde_json::to_string(v).expect("a list of strings serialises")
+}
+
+/// A stored JSON list, or `None` when it's missing or unreadable.
+fn from_json<T: serde::de::DeserializeOwned>(s: Option<String>) -> Option<T> {
+    serde_json::from_str(&s?).ok()
 }
 
 /// Puts Queue Items left running (by a previous run of SyncBox that quit or
@@ -1095,9 +1146,6 @@ mod tests {
     fn db() -> Connection {
         let conn = Connection::open_in_memory().unwrap();
         init(&conn).unwrap();
-        // Stand-in for a SyncBox-only table without a track_id (settings).
-        conn.execute_batch("CREATE TABLE sb_settings (key TEXT PRIMARY KEY, value TEXT);")
-            .unwrap();
         conn
     }
 
@@ -1528,19 +1576,63 @@ mod tests {
         ids.iter().map(|s| (*s).to_owned()).collect()
     }
 
+    fn all_engines() -> Vec<String> {
+        ids(&["oximedia"])
+    }
+
+    #[test]
+    fn queue_items_keep_the_engines_and_aspects_they_were_queued_with() {
+        let mut conn = db();
+        sync(&mut conn, &snapshot(&["t1", "t2"]));
+        enqueue_analysis(&mut conn, &ids(&["t1"]), &ids(&["fake"]), &[Aspect::Key], 1).unwrap();
+        // Queued by a SyncBox from before Engines and Aspects were stored.
+        conn.execute(
+            "INSERT INTO sb_analysis_queue (track_id, status, queued_at) VALUES ('t2', 'pending', 1)",
+            [],
+        )
+        .unwrap();
+        let first = claim_next_analysis(&mut conn, 2).unwrap().unwrap();
+        assert_eq!(first.engines, Some(ids(&["fake"])));
+        assert_eq!(first.aspects, Some(vec![Aspect::Key]));
+        let old = claim_next_analysis(&mut conn, 2).unwrap().unwrap();
+        assert_eq!((old.engines, old.aspects), (None, None));
+    }
+
+    #[test]
+    fn settings_round_trip_and_survive_a_sync() {
+        let mut conn = db();
+        assert_eq!(read_setting(&conn, "analysis.parallelism").unwrap(), None);
+        write_setting(&conn, "analysis.parallelism", "3").unwrap();
+        write_setting(&conn, "analysis.parallelism", "4").unwrap();
+        sync(&mut conn, &snapshot(&["t1"]));
+        assert_eq!(
+            read_setting(&conn, "analysis.parallelism")
+                .unwrap()
+                .as_deref(),
+            Some("4")
+        );
+    }
+
     #[test]
     fn enqueue_skips_unknown_and_active_tracks() {
         let mut conn = db();
         sync(&mut conn, &snapshot(&["t1", "t2"]));
         assert_eq!(
-            enqueue_analysis(&mut conn, &ids(&["t1", "gone", "t2"]), 5).unwrap(),
+            enqueue_analysis(
+                &mut conn,
+                &ids(&["t1", "gone", "t2"]),
+                &all_engines(),
+                &Aspect::ALL,
+                5
+            )
+            .unwrap(),
             Enqueued {
                 queued: 2,
                 already: 0
             }
         );
         assert_eq!(
-            enqueue_analysis(&mut conn, &ids(&["t1"]), 6).unwrap(),
+            enqueue_analysis(&mut conn, &ids(&["t1"]), &all_engines(), &Aspect::ALL, 6).unwrap(),
             Enqueued {
                 queued: 0,
                 already: 1
@@ -1553,7 +1645,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            enqueue_analysis(&mut conn, &ids(&["t1"]), 7)
+            enqueue_analysis(&mut conn, &ids(&["t1"]), &all_engines(), &Aspect::ALL, 7)
                 .unwrap()
                 .queued,
             1
@@ -1566,7 +1658,14 @@ mod tests {
         let mut snap = snapshot(&["t1", "t2"]);
         snap.tracks[1].file_path = Some("E:/b.mp3".into());
         sync(&mut conn, &snap);
-        enqueue_analysis(&mut conn, &ids(&["t2", "t1"]), 1).unwrap();
+        enqueue_analysis(
+            &mut conn,
+            &ids(&["t2", "t1"]),
+            &all_engines(),
+            &Aspect::ALL,
+            1,
+        )
+        .unwrap();
 
         let first = claim_next_analysis(&mut conn, 2).unwrap().unwrap();
         assert_eq!(
@@ -1588,7 +1687,7 @@ mod tests {
     fn finish_writes_results_history_and_status() {
         let mut conn = db();
         sync(&mut conn, &snapshot(&["t1"]));
-        enqueue_analysis(&mut conn, &ids(&["t1"]), 1).unwrap();
+        enqueue_analysis(&mut conn, &ids(&["t1"]), &all_engines(), &Aspect::ALL, 1).unwrap();
         let item = claim_next_analysis(&mut conn, 2).unwrap().unwrap();
         let finished = FinishedItem {
             item_id: item.item_id,
@@ -1646,7 +1745,7 @@ mod tests {
     fn finish_for_removed_track_writes_nothing() {
         let mut conn = db();
         sync(&mut conn, &snapshot(&["t1", "t2"]));
-        enqueue_analysis(&mut conn, &ids(&["t2"]), 1).unwrap();
+        enqueue_analysis(&mut conn, &ids(&["t2"]), &all_engines(), &Aspect::ALL, 1).unwrap();
         let item = claim_next_analysis(&mut conn, 2).unwrap().unwrap();
         sync(&mut conn, &snapshot(&["t1"]));
         let finished = FinishedItem {
