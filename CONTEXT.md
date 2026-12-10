@@ -49,3 +49,39 @@ _Avoid_: Waveform data, samples, cache
 **Unplayable Reason**:
 Why a Track can't be loaded: it's a streaming Track, its volume is offline, its file is missing, or it has no path. Each reason gets its own user guidance.
 _Avoid_: Error, broken track, missing (that's only one reason)
+
+## Analysis
+
+Analysis never writes to the Rekordbox Library. Its results stay in the Local DB; they can only reach Rekordbox through Write-back.
+
+**Analysis Aspect**:
+One thing the user chooses to compute for each Track, such as BPM or key. It names what the user wants, not how it is computed.
+_Avoid_: Feature, metric
+
+**Engine**:
+One implementation that computes Aspects, usually one crate behind an adapter. It has a stable id, a version (the crate version plus the adapter's own) and the Aspects it supports. `oximedia` is the first.
+_Avoid_: Backend, provider, analyser
+
+**Analysis Queue**:
+The stored list of Tracks waiting to be analysed, or being analysed now.
+_Avoid_: Job list, task queue
+
+**Queue Item**:
+One Track's entry in the Analysis Queue: pending, running, done or failed.
+_Avoid_: Job, task
+
+**Phase**:
+The stage a running Queue Item is in: checking the file, decoding, analysing with an Engine, or saving. Not the same thing as the phases of a Sync.
+_Avoid_: Step, stage
+
+**Parallelism**:
+How many Queue Items may run at once. Fixed at 1 for now.
+_Avoid_: Concurrency, threads, workers
+
+**Analysis Result**:
+One Engine's current value of one Aspect for one Track, with its confidence where the Engine gives one. A new run replaces it.
+_Avoid_: Analysis, score, output
+
+**Analysis History**:
+An append-only log with one row for each Engine run on a Track (or one row for a run that failed before any Engine ran), holding its timings and outcome. Used to compare Engines on speed.
+_Avoid_: Log, runs, stats

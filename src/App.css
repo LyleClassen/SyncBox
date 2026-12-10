@@ -244,6 +244,12 @@ body {
   min-width: 0;
 }
 
+/* The filter input gives way first; the count and Columns button don't wrap. */
+.sb-toolbar-end > :not(:last-child) {
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
 .sb-toolbar-end > :last-child {
   width: 320px;
   max-width: 40vw;
@@ -261,11 +267,23 @@ body {
   min-height: 0;
 }
 
+/* The right-click menu's trigger wraps the table; pass the height through.
+   Only the first child: the menu keeps a <template> after it. */
+.sb-table > :first-child {
+  display: flex;
+  flex-direction: column;
+}
+
 .sb-table-empty {
   flex: 1;
   display: flex;
   align-items: center;
   justify-content: center;
+}
+
+/* Rows selected for the right-click menu. */
+.sb-row-selected {
+  background-color: var(--color-accent-muted);
 }
 
 /* A Track with an Unplayable Reason; the reason is the row tooltip. */

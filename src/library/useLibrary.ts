@@ -1,7 +1,13 @@
 // Library state for the main window: the Playlist tree, the selected list and
 // its Tracks, and Sync (manual, plus one automatic Sync when the Local DB is
-// empty).
+// empty), and the list's Analysis Results, kept current as analysis runs.
 import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  getAnalysisResults,
+  groupResults,
+  onAnalysisItemFinished,
+  type ResultsByTrack,
+} from "../analysis/api";
 import {
   checkTrackFiles,
   getAllTracks,
@@ -63,6 +69,7 @@ export function useLibrary() {
   const [selectedId, setSelectedId] = useState(readSelected);
   const [tracks, setTracks] = useState<Track[]>([]);
   const [reasons, setReasons] = useState<UnplayableReasons>({});
+  const [results, setResults] = useState<ResultsByTrack>({});
   const [isLoadingTracks, setIsLoadingTracks] = useState(true);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [sync, setSync] = useState<SyncState>({ status: "idle" });
@@ -171,6 +178,46 @@ export function useLibrary() {
     };
   }, [tracks]);
 
+  // The list's Analysis Results. The table shows straight away; results fill
+  // in when loaded, and each Track's again as its analysis finishes.
+  useEffect(() => {
+    let cancelled = false;
+    setResults({});
+    if (tracks.length === 0) return;
+    getAnalysisResults(tracks.map((t) => t.id))
+      .then((r) => {
+        if (!cancelled) setResults(groupResults(r));
+      })
+      // Missing results only mean empty analysis columns.
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+    };
+  }, [tracks]);
+
+  useEffect(() => {
+    let disposed = false;
+    const unlisten = onAnalysisItemFinished(({ trackId }) => {
+      getAnalysisResults([trackId])
+        .then((r) => {
+          if (disposed) return;
+          const fresh = groupResults(r)[trackId];
+          setResults((prev) => {
+            if (!fresh && !prev[trackId]) return prev;
+            const next = { ...prev };
+            if (fresh) next[trackId] = fresh;
+            else delete next[trackId];
+            return next;
+          });
+        })
+        .catch(() => {});
+    });
+    return () => {
+      disposed = true;
+      unlisten.then((u) => u());
+    };
+  }, []);
+
   /**
    * Records what a load found out about a Track's file: its Unplayable
    * Reason, or `null` once it has loaded.
@@ -194,6 +241,7 @@ export function useLibrary() {
     select,
     tracks,
     reasons,
+    results,
     noteReason,
     isLoadingTracks,
     loadError,
