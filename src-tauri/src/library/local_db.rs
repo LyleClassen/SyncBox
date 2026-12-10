@@ -8,7 +8,8 @@
 //!   them, except to remove rows whose Track no longer exists in Rekordbox.
 //!   New `sb_*` tables are picked up automatically; there is no list to update.
 //!   `sb_peaks` holds each Track's Peaks; `sb_beat_grid` holds each Track's
-//!   Beat Grid as read from its ANLZ file.
+//!   Beat Grid as read from its ANLZ file. `sb_analysis_*` hold the Analysis
+//!   Queue, Analysis Results and Analysis History.
 
 use std::path::Path;
 
@@ -69,6 +70,40 @@ CREATE TABLE IF NOT EXISTS sb_beat_grid (
     anlz_path  TEXT NOT NULL,     -- the ANLZ file this was read from
     anlz_mtime INTEGER NOT NULL,  -- its modified time, ns since UNIX epoch
     beats      BLOB NOT NULL      -- per beat: u32 LE time_ms + u8 beat number (1-4); empty = no Beat Grid
+);
+CREATE TABLE IF NOT EXISTS sb_analysis_queue (
+    id          INTEGER PRIMARY KEY AUTOINCREMENT,
+    track_id    TEXT NOT NULL,     -- Rekordbox Track id (ADR-0003)
+    status      TEXT NOT NULL,     -- pending | running | done | failed
+    error       TEXT,
+    queued_at   INTEGER NOT NULL,  -- ms since UNIX epoch
+    started_at  INTEGER,
+    finished_at INTEGER
+);
+CREATE INDEX IF NOT EXISTS sb_analysis_queue_status ON sb_analysis_queue (status, id);
+CREATE TABLE IF NOT EXISTS sb_analysis_result (
+    track_id       TEXT NOT NULL,  -- Rekordbox Track id (ADR-0003)
+    engine         TEXT NOT NULL,
+    aspect         TEXT NOT NULL,
+    value,                         -- untyped: REAL for bpm, canonical TEXT for key (ADR-0004)
+    confidence     REAL,
+    engine_version TEXT NOT NULL,
+    analysed_at    INTEGER NOT NULL,  -- ms since UNIX epoch
+    PRIMARY KEY (track_id, engine, aspect)
+);
+CREATE TABLE IF NOT EXISTS sb_analysis_history (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    track_id       TEXT NOT NULL,  -- Rekordbox Track id (ADR-0003)
+    queue_item_id  INTEGER,
+    engine         TEXT,           -- NULL when the run failed before any Engine ran
+    engine_version TEXT,
+    status         TEXT NOT NULL,  -- done | failed
+    error_kind     TEXT,           -- an Unplayable Reason kind, decode, engine or worker
+    error          TEXT,
+    decode_ms      INTEGER,
+    analyse_ms     INTEGER,        -- this Engine only
+    total_ms       INTEGER,        -- the whole run
+    finished_at    INTEGER NOT NULL
 );
 "#;
 
@@ -554,6 +589,295 @@ pub fn track_cues(conn: &Connection, track_id: &str) -> rusqlite::Result<Vec<Cue
     .collect()
 }
 
+// ── Analysis ─────────────────────────────────────────────────────────────────
+
+/// What adding Tracks to the Analysis Queue did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Enqueued {
+    /// Newly queued.
+    pub queued: usize,
+    /// Already pending or running, so left alone.
+    pub already: usize,
+}
+
+/// Adds a pending Queue Item for each Track. Skips Tracks not in the Local
+/// DB, and Tracks that already have a pending or running item.
+pub fn enqueue_analysis(
+    conn: &mut Connection,
+    track_ids: &[String],
+    now: i64,
+) -> rusqlite::Result<Enqueued> {
+    let tx = conn.transaction()?;
+    let mut counts = Enqueued {
+        queued: 0,
+        already: 0,
+    };
+    {
+        let mut known = tx.prepare("SELECT EXISTS (SELECT 1 FROM rb_track WHERE id = ?1)")?;
+        let mut active = tx.prepare(
+            "SELECT EXISTS (SELECT 1 FROM sb_analysis_queue
+             WHERE track_id = ?1 AND status IN ('pending', 'running'))",
+        )?;
+        let mut insert = tx.prepare(
+            "INSERT INTO sb_analysis_queue (track_id, status, queued_at) VALUES (?1, 'pending', ?2)",
+        )?;
+        for id in track_ids {
+            if !known.query_row([id], |r| r.get::<_, bool>(0))? {
+                continue;
+            }
+            if active.query_row([id], |r| r.get::<_, bool>(0))? {
+                counts.already += 1;
+                continue;
+            }
+            insert.execute(params![id, now])?;
+            counts.queued += 1;
+        }
+    }
+    tx.commit()?;
+    Ok(counts)
+}
+
+/// A Queue Item that has just been marked running.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClaimedItem {
+    pub item_id: i64,
+    pub track_id: String,
+    /// The raw Rekordbox file path.
+    pub file_path: Option<String>,
+}
+
+/// Marks the oldest pending Queue Item running and returns it, with its
+/// Track's file path. `None` when nothing is pending.
+pub fn claim_next_analysis(
+    conn: &mut Connection,
+    now: i64,
+) -> rusqlite::Result<Option<ClaimedItem>> {
+    use rusqlite::OptionalExtension;
+    let tx = conn.transaction()?;
+    let item = tx
+        .query_row(
+            "SELECT q.id, q.track_id, t.file_path FROM sb_analysis_queue q
+             LEFT JOIN rb_track t ON t.id = q.track_id
+             WHERE q.status = 'pending' ORDER BY q.id LIMIT 1",
+            [],
+            |r| {
+                Ok(ClaimedItem {
+                    item_id: r.get(0)?,
+                    track_id: r.get(1)?,
+                    file_path: r.get(2)?,
+                })
+            },
+        )
+        .optional()?;
+    if let Some(item) = &item {
+        tx.execute(
+            "UPDATE sb_analysis_queue SET status = 'running', started_at = ?2 WHERE id = ?1",
+            params![item.item_id, now],
+        )?;
+    }
+    tx.commit()?;
+    Ok(item)
+}
+
+/// Puts Queue Items left running (by a previous run of SyncBox that quit or
+/// crashed) back to pending. Returns how many.
+pub fn reset_running_analysis(conn: &Connection) -> rusqlite::Result<usize> {
+    conn.execute(
+        "UPDATE sb_analysis_queue SET status = 'pending', started_at = NULL WHERE status = 'running'",
+        [],
+    )
+}
+
+/// One Analysis Result to store.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewResult {
+    pub engine: String,
+    pub engine_version: String,
+    pub aspect: &'static str,
+    pub value: rusqlite::types::Value,
+    pub confidence: Option<f64>,
+}
+
+/// One Analysis History row to append.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct NewHistory {
+    pub engine: Option<String>,
+    pub engine_version: Option<String>,
+    /// `done` or `failed`.
+    pub status: &'static str,
+    pub error_kind: Option<String>,
+    pub error: Option<String>,
+    pub decode_ms: Option<u64>,
+    pub analyse_ms: Option<u64>,
+    pub total_ms: Option<u64>,
+}
+
+/// How a Queue Item ended, to record in one go.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FinishedItem {
+    pub item_id: i64,
+    pub track_id: String,
+    /// `done` or `failed`.
+    pub status: &'static str,
+    pub error: Option<String>,
+    pub results: Vec<NewResult>,
+    pub history: Vec<NewHistory>,
+    pub now: i64,
+}
+
+/// Stores a finished Queue Item's results (replacing earlier ones from the
+/// same Engine), appends its history, and sets its status, in one
+/// transaction. Writes nothing if the Track is no longer in the Local DB (a
+/// Sync removed it while it ran). Returns whether anything was written.
+pub fn finish_analysis(conn: &mut Connection, item: &FinishedItem) -> rusqlite::Result<bool> {
+    let tx = conn.transaction()?;
+    let exists: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM rb_track WHERE id = ?1)",
+        [&item.track_id],
+        |r| r.get(0),
+    )?;
+    if !exists {
+        return Ok(false);
+    }
+    {
+        let mut result = tx.prepare(
+            "INSERT OR REPLACE INTO sb_analysis_result
+             (track_id, engine, aspect, value, confidence, engine_version, analysed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        )?;
+        for r in &item.results {
+            result.execute(params![
+                item.track_id,
+                r.engine,
+                r.aspect,
+                r.value,
+                r.confidence,
+                r.engine_version,
+                item.now
+            ])?;
+        }
+        let mut history = tx.prepare(
+            "INSERT INTO sb_analysis_history
+             (track_id, queue_item_id, engine, engine_version, status, error_kind, error,
+              decode_ms, analyse_ms, total_ms, finished_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+        )?;
+        for h in &item.history {
+            history.execute(params![
+                item.track_id,
+                item.item_id,
+                h.engine,
+                h.engine_version,
+                h.status,
+                h.error_kind,
+                h.error,
+                h.decode_ms.map(|v| v as i64),
+                h.analyse_ms.map(|v| v as i64),
+                h.total_ms.map(|v| v as i64),
+                item.now
+            ])?;
+        }
+    }
+    tx.execute(
+        "UPDATE sb_analysis_queue SET status = ?2, error = ?3, finished_at = ?4 WHERE id = ?1",
+        params![item.item_id, item.status, item.error, item.now],
+    )?;
+    tx.commit()?;
+    Ok(true)
+}
+
+/// A stored Analysis Result as the UI shows it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResultRow {
+    pub track_id: String,
+    pub engine: String,
+    pub aspect: String,
+    /// A number or a string.
+    pub value: serde_json::Value,
+    pub confidence: Option<f64>,
+}
+
+/// The stored Analysis Results of these Tracks, in request order.
+pub fn analysis_results(
+    conn: &Connection,
+    track_ids: &[String],
+) -> rusqlite::Result<Vec<ResultRow>> {
+    use rusqlite::types::Value;
+    let mut stmt = conn.prepare(
+        "SELECT engine, aspect, value, confidence FROM sb_analysis_result
+         WHERE track_id = ?1 ORDER BY engine, aspect",
+    )?;
+    let mut out = Vec::new();
+    for id in track_ids {
+        let rows = stmt.query_map([id], |r| {
+            let value = match r.get::<_, Value>(2)? {
+                Value::Real(n) => serde_json::json!(n),
+                Value::Integer(n) => serde_json::json!(n),
+                Value::Text(s) => serde_json::Value::String(s),
+                Value::Null | Value::Blob(_) => serde_json::Value::Null,
+            };
+            Ok(ResultRow {
+                track_id: id.clone(),
+                engine: r.get(0)?,
+                aspect: r.get(1)?,
+                value,
+                confidence: r.get(3)?,
+            })
+        })?;
+        for row in rows {
+            out.push(row?);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+pub mod test_support {
+    //! A small Local DB for tests in other modules.
+
+    use super::*;
+    use crate::library::snapshot::{Named, Track};
+
+    /// A Snapshot of these Tracks; each Track's file is `E:/Music/<id>.mp3`.
+    pub fn snapshot_of(track_ids: &[&str]) -> Snapshot {
+        Snapshot {
+            tracks: track_ids
+                .iter()
+                .map(|id| Track {
+                    id: (*id).into(),
+                    title: Some(format!("Title {id}")),
+                    artist_id: Some("a1".into()),
+                    file_path: Some(format!("E:/Music/{id}.mp3")),
+                    ..Default::default()
+                })
+                .collect(),
+            artists: vec![Named {
+                id: "a1".into(),
+                name: "Artist".into(),
+            }],
+            ..Default::default()
+        }
+    }
+
+    /// An in-memory Local DB synced with [`snapshot_of`] these Tracks.
+    pub fn synced_db(track_ids: &[&str]) -> Connection {
+        let mut conn = Connection::open_in_memory().unwrap();
+        init(&conn).unwrap();
+        resync(&mut conn, track_ids);
+        conn
+    }
+
+    /// Syncs `conn` again so only these Tracks remain.
+    pub fn resync(conn: &mut Connection, track_ids: &[&str]) {
+        replace_library(conn, &snapshot_of(track_ids), &mut |_| {}).unwrap();
+    }
+
+    pub fn count(conn: &Connection, sql: &str) -> i64 {
+        conn.query_row(sql, [], |r| r.get(0)).unwrap()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -659,7 +983,16 @@ mod tests {
 
     #[test]
     fn finds_only_sb_tables_with_track_id() {
-        assert_eq!(local_tables(&db()).unwrap(), ["sb_beat_grid", "sb_peaks"]);
+        assert_eq!(
+            local_tables(&db()).unwrap(),
+            [
+                "sb_analysis_history",
+                "sb_analysis_queue",
+                "sb_analysis_result",
+                "sb_beat_grid",
+                "sb_peaks"
+            ]
+        );
     }
 
     #[test]
@@ -669,7 +1002,14 @@ mod tests {
         conn.execute_batch(
             "INSERT INTO sb_peaks VALUES ('t1', x'00', 1.0, 1), ('t2', x'01', 1.0, 1);
              INSERT INTO sb_beat_grid VALUES ('t2', 'a.DAT', 1, x''), ('t3', 'b.DAT', 1, x'');
-             INSERT INTO sb_settings VALUES ('volume', '0.5');",
+             INSERT INTO sb_settings VALUES ('volume', '0.5');
+             INSERT INTO sb_analysis_queue (track_id, status, queued_at)
+                 VALUES ('t1', 'done', 1), ('t2', 'pending', 1);
+             INSERT INTO sb_analysis_result (track_id, engine, aspect, value, engine_version, analysed_at)
+                 VALUES ('t1', 'oximedia', 'bpm', 128.0, 'v', 1),
+                        ('t2', 'oximedia', 'bpm', 90.0, 'v', 1);
+             INSERT INTO sb_analysis_history (track_id, status, finished_at)
+                 VALUES ('t1', 'done', 1), ('t2', 'done', 1);",
         )
         .unwrap();
 
@@ -692,6 +1032,28 @@ mod tests {
             0
         );
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM sb_beat_grid"), 1);
+        for table in [
+            "sb_analysis_queue",
+            "sb_analysis_result",
+            "sb_analysis_history",
+        ] {
+            assert_eq!(
+                count(
+                    &conn,
+                    &format!("SELECT COUNT(*) FROM {table} WHERE track_id = 't1'")
+                ),
+                1,
+                "{table} keeps t1"
+            );
+            assert_eq!(
+                count(
+                    &conn,
+                    &format!("SELECT COUNT(*) FROM {table} WHERE track_id = 't2'")
+                ),
+                0,
+                "{table} drops t2"
+            );
+        }
         // Tables without a track_id are never touched.
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM sb_settings"), 1);
     }
@@ -915,5 +1277,153 @@ mod tests {
         assert_eq!(cues[0].end_sec, Some(4.5));
         assert_eq!(cues[0].color.as_deref(), Some("#FF0000"));
         assert!(track_cues(&conn, "nope").unwrap().is_empty());
+    }
+
+    fn ids(ids: &[&str]) -> Vec<String> {
+        ids.iter().map(|s| (*s).to_owned()).collect()
+    }
+
+    #[test]
+    fn enqueue_skips_unknown_and_active_tracks() {
+        let mut conn = db();
+        sync(&mut conn, &snapshot(&["t1", "t2"]));
+        assert_eq!(
+            enqueue_analysis(&mut conn, &ids(&["t1", "gone", "t2"]), 5).unwrap(),
+            Enqueued {
+                queued: 2,
+                already: 0
+            }
+        );
+        assert_eq!(
+            enqueue_analysis(&mut conn, &ids(&["t1"]), 6).unwrap(),
+            Enqueued {
+                queued: 0,
+                already: 1
+            }
+        );
+        // Once finished, a Track can be queued again.
+        conn.execute(
+            "UPDATE sb_analysis_queue SET status = 'done' WHERE track_id = 't1'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(
+            enqueue_analysis(&mut conn, &ids(&["t1"]), 7)
+                .unwrap()
+                .queued,
+            1
+        );
+    }
+
+    #[test]
+    fn claims_oldest_pending_first_and_resets_running() {
+        let mut conn = db();
+        let mut snap = snapshot(&["t1", "t2"]);
+        snap.tracks[1].file_path = Some("E:/b.mp3".into());
+        sync(&mut conn, &snap);
+        enqueue_analysis(&mut conn, &ids(&["t2", "t1"]), 1).unwrap();
+
+        let first = claim_next_analysis(&mut conn, 2).unwrap().unwrap();
+        assert_eq!(
+            (first.track_id.as_str(), first.file_path.as_deref()),
+            ("t2", Some("E:/b.mp3"))
+        );
+        let second = claim_next_analysis(&mut conn, 2).unwrap().unwrap();
+        assert_eq!(second.track_id, "t1");
+        assert_eq!(claim_next_analysis(&mut conn, 2).unwrap(), None);
+
+        assert_eq!(reset_running_analysis(&conn).unwrap(), 2);
+        assert_eq!(
+            claim_next_analysis(&mut conn, 3).unwrap().unwrap().item_id,
+            first.item_id
+        );
+    }
+
+    #[test]
+    fn finish_writes_results_history_and_status() {
+        let mut conn = db();
+        sync(&mut conn, &snapshot(&["t1"]));
+        enqueue_analysis(&mut conn, &ids(&["t1"]), 1).unwrap();
+        let item = claim_next_analysis(&mut conn, 2).unwrap().unwrap();
+        let finished = FinishedItem {
+            item_id: item.item_id,
+            track_id: "t1".into(),
+            status: "done",
+            error: None,
+            results: vec![
+                NewResult {
+                    engine: "oximedia".into(),
+                    engine_version: "v1".into(),
+                    aspect: "bpm",
+                    value: rusqlite::types::Value::Real(124.0),
+                    confidence: Some(0.9),
+                },
+                NewResult {
+                    engine: "oximedia".into(),
+                    engine_version: "v1".into(),
+                    aspect: "key",
+                    value: rusqlite::types::Value::Text("Am".into()),
+                    confidence: None,
+                },
+            ],
+            history: vec![NewHistory {
+                engine: Some("oximedia".into()),
+                status: "done",
+                decode_ms: Some(10),
+                analyse_ms: Some(20),
+                total_ms: Some(31),
+                ..Default::default()
+            }],
+            now: 3,
+        };
+        assert!(finish_analysis(&mut conn, &finished).unwrap());
+        assert!(finish_analysis(&mut conn, &finished).unwrap());
+
+        let results = analysis_results(&conn, &ids(&["t1", "gone"])).unwrap();
+        assert_eq!(results.len(), 2, "re-running replaces results");
+        assert_eq!(results[0].value, serde_json::json!(124.0));
+        assert_eq!(results[1].value, serde_json::json!("Am"));
+        assert_eq!(
+            count(&conn, "SELECT COUNT(*) FROM sb_analysis_history"),
+            2,
+            "history is appended"
+        );
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT COUNT(*) FROM sb_analysis_queue WHERE status = 'done' AND finished_at = 3"
+            ),
+            1
+        );
+    }
+
+    #[test]
+    fn finish_for_removed_track_writes_nothing() {
+        let mut conn = db();
+        sync(&mut conn, &snapshot(&["t1", "t2"]));
+        enqueue_analysis(&mut conn, &ids(&["t2"]), 1).unwrap();
+        let item = claim_next_analysis(&mut conn, 2).unwrap().unwrap();
+        sync(&mut conn, &snapshot(&["t1"]));
+        let finished = FinishedItem {
+            item_id: item.item_id,
+            track_id: "t2".into(),
+            status: "done",
+            error: None,
+            results: vec![NewResult {
+                engine: "oximedia".into(),
+                engine_version: "v1".into(),
+                aspect: "bpm",
+                value: rusqlite::types::Value::Real(124.0),
+                confidence: None,
+            }],
+            history: vec![NewHistory {
+                status: "done",
+                ..Default::default()
+            }],
+            now: 3,
+        };
+        assert!(!finish_analysis(&mut conn, &finished).unwrap());
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM sb_analysis_result"), 0);
+        assert_eq!(count(&conn, "SELECT COUNT(*) FROM sb_analysis_history"), 0);
     }
 }

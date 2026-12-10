@@ -14,8 +14,13 @@ import {
   useMemo,
   useState,
 } from "react";
+import { analyseTracks } from "./analysis/api";
 import { PlayerBar } from "./features/player/PlayerBar";
 import { PlaylistSidebar } from "./features/sidebar/PlaylistSidebar";
+import {
+  ColumnsMenu,
+  useOptionalColumns,
+} from "./features/track-table/ColumnsMenu";
 import { TrackTable } from "./features/track-table/TrackTable";
 import type { PlaylistNode } from "./library/api";
 import { overallProgress, progressLabel } from "./library/syncProgress";
@@ -61,6 +66,7 @@ export default function App() {
     loadError && loadError.trackId === requested?.id ? loadError : null;
   const isSyncing = sync.status === "running";
 
+  const optionalColumns = useOptionalColumns();
   const [filter, setFilter] = useState("");
   const deferredFilter = useDeferredValue(filter);
   // A new list starts unfiltered.
@@ -68,8 +74,8 @@ export default function App() {
   useEffect(() => setFilter(""), [selectedId]);
 
   const allRows = useMemo(
-    () => toTableRows(library.tracks, library.reasons),
-    [library.tracks, library.reasons],
+    () => toTableRows(library.tracks, library.reasons, library.results),
+    [library.tracks, library.reasons, library.results],
   );
 
   // Loading checks the file again, so the row's reason is updated either way.
@@ -97,6 +103,29 @@ export default function App() {
     },
     [load, noteReason, toast],
   );
+  const analyse = useCallback(
+    async (trackIds: string[]) => {
+      try {
+        const { queued, already } = await analyseTracks(trackIds);
+        const tracks = (n: number) => (n === 1 ? "1 Track" : `${n} Tracks`);
+        const body =
+          queued === 0
+            ? `${tracks(already)} already queued for analysis`
+            : already === 0
+              ? `Queued ${tracks(queued)} for analysis`
+              : `Queued ${tracks(queued)} for analysis; ${tracks(already)} already queued`;
+        toast({ type: "info", uniqueID: "analysis-queued", body });
+      } catch (e) {
+        toast({
+          type: "error",
+          uniqueID: "analysis-queued",
+          body: `Could not queue analysis. ${String(e)}`,
+        });
+      }
+    },
+    [toast],
+  );
+
   const rows = useMemo(
     () => filterRows(allRows, deferredFilter),
     [allRows, deferredFilter],
@@ -185,6 +214,10 @@ export default function App() {
             <Text type="supporting">
               {count} {rows.length === 1 ? "Track" : "Tracks"}
             </Text>
+            <ColumnsMenu
+              visible={optionalColumns.visible}
+              onToggle={optionalColumns.toggle}
+            />
             <TextInput
               label="Filter"
               isLabelHidden
@@ -201,6 +234,9 @@ export default function App() {
           rows={rows}
           isLoading={library.isLoadingTracks}
           onLoad={loadTrack}
+          onAnalyse={analyse}
+          listKey={selectedId}
+          optionalColumns={optionalColumns.visible}
           emptyTitle={
             isFiltered
               ? "No Tracks match the filter"

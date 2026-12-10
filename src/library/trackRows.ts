@@ -1,6 +1,11 @@
 // Turns Local DB Tracks into the rows the track table shows, and filters and
 // sorts them. Every column value is a ready-made string so the table can use
 // its default cell renderer, which keeps row virtualization on.
+import {
+  type ResultsByTrack,
+  resultKey,
+  type TrackResults,
+} from "../analysis/api";
 import type {
   Track,
   UnplayableKind,
@@ -9,7 +14,34 @@ import type {
 } from "./api";
 import { toCamelot } from "./camelot";
 
-export interface TrackTableRow extends Record<string, unknown> {
+/**
+ * Optional columns showing an Engine's Analysis Results next to Rekordbox's
+ * own values. Hidden until the user turns them on.
+ */
+export const ANALYSIS_COLUMNS = [
+  {
+    id: "oximediaBpm",
+    engine: "oximedia",
+    aspect: "bpm",
+    header: "BPM · oximedia",
+  },
+  {
+    id: "oximediaKey",
+    engine: "oximedia",
+    aspect: "key",
+    header: "Key · oximedia",
+  },
+] as const;
+
+export type AnalysisColumnId = (typeof ANALYSIS_COLUMNS)[number]["id"];
+
+/**
+ * Analysed values by column, formatted like the Rekordbox ones (BPM as BPM,
+ * key in Camelot); "" when the Track has no result.
+ */
+type AnalysisCells = Record<AnalysisColumnId, string>;
+
+export interface TrackTableRow extends Record<string, unknown>, AnalysisCells {
   id: string;
   /** Position in the current list (playlist order), 1-based, as text. */
   position: string;
@@ -27,8 +59,8 @@ export interface TrackTableRow extends Record<string, unknown> {
   /** Short Unplayable Reason label, or "" when playable. */
   status: string;
   unplayable: UnplayableReason | null;
-  /** Raw values, for sorting. */
-  sortValues: {
+  /** Raw values, for sorting. Analysed keys sort in Camelot order. */
+  sortValues: Record<AnalysisColumnId, number | null> & {
     position: number;
     bpm: number | null;
     length: number | null;
@@ -73,13 +105,38 @@ function camelotOrder(camelot: string): number | null {
   return Number(m[1]) * 2 + (m[2] === "B" ? 1 : 0);
 }
 
+/** An analysed value as shown, and its sort value. */
+function analysed(
+  aspect: string,
+  value: TrackResults[string] | undefined,
+): [string, number | null] {
+  if (aspect === "bpm" && typeof value === "number") {
+    return [formatBpm(value), value];
+  }
+  if (aspect === "key" && typeof value === "string") {
+    const camelot = toCamelot(value);
+    return [camelot, camelotOrder(camelot)];
+  }
+  return ["", null];
+}
+
 export function toTableRows(
   tracks: Track[],
   reasons: UnplayableReasons = {},
+  results: ResultsByTrack = {},
 ): TrackTableRow[] {
   return tracks.map((t, i) => {
     const key = toCamelot(t.key);
     const unplayable = reasons[t.id] ?? null;
+    const trackResults = results[t.id] ?? {};
+    const cells = {} as AnalysisCells;
+    const sorts = {} as Record<AnalysisColumnId, number | null>;
+    for (const c of ANALYSIS_COLUMNS) {
+      [cells[c.id], sorts[c.id]] = analysed(
+        c.aspect,
+        trackResults[resultKey(c.engine, c.aspect)],
+      );
+    }
     return {
       id: t.id,
       position: String(i + 1),
@@ -94,7 +151,9 @@ export function toTableRows(
       rating: formatRating(t.rating),
       status: statusLabel(unplayable),
       unplayable,
+      ...cells,
       sortValues: {
+        ...sorts,
         position: i + 1,
         bpm: t.bpm,
         length: t.length,
@@ -132,7 +191,8 @@ export type SortKey =
   | "length"
   | "bitrate"
   | "rating"
-  | "status";
+  | "status"
+  | AnalysisColumnId;
 
 export interface SortEntry {
   sortKey: SortKey;
@@ -152,6 +212,7 @@ const NUMERIC_KEYS = new Set<string>([
   "bitrate",
   "rating",
   "key",
+  ...ANALYSIS_COLUMNS.map((c) => c.id),
 ]);
 
 function compare(a: TrackTableRow, b: TrackTableRow, key: SortKey): number {

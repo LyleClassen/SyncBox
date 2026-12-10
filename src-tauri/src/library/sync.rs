@@ -1,8 +1,8 @@
 //! Sync: bring the Rekordbox Library into the Local DB. One-way.
 
 use std::path::Path;
-use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use rusqlite::Connection;
 use serde::Serialize;
@@ -43,16 +43,22 @@ pub struct SyncSummary {
 
 /// The Local DB plus a guard so only one Sync runs at a time.
 pub struct Library {
-    pub db: Mutex<Connection>,
+    /// Shared with the Analysis Queue, which writes results from its own
+    /// threads.
+    pub db: Arc<Mutex<Connection>>,
     syncing: AtomicBool,
 }
 
 impl Library {
     pub fn new(conn: Connection) -> Self {
         Self {
-            db: Mutex::new(conn),
+            db: Arc::new(Mutex::new(conn)),
             syncing: AtomicBool::new(false),
         }
+    }
+
+    pub fn shared_db(&self) -> Arc<Mutex<Connection>> {
+        self.db.clone()
     }
 
     pub fn conn(&self) -> std::sync::MutexGuard<'_, Connection> {

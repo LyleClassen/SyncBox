@@ -1,3 +1,4 @@
+import { ContextMenu, ContextMenuItem } from "@astryxdesign/core/ContextMenu";
 import { EmptyState } from "@astryxdesign/core/EmptyState";
 import {
   pixel,
@@ -9,16 +10,19 @@ import {
   useTableRowsVirtualization,
   useTableSortable,
 } from "@astryxdesign/core/Table";
-import { useMemo, useState } from "react";
+import { type MouseEvent, useMemo, useState } from "react";
 import {
+  ANALYSIS_COLUMNS,
+  type AnalysisColumnId,
   type SortEntry,
   sortRows,
   type TrackTableRow,
 } from "../../library/trackRows";
+import { useRowSelection } from "./useRowSelection";
 
 // Every column uses the default text renderer: a renderCell would switch
 // Astryx Table from row windowing to rendering every row.
-const COLUMNS: TableColumn<TrackTableRow>[] = [
+const BASE_COLUMNS: TableColumn<TrackTableRow>[] = [
   {
     key: "position",
     header: "#",
@@ -46,6 +50,7 @@ const COLUMNS: TableColumn<TrackTableRow>[] = [
   },
   { key: "bpm", header: "BPM", width: pixel(72), align: "end", sortable: true },
   { key: "key", header: "Key", width: pixel(64), sortable: true },
+  // Visible analysis columns go here, next to Rekordbox's BPM and key.
   {
     key: "length",
     header: "Length",
@@ -64,30 +69,84 @@ const COLUMNS: TableColumn<TrackTableRow>[] = [
   { key: "status", header: "Status", width: pixel(88), sortable: true },
 ];
 
+/** The base columns with the visible analysis columns after Key. */
+function effectiveColumns(
+  visible: ReadonlySet<AnalysisColumnId>,
+): TableColumn<TrackTableRow>[] {
+  const analysis = ANALYSIS_COLUMNS.filter((c) => visible.has(c.id)).map(
+    (c): TableColumn<TrackTableRow> => ({
+      key: c.id,
+      header: c.header,
+      width: pixel(116),
+      // Numbers line up on the right, like Rekordbox's BPM.
+      align: c.aspect === "bpm" ? "end" : undefined,
+      sortable: true,
+    }),
+  );
+  const afterKey = BASE_COLUMNS.findIndex((c) => c.key === "key") + 1;
+  return [
+    ...BASE_COLUMNS.slice(0, afterKey),
+    ...analysis,
+    ...BASE_COLUMNS.slice(afterKey),
+  ];
+}
+
+interface RowHandlers {
+  onLoad: (row: TrackTableRow) => void;
+  onClick: (id: string, e: MouseEvent) => void;
+  onMouseDown: (e: MouseEvent) => void;
+  selectedIds: ReadonlySet<string>;
+}
+
 /**
- * Dims unplayable rows and shows their Unplayable Reason as the row tooltip,
- * and loads a Track on double-click.
+ * Selects rows on click and loads a Track on double-click. Dims unplayable
+ * rows and shows their Unplayable Reason as the row tooltip. Marks each row
+ * with its id, so a right-click can tell which row it was on.
  */
-function rowBehaviour(
-  onLoad: (row: TrackTableRow) => void,
-): TablePlugin<TrackTableRow> {
+function rowBehaviour({
+  onLoad,
+  onClick,
+  onMouseDown,
+  selectedIds,
+}: RowHandlers): TablePlugin<TrackTableRow> {
   return {
     rowModel: "flat",
-    transformBodyRow: (props, item) => ({
-      ...props,
-      htmlProps: {
+    transformBodyRow: (props, item) => {
+      const className = [
+        props.htmlProps.className,
+        item.unplayable && "sb-row-unplayable",
+        selectedIds.has(item.id) && "sb-row-selected",
+      ]
+        .filter(Boolean)
+        .join(" ");
+      const htmlProps: typeof props.htmlProps & { "data-sb-row": string } = {
         ...props.htmlProps,
+        "data-sb-row": item.id,
+        className: className || undefined,
+        onClick: (e) => onClick(item.id, e),
+        onMouseDown,
         onDoubleClick: () => onLoad(item),
-        ...(item.unplayable && {
-          className: [props.htmlProps.className, "sb-row-unplayable"]
-            .filter(Boolean)
-            .join(" "),
-          title: item.unplayable.message,
-        }),
-      },
-    }),
+        ...(item.unplayable && { title: item.unplayable.message }),
+      };
+      return { ...props, htmlProps };
+    },
   };
 }
+
+/**
+ * The header has its own right-click menu (sorting). Stop the event at the
+ * header row, after that menu has opened, so the row menu doesn't open too.
+ */
+const headerOwnsRightClick: TablePlugin<TrackTableRow> = {
+  rowModel: "flat",
+  transformHeaderRow: (props) => ({
+    ...props,
+    htmlProps: {
+      ...props.htmlProps,
+      onContextMenu: (e) => e.stopPropagation(),
+    },
+  }),
+};
 
 /** Shows the Rekordbox key name when hovering the Camelot key. */
 const keyNameTooltip: TablePlugin<TrackTableRow> = {
@@ -105,7 +164,6 @@ const keyNameTooltip: TablePlugin<TrackTableRow> = {
 };
 
 const WIDTHS_KEY = "syncbox.trackTable.columnWidths";
-
 function readWidths(): Record<string, number> {
   try {
     const parsed = JSON.parse(localStorage.getItem(WIDTHS_KEY) ?? "{}");
@@ -132,6 +190,12 @@ interface Props {
   emptyTitle: string;
   emptyDescription?: string;
   onLoad: (row: TrackTableRow) => void;
+  /** Queue these Tracks for analysis. */
+  onAnalyse: (trackIds: string[]) => void;
+  /** Changes when another list is shown; clears the selection. */
+  listKey: string;
+  /** The optional columns to show (see ColumnsMenu). */
+  optionalColumns: ReadonlySet<AnalysisColumnId>;
 }
 
 export function TrackTable({
@@ -140,9 +204,18 @@ export function TrackTable({
   emptyTitle,
   emptyDescription,
   onLoad,
+  onAnalyse,
+  listKey,
+  optionalColumns,
 }: Props) {
   const [sort, setSort] = useState<SortEntry[]>([]);
   const [columnWidths, setColumnWidths] = useState(readWidths);
+  // The Tracks the open right-click menu acts on.
+  const [menuIds, setMenuIds] = useState<string[]>([]);
+  const columns = useMemo(
+    () => effectiveColumns(optionalColumns),
+    [optionalColumns],
+  );
 
   const sortable = useTableSortable<TrackTableRow, SortEntry["sortKey"]>({
     sort,
@@ -151,7 +224,7 @@ export function TrackTable({
   });
   const columnResize = useTableColumnResize<TrackTableRow>({
     // The resize config isn't generic over the row type.
-    columns: COLUMNS as unknown as TableColumn<Record<string, unknown>>[],
+    columns: columns as unknown as TableColumn<Record<string, unknown>>[],
     columnWidths,
     onColumnResizeEnd: (updates) =>
       setColumnWidths((prev) => {
@@ -166,7 +239,36 @@ export function TrackTable({
   });
 
   const sorted = useMemo(() => sortRows(rows, sort), [rows, sort]);
-  const behaviour = useMemo(() => rowBehaviour(onLoad), [onLoad]);
+  const rowIds = useMemo(() => sorted.map((r) => r.id), [sorted]);
+  const selection = useRowSelection(rowIds, listKey);
+  const { onRowClick, onRowMouseDown, onRowContextMenu, selectedIds } =
+    selection;
+  const behaviour = useMemo(
+    () =>
+      rowBehaviour({
+        onLoad,
+        onClick: onRowClick,
+        onMouseDown: onRowMouseDown,
+        selectedIds,
+      }),
+    [onLoad, onRowClick, onRowMouseDown, selectedIds],
+  );
+
+  // Only a row opens the menu. Anywhere else (the empty space under the
+  // rows) the right-click is dropped before the menu sees it.
+  const onContextMenuCapture = (e: MouseEvent) => {
+    const target = e.target as Element;
+    if (!target.closest("[data-sb-row]") && !target.closest("thead")) {
+      e.preventDefault();
+      e.stopPropagation();
+    }
+  };
+
+  // Runs as the menu opens, so it shows the rows it acts on.
+  const onContextMenu = (e: MouseEvent) => {
+    const row = (e.target as Element).closest<HTMLElement>("[data-sb-row]");
+    if (row?.dataset.sbRow) setMenuIds(onRowContextMenu(row.dataset.sbRow));
+  };
 
   if (!isLoading && rows.length === 0) {
     return (
@@ -177,17 +279,45 @@ export function TrackTable({
   }
 
   return (
-    <div className="sb-table">
-      <Table
-        data={sorted}
-        columns={COLUMNS}
-        idKey="id"
-        density="compact"
-        textOverflow="truncate"
-        hasHover
-        virtualization={virtualization}
-        plugins={{ sortable, columnResize, keyNameTooltip, behaviour }}
-      />
+    // biome-ignore lint/a11y/noStaticElementInteractions: keyboard selection for the rows inside.
+    <div
+      className="sb-table"
+      onKeyDown={selection.onKeyDown}
+      onContextMenuCapture={onContextMenuCapture}
+    >
+      <ContextMenu
+        label="Track menu"
+        menuWidth={200}
+        size="sm"
+        menuContent={
+          <ContextMenuItem
+            label={
+              menuIds.length > 1
+                ? `Analyse ${menuIds.length} Tracks`
+                : "Analyse"
+            }
+            onClick={() => onAnalyse(menuIds)}
+          />
+        }
+        onContextMenu={onContextMenu}
+      >
+        <Table
+          data={sorted}
+          columns={columns}
+          idKey="id"
+          density="compact"
+          textOverflow="truncate"
+          hasHover
+          virtualization={virtualization}
+          plugins={{
+            sortable,
+            columnResize,
+            keyNameTooltip,
+            behaviour,
+            headerOwnsRightClick,
+          }}
+        />
+      </ContextMenu>
     </div>
   );
 }
