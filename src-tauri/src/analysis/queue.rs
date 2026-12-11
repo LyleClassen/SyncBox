@@ -25,6 +25,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
+use super::effnet;
 use super::engine::engines;
 use super::events::QueueChange;
 use super::settings::{self, AnalysisSettings};
@@ -362,6 +363,7 @@ impl AnalysisQueue {
                 .engines
                 .unwrap_or_else(|| engines().iter().map(|e| e.id().into()).collect()),
             aspects: item.aspects.unwrap_or_else(|| Aspect::ALL.to_vec()),
+            model_dir: Some(effnet::model_dir()),
         };
         let queue = Arc::clone(self);
         let phases = Arc::clone(self);
@@ -439,12 +441,15 @@ fn wake_if_idle(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Each enabled Engine at its current version, with the enabled Aspects it
-/// supports.
+/// Each enabled, available Engine at its current version, with the enabled
+/// Aspects it supports.
 fn wanted(settings: &AnalysisSettings) -> Vec<WantedEngine> {
     engines()
         .iter()
         .filter(|e| settings.engines.iter().any(|id| id == e.id()))
+        // An Engine that can't run here (its model is missing) is skipped,
+        // though Settings keep it turned on for when it comes back.
+        .filter(|e| e.unavailable().is_none())
         .map(|e| WantedEngine {
             id: e.id().into(),
             version: e.version().into(),

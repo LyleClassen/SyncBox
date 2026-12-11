@@ -93,8 +93,18 @@ function Form({
           <Switch
             key={e.id}
             label={e.id}
-            description={`${e.aspects.map(aspectLabel).join(", ")} · version ${e.version}`}
-            value={settings.engines.includes(e.id)}
+            description={[
+              `${e.aspects.map(aspectLabel).join(", ")} · version ${e.version}`,
+              e.licence,
+              e.unavailableReason && `Unavailable: ${e.unavailableReason}`,
+            ]
+              .filter(Boolean)
+              .join(" · ")}
+            // Kept on in Settings while unavailable, but shown off: it can't
+            // run, and it comes back when its model does.
+            value={!e.unavailableReason && settings.engines.includes(e.id)}
+            isDisabled={!!e.unavailableReason}
+            disabledMessage={e.unavailableReason ?? undefined}
             onChange={(isOn) =>
               onChange({
                 ...settings,

@@ -4,10 +4,22 @@ import { aspectAvailability, nothingToAnalyse, toggled } from "./settingsView";
 
 const catalog: EngineCatalog = {
   engines: [
-    { id: "oximedia", version: "0.2.1+sb1", aspects: ["bpm", "key"] },
-    { id: "syncbox", version: "1", aspects: ["bitrate"] },
+    {
+      id: "oximedia",
+      version: "0.2.1+sb1",
+      aspects: ["bpm", "key"],
+      unavailableReason: null,
+      licence: null,
+    },
+    {
+      id: "syncbox",
+      version: "1",
+      aspects: ["bitrate"],
+      unavailableReason: null,
+      licence: null,
+    },
   ],
-  aspects: ["bpm", "key", "bitrate", "danceability"],
+  aspects: ["bpm", "key", "bitrate", "danceability", "genre"],
   cores: 8,
 };
 
@@ -25,7 +37,40 @@ describe("aspectAvailability", () => {
       ["Key", true, null],
       ["Bitrate", false, "Turn on an Engine that supports it: syncbox."],
       ["Danceability", false, "No Engine supports this Aspect."],
+      ["Genre", false, "No Engine supports this Aspect."],
     ]);
+  });
+
+  const withEssentia = (unavailableReason: string | null): EngineCatalog => ({
+    ...catalog,
+    engines: [
+      ...catalog.engines,
+      {
+        id: "essentia",
+        version: "discogs-effnet-bsdynamic-1+1",
+        aspects: ["genre"],
+        unavailableReason,
+        licence: "MTG Discogs-EffNet · CC BY-NC-SA 4.0 (non-commercial)",
+      },
+    ],
+  });
+
+  test("an unavailable Engine supports nothing", () => {
+    const genre = (c: EngineCatalog) =>
+      aspectAvailability(c, settings(["essentia"], ["genre"])).find(
+        (a) => a.aspect === "genre",
+      );
+    expect(genre(withEssentia(null))?.isAvailable).toBe(true);
+    expect(genre(withEssentia("The model is missing"))).toMatchObject({
+      isAvailable: false,
+      reason: "No Engine supports this Aspect.",
+    });
+    expect(
+      nothingToAnalyse(
+        withEssentia("The model is missing"),
+        settings(["essentia"], ["genre"]),
+      ),
+    ).toBe("No enabled Engine supports the Aspects turned on in Settings.");
   });
 });
 

@@ -33,6 +33,8 @@ cargo test --lib
 cargo run --example sync_real
 # Load the genre model and time it on dummy patches: [n=8] [runs=3]
 cargo run --release --example effnet_spike
+# Print the essentia Engine's top five genres for one file, with timings
+cargo run --release --example essentia_genre -- <path>
 ```
 
 ## Third-party models

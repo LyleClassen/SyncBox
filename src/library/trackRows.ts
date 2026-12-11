@@ -62,6 +62,12 @@ export const ANALYSIS_COLUMNS = [
     aspect: "genre",
     header: "Genre · oximedia",
   },
+  {
+    id: "essentiaGenre",
+    engine: "essentia",
+    aspect: "genre",
+    header: "Genre · essentia",
+  },
 ] as const;
 
 /**

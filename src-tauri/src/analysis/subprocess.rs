@@ -347,6 +347,7 @@ mod tests {
             path,
             engines: engines.iter().map(|e| (*e).into()).collect(),
             aspects: Aspect::ALL.to_vec(),
+            model_dir: None,
         }
     }
 

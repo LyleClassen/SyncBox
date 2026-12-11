@@ -4,6 +4,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
+use super::essentia::ESSENTIA;
 use super::oximedia::OXIMEDIA;
 use super::syncbox::SYNCBOX;
 use super::{Aspect, AspectValue};
@@ -33,6 +34,10 @@ pub struct Input<'a> {
     /// needs it (see [`Engine::needs_pcm`]).
     pub pcm: &'a [f32],
     pub sample_rate: u32,
+    /// The Discogs-EffNet model's folder, which the parent resolves and sends
+    /// in the Job. `None` outside a worker (tests, examples); an Engine that
+    /// needs the model then looks for it itself.
+    pub model_dir: Option<&'a Path>,
 }
 
 /// An analyser, usually one crate behind an adapter.
@@ -53,6 +58,15 @@ pub trait Engine: Send + Sync {
     fn needs_pcm(&self, _aspects: &[Aspect]) -> bool {
         true
     }
+    /// Why the Engine can't run on this machine (a missing model, say), or
+    /// `None` when it can. An unavailable Engine is never queued.
+    fn unavailable(&self) -> Option<String> {
+        None
+    }
+    /// The licence of what the Engine runs, when Settings should show it.
+    fn licence(&self) -> Option<&'static str> {
+        None
+    }
     fn analyse(
         &self,
         input: Input,
@@ -61,7 +75,7 @@ pub trait Engine: Send + Sync {
     ) -> Result<Vec<AspectResult>, EngineError>;
 }
 
-static ENGINES: [&dyn Engine; 2] = [&OXIMEDIA, &SYNCBOX];
+static ENGINES: [&dyn Engine; 3] = [&OXIMEDIA, &SYNCBOX, &ESSENTIA];
 
 /// Every Engine SyncBox has. Adding a crate means adding its adapter here.
 pub fn engines() -> &'static [&'static dyn Engine] {
@@ -77,7 +91,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn registry_has_oximedia_and_syncbox() {
+    fn registry_has_oximedia_syncbox_and_essentia() {
         let e = engine("oximedia").expect("oximedia is registered");
         assert_eq!(
             e.aspects(),
@@ -94,6 +108,11 @@ mod tests {
         let s = engine("syncbox").expect("syncbox is registered");
         assert_eq!(s.aspects(), &[Aspect::Bitrate]);
         assert!(!s.needs_pcm(&[Aspect::Bitrate]));
+        let g = engine("essentia").expect("essentia is registered");
+        assert_eq!(g.aspects(), &[Aspect::Genre]);
+        assert_eq!(g.version(), "discogs-effnet-bsdynamic-1+1");
+        assert!(g.needs_pcm(&[Aspect::Genre]));
+        assert!(g.licence().is_some_and(|l| l.contains("CC BY-NC-SA 4.0")));
         assert!(engine("nope").is_none());
     }
 

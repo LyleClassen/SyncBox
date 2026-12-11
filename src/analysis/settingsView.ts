@@ -25,14 +25,15 @@ export interface AspectAvailability {
   reason: string | null;
 }
 
-/** Each known Aspect, and whether an enabled Engine can compute it. */
+/** Each known Aspect, and whether an enabled, available Engine can compute it. */
 export function aspectAvailability(
   catalog: EngineCatalog,
   settings: AnalysisSettings,
 ): AspectAvailability[] {
   return catalog.aspects.map((aspect) => {
-    const supporting = catalog.engines.filter((e) =>
-      e.aspects.includes(aspect),
+    // An Engine that can't run here (its model is missing) supports nothing.
+    const supporting = catalog.engines.filter(
+      (e) => !e.unavailableReason && e.aspects.includes(aspect),
     );
     const isAvailable = supporting.some((e) => settings.engines.includes(e.id));
     const reason = isAvailable

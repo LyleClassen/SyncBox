@@ -115,6 +115,11 @@ pub struct EngineInfo {
     pub version: &'static str,
     /// The Aspects it can compute.
     pub aspects: &'static [Aspect],
+    /// Why it can't run on this machine (a missing model), or `None`. It
+    /// can't be turned on then.
+    pub unavailable_reason: Option<String>,
+    /// The licence of what it runs, when Settings should show it.
+    pub licence: Option<&'static str>,
 }
 
 /// What the Settings tab offers.
@@ -138,6 +143,8 @@ pub fn analysis_engines() -> EngineCatalog {
                 id: e.id(),
                 version: e.version(),
                 aspects: e.aspects(),
+                unavailable_reason: e.unavailable(),
+                licence: e.licence(),
             })
             .collect(),
         aspects: Aspect::ALL.to_vec(),

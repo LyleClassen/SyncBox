@@ -13,6 +13,7 @@ use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use syncbox_lib::analysis::Aspect;
+use syncbox_lib::analysis::effnet::model_dir;
 use syncbox_lib::analysis::engine::engines;
 use syncbox_lib::analysis::queue::WorkerSpawner;
 use syncbox_lib::analysis::subprocess::ProcessSpawner;
@@ -55,6 +56,7 @@ fn main() {
             path,
             engines: engines().iter().map(|e| e.id().into()).collect(),
             aspects: Aspect::ALL.to_vec(),
+            model_dir: Some(model_dir()),
         };
         let start = Instant::now();
         let (tx, rx) = mpsc::channel();

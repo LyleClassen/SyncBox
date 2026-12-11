@@ -202,6 +202,10 @@ export interface EngineInfo {
   version: string;
   /** The Aspects it can compute. */
   aspects: string[];
+  /** Why it can't run on this machine (a missing model); it can't be turned on then. */
+  unavailableReason: string | null;
+  /** The licence of what it runs, when Settings should show it. */
+  licence: string | null;
 }
 
 /** What the Settings tab offers. */

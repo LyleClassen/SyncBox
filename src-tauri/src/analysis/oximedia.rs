@@ -239,6 +239,7 @@ mod tests {
             path: std::path::Path::new("test.wav"),
             pcm,
             sample_rate: RATE,
+            model_dir: None,
         }
     }
 

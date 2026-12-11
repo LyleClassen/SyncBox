@@ -140,6 +140,7 @@ mod tests {
             path,
             pcm: &[],
             sample_rate: 0,
+            model_dir: None,
         }
     }
 
