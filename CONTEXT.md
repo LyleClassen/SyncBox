@@ -87,5 +87,9 @@ One Engine's current value of one Aspect for one Track: a number, a text value, 
 _Avoid_: Analysis, score, output
 
 **Analysis History**:
-An append-only log with one row for each Engine run on a Track (or one row for a run that failed before any Engine ran), holding its timings and outcome. Used to compare Engines on speed.
+An append-only log with one row for each Engine run on a Track (or one row for a run that failed before any Engine ran), holding its timings and outcome. Every row of one run shares a run id, and holds the decoded audio length (none when the run didn't decode). A run's Phase Timings hang off it. Used to compare Engines on speed.
 _Avoid_: Log, runs, stats
+
+**Phase Timing**:
+How long one Phase of one run took. A run has one for each Phase it completed: checking, decoding, saving, and for analysing one for each Engine and group of Aspects the Engine reports as it goes (or one covering all its Aspects, if it reports none). Kept with the run's Analysis History: Clear keeps it, and it is removed only when a Sync removes the Track. A killed run has none.
+_Avoid_: Duration, stat, metric

@@ -21,6 +21,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
 
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
@@ -32,7 +33,8 @@ use super::settings::{self, AnalysisSettings};
 use super::worker::{Job, Outcome};
 use super::{Aspect, Phase, now_ms};
 use crate::library::local_db::{
-    self, ClaimedItem, Enqueued, FinishedItem, NewHistory, NewResult, QueueMove, WantedEngine,
+    self, ClaimedItem, Enqueued, FinishedItem, NewHistory, NewPhaseTiming, NewResult, QueueMove,
+    WantedEngine,
 };
 use crate::library::track_file::FileCheck;
 
@@ -333,7 +335,11 @@ impl AnalysisQueue {
                 }
             };
             (self.on_changed)(QueueChange::Items(vec![item.item_id]));
-            match check.resolve(item.file_path.as_deref()) {
+            // The check is cached for the pass, so later items may take ~0 ms.
+            let checking = Instant::now();
+            let resolved = check.resolve(item.file_path.as_deref());
+            let check_ms = ms(checking);
+            match resolved {
                 Err(reason) => {
                     let outcome = Outcome::Failed {
                         kind: reason.kind().into(),
@@ -341,20 +347,21 @@ impl AnalysisQueue {
                         decode_ms: None,
                         total_ms: 0,
                     };
-                    self.record(item.item_id, &item.track_id, outcome);
+                    // No worker ran, so there is no saving to time.
+                    self.record(item.item_id, &item.track_id, outcome, check_ms, None);
                 }
                 Ok(path) => {
                     running.insert(item.item_id);
                     // Never hold a lock while spawning: a spawner may call
                     // `done` straight away, which pumps again.
                     drop(running);
-                    self.start(item, path);
+                    self.start(item, path, check_ms);
                 }
             }
         }
     }
 
-    fn start(self: &Arc<Self>, item: ClaimedItem, path: std::path::PathBuf) {
+    fn start(self: &Arc<Self>, item: ClaimedItem, path: std::path::PathBuf, check_ms: u64) {
         let job = Job {
             item_id: item.item_id,
             track_id: item.track_id.clone(),
@@ -372,26 +379,29 @@ impl AnalysisQueue {
         self.spawner.spawn(
             job,
             Box::new(move |phase| phases.set_phase(item_id, &phase)),
-            Box::new(move |outcome| queue.finish(item_id, &track_id, outcome)),
+            Box::new(move |outcome| queue.finish(item_id, &track_id, check_ms, outcome)),
         );
         if lock(&self.killing).contains(&item_id) {
             self.spawner.kill(item_id);
         }
     }
 
-    fn finish(self: &Arc<Self>, item_id: i64, track_id: &str, outcome: Outcome) {
+    fn finish(self: &Arc<Self>, item_id: i64, track_id: &str, check_ms: u64, outcome: Outcome) {
+        // Saving runs from here to the start of the write transaction.
+        let arrived = Instant::now();
         if outcome.was_killed() || lock(&self.killing).contains(&item_id) {
             self.record_killed(item_id, track_id);
         } else {
             self.set_phase(item_id, &Phase::Saving);
-            self.record(item_id, track_id, outcome);
+            self.record(item_id, track_id, outcome, check_ms, Some(arrived));
         }
         lock(&self.running).remove(&item_id);
         lock(&self.killing).remove(&item_id);
         self.pump();
     }
 
-    /// Marks a Queue Item killed. Nothing else is written.
+    /// Marks a Queue Item killed. Nothing else is written: no results,
+    /// history or Phase Timings.
     fn record_killed(&self, item_id: i64, track_id: &str) {
         let item = FinishedItem {
             item_id,
@@ -400,6 +410,8 @@ impl AnalysisQueue {
             error: None,
             results: Vec::new(),
             history: Vec::new(),
+            audio_sec: None,
+            timings: Vec::new(),
             now: now_ms(),
         };
         if let Err(e) = local_db::finish_analysis(&mut lock(&self.db), &item) {
@@ -415,10 +427,24 @@ impl AnalysisQueue {
         (self.on_changed)(QueueChange::Items(vec![item_id]));
     }
 
-    /// Writes how a Queue Item ended and tells the UI.
-    fn record(&self, item_id: i64, track_id: &str, outcome: Outcome) {
-        let item = finished_item(item_id, track_id, outcome, now_ms());
-        let stored = local_db::finish_analysis(&mut lock(&self.db), &item);
+    /// Writes how a Queue Item ended and tells the UI. `check_ms` is how long
+    /// checking its file took; `arrived` is when the worker's outcome
+    /// arrived, if a worker ran, which starts the saving Phase Timing.
+    fn record(
+        &self,
+        item_id: i64,
+        track_id: &str,
+        outcome: Outcome,
+        check_ms: u64,
+        arrived: Option<Instant>,
+    ) {
+        let mut item = finished_item(item_id, track_id, outcome, check_ms, now_ms());
+        let mut db = lock(&self.db);
+        if let Some(arrived) = arrived {
+            item.timings.push(timing(SAVING, ms(arrived)));
+        }
+        let stored = local_db::finish_analysis(&mut db, &item);
+        drop(db);
         (self.on_changed)(QueueChange::Items(vec![item_id]));
         match stored {
             Ok(true) => (self.on_finished)(ItemFinished {
@@ -463,11 +489,40 @@ fn wanted(settings: &AnalysisSettings) -> Vec<WantedEngine> {
         .collect()
 }
 
+fn ms(since: Instant) -> u64 {
+    since.elapsed().as_millis() as u64
+}
+
+/// The Phases a Phase Timing can cover.
+const CHECKING: &str = "checking";
+const DECODING: &str = "decoding";
+const ANALYSING: &str = "analysing";
+const SAVING: &str = "saving";
+
+/// A Phase Timing for a Phase other than analysing.
+fn timing(phase: &'static str, ms: u64) -> NewPhaseTiming {
+    NewPhaseTiming {
+        phase,
+        engine: None,
+        engine_version: None,
+        aspects: None,
+        ms,
+    }
+}
+
 /// What to store for a Queue Item's outcome. One history row per Engine
 /// that ran, or a single one when the run failed before any Engine ran. If
 /// any Engine failed, the item is failed, but the other Engines' results are
-/// still kept.
-fn finished_item(item_id: i64, track_id: &str, outcome: Outcome, now: i64) -> FinishedItem {
+/// still kept. Phase Timings are the ones the run completed, in Phase
+/// order: checking, decoding (only if the file was decoded), then each
+/// Engine's Aspect groups. The caller adds saving.
+fn finished_item(
+    item_id: i64,
+    track_id: &str,
+    outcome: Outcome,
+    check_ms: u64,
+    now: i64,
+) -> FinishedItem {
     let mut item = FinishedItem {
         item_id,
         track_id: track_id.into(),
@@ -475,6 +530,8 @@ fn finished_item(item_id: i64, track_id: &str, outcome: Outcome, now: i64) -> Fi
         error: None,
         results: Vec::new(),
         history: Vec::new(),
+        audio_sec: None,
+        timings: vec![timing(CHECKING, check_ms)],
         now,
     };
     match outcome {
@@ -499,9 +556,22 @@ fn finished_item(item_id: i64, track_id: &str, outcome: Outcome, now: i64) -> Fi
             decode_ms,
             runs,
             total_ms,
+            audio_sec,
         } => {
+            item.audio_sec = audio_sec;
+            if audio_sec.is_some() {
+                item.timings.push(timing(DECODING, decode_ms));
+            }
             let mut errors = Vec::new();
             for run in runs {
+                item.timings
+                    .extend(run.splits.iter().map(|split| NewPhaseTiming {
+                        phase: ANALYSING,
+                        engine: Some(run.engine.clone()),
+                        engine_version: Some(run.version.clone()),
+                        aspects: Some(split.aspects.clone()),
+                        ms: split.ms,
+                    }));
                 let mut history = NewHistory {
                     engine: Some(run.engine.clone()),
                     engine_version: Some(run.version.clone()),
@@ -552,7 +622,7 @@ mod tests {
     use super::*;
     use crate::analysis::AspectValue;
     use crate::analysis::engine::AspectResult;
-    use crate::analysis::worker::EngineRun;
+    use crate::analysis::worker::{AspectSplit, EngineRun};
     use crate::library::local_db::test_support::{count, resync, synced_db};
 
     /// Records jobs. Runs them at once with `outcome`, or holds them until
@@ -664,15 +734,43 @@ mod tests {
                         result(Aspect::Bpm, AspectValue::Number(124.0)),
                         result(Aspect::Key, AspectValue::Text("Am".into())),
                     ]),
+                    splits: vec![
+                        AspectSplit {
+                            aspects: vec![Aspect::Bpm],
+                            ms: 15,
+                        },
+                        AspectSplit {
+                            aspects: vec![Aspect::Key],
+                            ms: 5,
+                        },
+                    ],
                 },
                 EngineRun {
                     engine: "fake".into(),
                     version: "1".into(),
                     analyse_ms: 5,
                     result: Ok(vec![result(Aspect::Bpm, AspectValue::Number(62.0))]),
+                    splits: vec![AspectSplit {
+                        aspects: vec![Aspect::Bpm],
+                        ms: 5,
+                    }],
                 },
             ],
             total_ms: 36,
+            audio_sec: Some(2.5),
+        }
+    }
+
+    /// `ran`, without a decode: nothing needed the audio.
+    fn ran_without_pcm(job: &Job) -> Outcome {
+        let Outcome::Ran { runs, total_ms, .. } = ran(job) else {
+            unreachable!()
+        };
+        Outcome::Ran {
+            decode_ms: 0,
+            runs,
+            total_ms,
+            audio_sec: None,
         }
     }
 
@@ -774,6 +872,42 @@ mod tests {
             count(&lock(&self.db), sql)
         }
 
+        /// This Track's Phase Timings in the order written, as (run id,
+        /// phase, engine, aspects JSON).
+        fn timings(&self, track: &str) -> Vec<(i64, String, Option<String>, Option<String>)> {
+            lock(&self.db)
+                .prepare(
+                    "SELECT run_id, phase, engine, aspects FROM sb_analysis_phase_timing
+                     WHERE track_id = ?1 ORDER BY id",
+                )
+                .unwrap()
+                .query_map([track], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+                })
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        }
+
+        /// The phases of this Track's Phase Timings, in the order written.
+        fn timing_phases(&self, track: &str) -> Vec<String> {
+            self.timings(track).into_iter().map(|t| t.1).collect()
+        }
+
+        /// This Track's distinct history run ids, oldest first.
+        fn run_ids(&self, track: &str) -> Vec<i64> {
+            lock(&self.db)
+                .prepare(
+                    "SELECT DISTINCT run_id FROM sb_analysis_history
+                     WHERE track_id = ?1 ORDER BY run_id",
+                )
+                .unwrap()
+                .query_map([track], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        }
+
         fn status(&self, track: &str) -> String {
             lock(&self.db)
                 .query_row(
@@ -828,6 +962,90 @@ mod tests {
                 track_id: "t1".into(),
                 status: "done"
             }]
+        );
+    }
+
+    #[test]
+    fn a_done_run_writes_phase_timings() {
+        let s = setup(&["t1"], FakeSpawner::new(ran));
+        s.queue.enqueue(&ids(&["t1"]), false).unwrap();
+        let run_ids = s.run_ids("t1");
+        assert_eq!(run_ids.len(), 1, "one run id for both history rows");
+        let run_id = run_ids[0];
+        let t = |phase: &str, engine: Option<&str>, aspects: Option<&str>| {
+            (
+                run_id,
+                phase.to_owned(),
+                engine.map(Into::into),
+                aspects.map(Into::into),
+            )
+        };
+        assert_eq!(
+            s.timings("t1"),
+            [
+                t("checking", None, None),
+                t("decoding", None, None),
+                t("analysing", Some("oximedia"), Some(r#"["bpm"]"#)),
+                t("analysing", Some("oximedia"), Some(r#"["key"]"#)),
+                t("analysing", Some("fake"), Some(r#"["bpm"]"#)),
+                t("saving", None, None),
+            ]
+        );
+        assert_eq!(
+            s.count(
+                "SELECT COUNT(*) FROM sb_analysis_phase_timing
+                 WHERE (phase = 'decoding' AND ms = 10)
+                    OR (phase = 'analysing' AND engine = 'oximedia' AND engine_version = '0.2.1+sb1'
+                        AND aspects = '[\"bpm\"]' AND ms = 15)"
+            ),
+            2
+        );
+        assert_eq!(
+            s.count("SELECT COUNT(*) FROM sb_analysis_history WHERE audio_sec = 2.5"),
+            2
+        );
+    }
+
+    #[test]
+    fn a_run_without_pcm_has_no_decoding_timing() {
+        let s = setup(&["t1"], FakeSpawner::new(ran_without_pcm));
+        s.queue.enqueue(&ids(&["t1"]), false).unwrap();
+        assert_eq!(
+            s.timing_phases("t1"),
+            ["checking", "analysing", "analysing", "analysing", "saving"]
+        );
+        assert_eq!(
+            s.count("SELECT COUNT(*) FROM sb_analysis_history WHERE audio_sec IS NULL"),
+            2
+        );
+    }
+
+    #[test]
+    fn a_failed_run_keeps_its_timings() {
+        fn fail_t2(job: &Job) -> Outcome {
+            if job.track_id == "t2" {
+                Outcome::Failed {
+                    kind: "decode".into(),
+                    error: "Could not decode".into(),
+                    decode_ms: Some(1),
+                    total_ms: 1,
+                }
+            } else {
+                ran(job)
+            }
+        }
+        let s = setup(&["t1", "t2", "t3"], FakeSpawner::new(fail_t2));
+        lock(&s.db)
+            .execute("UPDATE rb_track SET file_path = NULL WHERE id = 't1'", [])
+            .unwrap();
+        s.queue.enqueue(&ids(&["t1", "t2"]), false).unwrap();
+        // Unplayable: no worker ran, so only checking.
+        assert_eq!(s.timing_phases("t1"), ["checking"]);
+        // A failed decode didn't finish decoding.
+        assert_eq!(s.timing_phases("t2"), ["checking", "saving"]);
+        assert_eq!(
+            s.count("SELECT COUNT(*) FROM sb_analysis_history WHERE audio_sec IS NOT NULL"),
+            0
         );
     }
 
@@ -1004,6 +1222,7 @@ mod tests {
                 decode_ms,
                 mut runs,
                 total_ms,
+                audio_sec,
             } = ran(job)
             else {
                 unreachable!()
@@ -1013,6 +1232,7 @@ mod tests {
                 decode_ms,
                 runs,
                 total_ms,
+                audio_sec,
             }
         }
         let s = setup(&["t1"], FakeSpawner::new(one_engine_fails));
@@ -1025,6 +1245,18 @@ mod tests {
                  WHERE engine = 'fake' AND status = 'failed' AND error_kind = 'engine'"
             ),
             1
+        );
+        // A failed run keeps every Phase Timing it completed.
+        assert_eq!(
+            s.timing_phases("t1"),
+            [
+                "checking",
+                "decoding",
+                "analysing",
+                "analysing",
+                "analysing",
+                "saving"
+            ]
         );
     }
 
@@ -1513,6 +1745,7 @@ mod tests {
         );
         assert_eq!(s.count("SELECT COUNT(*) FROM sb_analysis_result"), 0);
         assert_eq!(s.count("SELECT COUNT(*) FROM sb_analysis_history"), 0);
+        assert_eq!(s.count("SELECT COUNT(*) FROM sb_analysis_phase_timing"), 0);
         assert!(lock(&s.events).is_empty(), "no result to show");
         assert_eq!(spawner.job_tracks(), ["t1", "t2"], "nothing else started");
         let summary = s.summary();
@@ -1570,6 +1803,7 @@ mod tests {
         spawner.release();
         assert_eq!(s.status("t1"), "killed");
         assert_eq!(s.count("SELECT COUNT(*) FROM sb_analysis_result"), 0);
+        assert_eq!(s.count("SELECT COUNT(*) FROM sb_analysis_phase_timing"), 0);
         assert!(lock(&s.queue.killing).is_empty());
     }
 
@@ -1648,6 +1882,11 @@ mod tests {
             2,
             "history outlives the queue"
         );
+        assert_eq!(
+            count_rows(&s, "sb_analysis_phase_timing", "t1"),
+            6,
+            "so do Phase Timings"
+        );
     }
 
     #[test]
@@ -1668,6 +1907,15 @@ mod tests {
         assert_eq!(s.item("t2"), failed);
         assert_eq!(s.status("t2"), "failed");
         assert_eq!(count_rows(&s, "sb_analysis_history", "t2"), 2);
+        // Each run of the same item gets its own run id.
+        let run_ids = s.run_ids("t2");
+        assert_eq!(run_ids.len(), 2, "{run_ids:?}");
+        let timing_runs: Vec<i64> = s.timings("t2").into_iter().map(|t| t.0).collect();
+        assert_eq!(
+            timing_runs,
+            [run_ids[0], run_ids[0], run_ids[1], run_ids[1]],
+            "checking and saving for each run"
+        );
         assert_eq!(s.status("t1"), "done", "done items stay done");
     }
 

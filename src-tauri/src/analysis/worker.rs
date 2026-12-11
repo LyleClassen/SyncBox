@@ -36,6 +36,18 @@ pub struct EngineRun {
     pub analyse_ms: u64,
     /// The results, or the Engine's error message.
     pub result: Result<Vec<AspectResult>, String>,
+    /// How long each group of Aspects took, in the order the Engine reported
+    /// them through `step`: one split covering every Aspect if it never
+    /// stepped. A failed Engine keeps the splits it reached.
+    #[serde(default)]
+    pub splits: Vec<AspectSplit>,
+}
+
+/// How long an Engine spent on one group of Aspects.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AspectSplit {
+    pub aspects: Vec<Aspect>,
+    pub ms: u64,
 }
 
 /// What running a Queue Item produced.
@@ -46,6 +58,10 @@ pub enum Outcome {
         decode_ms: u64,
         runs: Vec<EngineRun>,
         total_ms: u64,
+        /// The decoded audio's length in seconds; `None` when nothing needed
+        /// the audio, so the file wasn't decoded.
+        #[serde(default)]
+        audio_sec: Option<f64>,
     },
     /// Nothing was analysed. `kind` is an Unplayable Reason kind, `decode`,
     /// `worker` or `killed`.
@@ -74,7 +90,8 @@ fn ms(since: Instant) -> u64 {
 /// Runs every Engine that supports one of the requested Aspects, each asked
 /// only for the Aspects it supports, on one decode of `job`'s file. The file
 /// is decoded only if one of those Engines needs the audio (`decode_ms` is 0
-/// otherwise). Calls `on_phase` as each Phase starts.
+/// otherwise, and `audio_sec` is `None`). Calls `on_phase` as each Phase
+/// starts.
 pub fn run_job(
     job: &Job,
     engines: &[&dyn Engine],
@@ -95,7 +112,8 @@ pub fn run_job(
         })
         .collect();
 
-    let (pcm, rate) = if planned.iter().any(|(e, a)| e.needs_pcm(a)) {
+    let needs_pcm = planned.iter().any(|(e, a)| e.needs_pcm(a));
+    let (pcm, rate) = if needs_pcm {
         on_phase(Phase::Decoding);
         match decode_mono(&job.path, cancel) {
             Ok(decoded) => decoded,
@@ -116,6 +134,7 @@ pub fn run_job(
         (Vec::new(), 0)
     };
     let decode_ms = ms(start);
+    let audio_sec = (needs_pcm && rate > 0).then(|| pcm.len() as f64 / f64::from(rate));
     let input = Input {
         path: &job.path,
         pcm: &pcm,
@@ -133,24 +152,44 @@ pub fn run_job(
                 engine: engine.id().into(),
                 aspects: last.clone(),
             });
+            let analyse_start = Instant::now();
+            // A Phase Timing per group of Aspects: `last` is the open
+            // group, started at `open_start`. The first step relabels it
+            // rather than closing it, so the time before the first step
+            // goes to the first group the Engine reports.
+            let mut open_start = analyse_start;
+            let mut stepped = false;
+            let mut splits = Vec::new();
             let mut step = |now: &[Aspect]| {
                 if now != last.as_slice() {
-                    last = now.to_vec();
+                    let closed = std::mem::replace(&mut last, now.to_vec());
+                    if stepped {
+                        splits.push(AspectSplit {
+                            aspects: closed,
+                            ms: ms(open_start),
+                        });
+                        open_start = Instant::now();
+                    }
                     on_phase(Phase::Analysing {
                         engine: engine.id().into(),
                         aspects: last.clone(),
                     });
                 }
+                stepped = true;
             };
-            let analyse_start = Instant::now();
             let result = engine
                 .analyse(input, &aspects, &mut step)
                 .map_err(|e| e.to_string());
+            splits.push(AspectSplit {
+                aspects: last,
+                ms: ms(open_start),
+            });
             EngineRun {
                 engine: engine.id().into(),
                 version: engine.version().into(),
                 analyse_ms: ms(analyse_start),
                 result,
+                splits,
             }
         })
         .collect();
@@ -158,6 +197,7 @@ pub fn run_job(
         decode_ms,
         runs,
         total_ms: ms(start),
+        audio_sec,
     }
 }
 
@@ -428,6 +468,159 @@ mod tests {
         );
         assert!(
             matches!(&outcome, Outcome::Failed { kind, .. } if kind == "decode"),
+            "{outcome:?}"
+        );
+    }
+
+    /// An Engine that reports these steps, in order, then fails or not.
+    struct Stepper {
+        steps: &'static [&'static [Aspect]],
+        fail: bool,
+    }
+
+    impl Engine for Stepper {
+        fn id(&self) -> &'static str {
+            "stepper"
+        }
+        fn version(&self) -> &'static str {
+            "1"
+        }
+        fn aspects(&self) -> &'static [Aspect] {
+            &[Aspect::Bpm, Aspect::Key, Aspect::Energy]
+        }
+        fn analyse(
+            &self,
+            _: Input,
+            _: &[Aspect],
+            step: &mut dyn FnMut(&[Aspect]),
+        ) -> Result<Vec<AspectResult>, EngineError> {
+            for s in self.steps {
+                step(s);
+            }
+            if self.fail {
+                return Err(EngineError::Failed("boom".into()));
+            }
+            Ok(Vec::new())
+        }
+    }
+
+    /// The Aspect groups of each Engine's splits, and the audio length.
+    fn splits(engines: &[&dyn Engine], aspects: &[Aspect]) -> (Vec<Vec<Vec<Aspect>>>, Option<f64>) {
+        // Tests run in parallel: one file each.
+        static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let path = write_temp(&format!("worker-splits-{n}.wav"), &wav());
+        let outcome = run_job(
+            &job(path.clone(), aspects),
+            engines,
+            &AtomicBool::new(false),
+            &mut |_| {},
+        );
+        let _ = std::fs::remove_file(&path);
+        let Outcome::Ran {
+            runs, audio_sec, ..
+        } = outcome
+        else {
+            panic!("{outcome:?}")
+        };
+        let groups = runs
+            .into_iter()
+            .map(|r| r.splits.into_iter().map(|s| s.aspects).collect())
+            .collect();
+        (groups, audio_sec)
+    }
+
+    const BPM_KEY_ENERGY: [Aspect; 3] = [Aspect::Bpm, Aspect::Key, Aspect::Energy];
+
+    #[test]
+    fn splits_follow_each_reported_step() {
+        let stepper = Stepper {
+            steps: &[&[Aspect::Bpm, Aspect::Key], &[Aspect::Energy]],
+            fail: false,
+        };
+        let (groups, audio_sec) = splits(&[&stepper], &BPM_KEY_ENERGY);
+        assert_eq!(
+            groups,
+            [vec![vec![Aspect::Bpm, Aspect::Key], vec![Aspect::Energy]]]
+        );
+        // `wav()` is 8000 samples at 8 kHz.
+        let audio_sec = audio_sec.unwrap();
+        assert!((audio_sec - 1.0).abs() < 1e-9, "{audio_sec}");
+    }
+
+    #[test]
+    fn a_repeated_step_is_one_split() {
+        let stepper = Stepper {
+            steps: &[&[Aspect::Bpm], &[Aspect::Bpm], &[Aspect::Key]],
+            fail: false,
+        };
+        let (groups, _) = splits(&[&stepper], &BPM_KEY_ENERGY);
+        assert_eq!(groups, [vec![vec![Aspect::Bpm], vec![Aspect::Key]]]);
+    }
+
+    #[test]
+    fn an_engine_that_never_steps_gets_one_split() {
+        let outcome = run_job(
+            &job("Z:/not/here.wav".into(), &[Aspect::Bitrate]),
+            &[&FileOnly],
+            &AtomicBool::new(false),
+            &mut |_| {},
+        );
+        let Outcome::Ran { runs, .. } = outcome else {
+            panic!("{outcome:?}")
+        };
+        let groups: Vec<_> = runs[0].splits.iter().map(|s| s.aspects.clone()).collect();
+        assert_eq!(groups, [vec![Aspect::Bitrate]]);
+    }
+
+    #[test]
+    fn a_first_step_naming_every_aspect_is_one_split() {
+        // Like essentia, which steps once with the one Aspect it was asked for.
+        let stepper = Stepper {
+            steps: &[&BPM_KEY_ENERGY],
+            fail: false,
+        };
+        let (groups, _) = splits(&[&stepper], &BPM_KEY_ENERGY);
+        assert_eq!(groups, [vec![BPM_KEY_ENERGY.to_vec()]]);
+
+        // A later, different step still closes it.
+        let stepper = Stepper {
+            steps: &[&BPM_KEY_ENERGY, &[Aspect::Energy]],
+            fail: false,
+        };
+        let (groups, _) = splits(&[&stepper], &BPM_KEY_ENERGY);
+        assert_eq!(
+            groups,
+            [vec![BPM_KEY_ENERGY.to_vec(), vec![Aspect::Energy]]]
+        );
+    }
+
+    #[test]
+    fn a_failed_engine_keeps_its_splits() {
+        let stepper = Stepper {
+            steps: &[&[Aspect::Bpm], &[Aspect::Key]],
+            fail: true,
+        };
+        let (groups, _) = splits(&[&stepper], &BPM_KEY_ENERGY);
+        assert_eq!(groups, [vec![vec![Aspect::Bpm], vec![Aspect::Key]]]);
+    }
+
+    #[test]
+    fn no_audio_length_without_a_decode() {
+        let outcome = run_job(
+            &job("Z:/not/here.wav".into(), &[Aspect::Bitrate]),
+            &[&FileOnly],
+            &AtomicBool::new(false),
+            &mut |_| {},
+        );
+        assert!(
+            matches!(
+                outcome,
+                Outcome::Ran {
+                    audio_sec: None,
+                    ..
+                }
+            ),
             "{outcome:?}"
         );
     }
