@@ -16,6 +16,10 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
+# build.rs fetches the Discogs-EffNet model (ADR-0007). rustls, so no second
+# OpenSSL build next to rbox's.
+ureq = { version = "=3.5.2", default-features = false, features = ["rustls"] }
+sha2 = "0.10.9"
 
 [dependencies]
 tauri = { version = "2", features = [] }
@@ -39,6 +43,9 @@ symphonia = { version = "0.5.5", default-features = false, features = ["aiff", "
 oximedia-mir = { version = "=0.2.1", default-features = false, features = ["tempo", "key", "genre"] }
 # Not used directly: the Analysis Worker caps the pool oximedia-mir runs on.
 rayon = "1.12"
+# Runs the Discogs-EffNet model (ADR-0006). Pure Rust, so no DLL to ship. Its
+# multithread features stay off, so inference runs on one thread.
+tract-onnx = { version = "=0.23.10", default-features = false }
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

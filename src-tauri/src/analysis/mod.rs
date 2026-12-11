@@ -5,6 +5,7 @@
 
 pub mod commands;
 pub mod decode;
+pub mod effnet;
 pub mod engine;
 pub mod events;
 pub mod key;

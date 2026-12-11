@@ -21,6 +21,8 @@ bun install
 bun run tauri dev
 ```
 
+The first build also downloads MTG's Discogs-EffNet genre model (about 18 MB) from `essentia.upf.edu` into `src-tauri/models/`, which git ignores, and checks it against pinned SHA-256 sums. Without network access, put `discogs-effnet-bsdynamic-1.onnx` and `discogs-effnet-bsdynamic-1.json` in a folder and set `SYNCBOX_MODEL_SRC_DIR` to it.
+
 ## Testing
 
 ```sh
@@ -29,4 +31,10 @@ cd src-tauri
 cargo test --lib
 # Dev-only: Sync your real master.db (opened read-only) into a throwaway Local DB
 cargo run --example sync_real
+# Load the genre model and time it on dummy patches: [n=8] [runs=3]
+cargo run --release --example effnet_spike
 ```
+
+## Third-party models
+
+SyncBox bundles [Discogs-EffNet](https://essentia.upf.edu/models.html#discogs-effnet) by the Music Technology Group, Universitat Pompeu Fabra (Alonso-Jiménez, Serra and Bogdanov, "Music Representation Learning Based on Editorial Metadata from Discogs", ISMIR 2022). It is licensed for non-commercial use only ([CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/); see [MTG's licence file](https://essentia.upf.edu/models/LICENSE)). It isn't in this repo; the build fetches it. See [ADR-0007](docs/adr/0007-fetch-noncommercial-model-at-build-time.md).
