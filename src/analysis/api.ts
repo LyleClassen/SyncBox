@@ -18,13 +18,23 @@ export type EnqueueTarget =
   | { kind: "playlist"; playlistId: string }
   | { kind: "all" };
 
+/** One entry of a ranked label list, such as a genre. */
+export interface RankedLabel {
+  label: string;
+  /** 0–1. */
+  confidence: number;
+}
+
 /** One stored Analysis Result: one Engine's value of one Aspect. */
 export interface AnalysisResult {
   trackId: string;
   engine: string;
   aspect: string;
-  /** BPM is a number; key is a canonical key name such as "Am" or "F#". */
-  value: number | string | null;
+  /**
+   * BPM is a number; key is a canonical key name such as "Am" or "F#";
+   * genre is up to five ranked labels, highest confidence first.
+   */
+  value: number | string | RankedLabel[] | null;
   confidence: number | null;
 }
 

@@ -1281,7 +1281,7 @@ mod tests {
             .collect()
     }
 
-    const OXIMEDIA: &str = "0.2.1+sb1";
+    const OXIMEDIA: &str = "0.2.1+sb2";
 
     #[test]
     fn results_stored_at_the_current_engine_version_are_skipped() {
