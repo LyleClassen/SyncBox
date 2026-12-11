@@ -63,11 +63,12 @@ pub fn resample_to_16k(pcm: &[f32], rate: u32) -> Result<Vec<f32>, String> {
     Ok(out)
 }
 
-/// How many frames `len` samples give: one per hop while the frame's centre
-/// (`i · 256`) is inside the signal, as Essentia's `FrameCutter` with
-/// `startFromZero=false`.
+/// How many frames `len` samples give: one per hop while the frame's start
+/// (`i · 256 − 256`) is inside the signal, as Essentia's `FrameCutter` with
+/// `startFromZero=false` (pinned by `tests/essentia_mel_golden.rs`). None
+/// for no samples.
 pub fn frame_count(len: usize) -> usize {
-    len.div_ceil(HOP)
+    if len == 0 { 0 } else { len.div_ceil(HOP) + 1 }
 }
 
 /// Frame `i` of `signal`: the samples from `i · 256 − 256`, zero outside it.
@@ -246,20 +247,23 @@ mod tests {
     #[test]
     fn frames_are_centred_from_t_zero() {
         assert_eq!(frame_count(0), 0);
-        assert_eq!(frame_count(1), 1);
-        assert_eq!(frame_count(256), 1);
-        assert_eq!(frame_count(257), 2);
-        assert_eq!(frame_count(16_000), 63);
+        assert_eq!(frame_count(1), 2);
+        assert_eq!(frame_count(256), 2);
+        assert_eq!(frame_count(257), 3);
+        assert_eq!(frame_count(16_000), 64);
         let signal = vec![1.0; 1000];
         let all: Vec<_> = frames(&signal).collect();
-        assert_eq!(all.len(), 4);
+        assert_eq!(all.len(), 5);
         // Frame 0's first half is the padding before t = 0.
         assert!(all[0][..HOP].iter().all(|&x| x == 0.0));
         assert!(all[0][HOP..].iter().all(|&x| x == 1.0));
         assert!(all[1].iter().all(|&x| x == 1.0));
-        // The last frame starts at sample 512 and runs past the end (999).
+        // Frame 3 starts at sample 512 and runs past the end (999).
         assert_eq!(all[3][999 - 512], 1.0);
         assert_eq!(all[3][1000 - 512], 0.0);
+        // The last frame starts at sample 768, still inside the signal.
+        assert_eq!(all[4][999 - 768], 1.0);
+        assert_eq!(all[4][1000 - 768], 0.0);
     }
 
     #[test]

@@ -47,7 +47,7 @@ describe("aspectAvailability", () => {
       ...catalog.engines,
       {
         id: "essentia",
-        version: "discogs-effnet-bsdynamic-1+1",
+        version: "discogs-effnet-bsdynamic-1+2",
         aspects: ["genre"],
         unavailableReason,
         licence: "MTG Discogs-EffNet · CC BY-NC-SA 4.0 (non-commercial)",

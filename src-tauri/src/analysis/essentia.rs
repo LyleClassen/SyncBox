@@ -21,7 +21,7 @@ pub static ESSENTIA: Essentia = Essentia;
 
 /// The model, then the Engine's own version. Bump the second part whenever
 /// the front-end or the ranking changes what is computed.
-const VERSION: &str = "discogs-effnet-bsdynamic-1+1";
+const VERSION: &str = "discogs-effnet-bsdynamic-1+2";
 
 const ASPECTS: [Aspect; 1] = [Aspect::Genre];
 
