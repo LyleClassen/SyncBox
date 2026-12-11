@@ -1,7 +1,7 @@
 //! Runs MTG's Discogs-EffNet model (`discogs-effnet-bsdynamic-1.onnx`) with
 //! `tract` (ADR-0006). This is only the inference: it takes mel patches and
 //! returns the 400 Discogs style activations and the 1280-d embeddings. The
-//! mel front-end and the Engine come later.
+//! mel front-end is [`super::mel`] and the Engine [`super::essentia`].
 //!
 //! The model is fetched by `build.rs` and bundled as a resource (ADR-0007);
 //! [`model_dir`] finds it.
@@ -47,6 +47,36 @@ pub fn model_dir() -> PathBuf {
         return dir;
     }
     PathBuf::from(env!("SYNCBOX_DEV_MODEL_DIR"))
+}
+
+/// The model's licence, shown in Settings. MTG's models are non-commercial.
+pub const LICENCE: &str = "MTG Discogs-EffNet · CC BY-NC-SA 4.0 (non-commercial)";
+
+/// Why the model in `dir` can't be used, or `None` when both its files are
+/// there.
+pub fn model_missing(dir: &Path) -> Option<String> {
+    [MODEL_FILE, METADATA_FILE]
+        .into_iter()
+        .map(|f| dir.join(f))
+        .find(|p| !p.is_file())
+        .map(|p| format!("The Discogs-EffNet model is missing: {}", p.display()))
+}
+
+/// The model folder, or `None` (saying why) when the model isn't there, so
+/// tests that need it can skip.
+#[cfg(test)]
+pub(crate) fn model_or_skip() -> Option<PathBuf> {
+    let dir = model_dir();
+    match model_missing(&dir) {
+        None => Some(dir),
+        Some(reason) => {
+            eprintln!(
+                "skipping: Discogs-EffNet model not found at {} ({reason})",
+                dir.display()
+            );
+            None
+        }
+    }
 }
 
 /// The ONNX graph's input. The metadata JSON's `schema` gives the TensorFlow
@@ -152,7 +182,8 @@ mod tests {
 
     #[test]
     fn runs_two_patches() {
-        let model = EffnetModel::load(&model_dir()).unwrap();
+        let Some(dir) = model_or_skip() else { return };
+        let model = EffnetModel::load(&dir).unwrap();
         assert_eq!(model.labels().len(), CLASS_COUNT);
         let n = 2;
         let patches: Vec<f32> = (0..n * PATCH_FRAMES * MEL_BANDS)

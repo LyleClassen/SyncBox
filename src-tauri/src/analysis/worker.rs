@@ -22,6 +22,10 @@ pub struct Job {
     /// Engine ids, as in [`super::engine::engine`].
     pub engines: Vec<String>,
     pub aspects: Vec<Aspect>,
+    /// The Discogs-EffNet model's folder, resolved by the parent from the
+    /// app's install (see [`super::effnet::model_dir`]).
+    #[serde(default)]
+    pub model_dir: Option<PathBuf>,
 }
 
 /// One Engine's part of a run.
@@ -116,6 +120,7 @@ pub fn run_job(
         path: &job.path,
         pcm: &pcm,
         sample_rate: rate,
+        model_dir: job.model_dir.as_deref(),
     };
 
     let runs = planned
@@ -286,6 +291,7 @@ mod tests {
             path,
             engines: Vec::new(),
             aspects: aspects.to_vec(),
+            model_dir: None,
         }
     }
 

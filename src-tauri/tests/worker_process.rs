@@ -6,6 +6,7 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use syncbox_lib::analysis::effnet::{model_dir, model_missing};
 use syncbox_lib::analysis::queue::WorkerSpawner;
 use syncbox_lib::analysis::subprocess::{FAULT_ENV, ProcessSpawner};
 use syncbox_lib::analysis::worker::{Job, Outcome};
@@ -15,8 +16,13 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Two seconds of a 440 Hz tone as a 16-bit mono WAV.
 fn tone_wav(name: &str) -> PathBuf {
+    long_tone_wav(name, 2)
+}
+
+/// `seconds` of a 440 Hz tone as a 16-bit mono WAV.
+fn long_tone_wav(name: &str, seconds: u32) -> PathBuf {
     let rate: u32 = 22_050;
-    let samples: Vec<i16> = (0..rate * 2)
+    let samples: Vec<i16> = (0..rate * seconds)
         .map(|i| {
             let t = i as f32 / rate as f32;
             ((std::f32::consts::TAU * 440.0 * t).sin() * 8000.0) as i16
@@ -57,6 +63,7 @@ fn job(item_id: i64, path: PathBuf) -> Job {
         path,
         engines: vec!["oximedia".into()],
         aspects: Aspect::ALL.to_vec(),
+        model_dir: None,
     }
 }
 
@@ -180,4 +187,43 @@ fn kill_terminates_a_running_worker() {
         "{outcome:?}"
     );
     assert!(!spawner.kill(7), "it's gone");
+}
+
+#[test]
+fn kill_terminates_a_running_essentia_item() {
+    let dir = model_dir();
+    if let Some(reason) = model_missing(&dir) {
+        eprintln!(
+            "skipping: Discogs-EffNet model not found at {} ({reason})",
+            dir.display()
+        );
+        return;
+    }
+    let spawner = spawner();
+    let job = Job {
+        engines: vec!["essentia".into()],
+        aspects: vec![Aspect::Genre],
+        model_dir: Some(dir),
+        ..job(9, long_tone_wav("essentia-kill.wav", 60))
+    };
+    let (phases, rx) = start(&spawner, job);
+    let essentia = Phase::Analysing {
+        engine: "essentia".into(),
+        aspects: vec![Aspect::Genre],
+    };
+    let deadline = std::time::Instant::now() + TIMEOUT;
+    while !phases.lock().unwrap().contains(&essentia) {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "never started analysing"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert_eq!(*phases.lock().unwrap(), [Phase::Decoding, essentia]);
+    assert!(spawner.kill(9));
+    let outcome = rx.recv_timeout(Duration::from_secs(10)).unwrap();
+    assert!(
+        matches!(&outcome, Outcome::Failed { kind, .. } if kind == "killed"),
+        "{outcome:?}"
+    );
 }

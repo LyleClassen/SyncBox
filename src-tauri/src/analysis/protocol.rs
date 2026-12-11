@@ -90,6 +90,7 @@ mod tests {
             path: "E:\\Music\\Ünïcødé\ntrack.flac".into(),
             engines: vec!["oximedia".into()],
             aspects: vec![Aspect::Bpm, Aspect::Key],
+            model_dir: Some("C:\\Program Files\\SyncBox\\models".into()),
         };
         assert_eq!(round_trip(&job), job);
     }

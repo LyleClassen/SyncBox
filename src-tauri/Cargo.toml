@@ -46,6 +46,10 @@ rayon = "1.12"
 # Runs the Discogs-EffNet model (ADR-0006). Pure Rust, so no DLL to ship. Its
 # multithread features stay off, so inference runs on one thread.
 tract-onnx = { version = "=0.23.10", default-features = false }
+# Resamples the decoded audio to the 16 kHz the essentia Engine needs, and the
+# 512-point FFT of its mel front-end. Neither starts threads.
+rubato = "=5.1.0"
+realfft = "3.5"
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

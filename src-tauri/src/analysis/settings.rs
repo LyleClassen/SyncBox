@@ -110,6 +110,7 @@ impl AnalysisSettings {
         let supported = engines()
             .iter()
             .filter(|e| self.engines.iter().any(|id| id == e.id()))
+            .filter(|e| e.unavailable().is_none())
             .any(|e| self.aspects.iter().any(|a| e.aspects().contains(a)));
         if !supported {
             return Some("No enabled Engine supports the Aspects turned on in Settings.");
@@ -159,7 +160,7 @@ mod tests {
         let conn = synced_db(&[]);
         assert_eq!(
             AnalysisSettings::read(&conn, 8).unwrap(),
-            settings(&["oximedia", "syncbox"], &Aspect::ALL, 2)
+            settings(&["oximedia", "syncbox", "essentia"], &Aspect::ALL, 2)
         );
         // Never more than the cores.
         assert_eq!(AnalysisSettings::read(&conn, 1).unwrap().parallelism, 1);
@@ -197,7 +198,7 @@ mod tests {
         write_setting(&conn, PARALLELISM_KEY, r#""three""#).unwrap();
         assert_eq!(
             AnalysisSettings::read(&conn, 8).unwrap(),
-            settings(&["oximedia", "syncbox"], &[Aspect::Key], 2)
+            settings(&["oximedia", "syncbox", "essentia"], &[Aspect::Key], 2)
         );
     }
 

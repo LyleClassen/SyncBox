@@ -202,6 +202,10 @@ describe("More Aspects", () => {
         { label: "Electronic---Drum n Bass", confidence: 0.62 },
         { label: "Electronic---Jungle", confidence: 0.214 },
       ],
+      "essentia:genre": [
+        { label: "Electronic---Liquid Funk", confidence: 0.48 },
+        { label: "Electronic---Drum n Bass", confidence: 0.31 },
+      ],
     },
     b: {
       "syncbox:bitrate": 128,
@@ -230,6 +234,8 @@ describe("More Aspects", () => {
 
   test("genre shows ranked labels with whole percentages, styles only", () => {
     expect(rows[0].oximediaGenre).toBe("Drum n Bass 62%, Jungle 21%");
+    expect(rows[0].essentiaGenre).toBe("Liquid Funk 48%, Drum n Bass 31%");
+    expect(rows[1].essentiaGenre).toBe("");
   });
 
   test("a legacy single genre label still shows", () => {
