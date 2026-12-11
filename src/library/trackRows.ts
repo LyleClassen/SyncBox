@@ -2,6 +2,7 @@
 // sorts them. Every column value is a ready-made string so the table can use
 // its default cell renderer, which keeps row virtualization on.
 import {
+  type RankedLabel,
   type ResultsByTrack,
   resultKey,
   type TrackResults,
@@ -63,7 +64,10 @@ export const ANALYSIS_COLUMNS = [
   },
 ] as const;
 
-/** Aspects whose values are text, sorted alphabetically rather than as numbers. */
+/**
+ * Aspects whose values are ranked labels, sorted by their top label
+ * (alphabetically), then its confidence, rather than as numbers.
+ */
 const TEXT_ASPECTS = new Set<string>(["genre"]);
 
 /** Whether an analysis column holds numbers, which line up on the right. */
@@ -96,7 +100,12 @@ export interface TrackTableRow extends Record<string, unknown>, AnalysisCells {
   /** Short Unplayable Reason label, or "" when playable. */
   status: string;
   unplayable: UnplayableReason | null;
-  /** Raw values, for sorting. Analysed keys sort in Camelot order. */
+  /** The top label as shown, for sorting ranked (genre) columns. */
+  sortLabels: Partial<Record<AnalysisColumnId, string>>;
+  /**
+   * Raw values, for sorting. Analysed keys sort in Camelot order; a ranked
+   * column holds its top label's confidence.
+   */
   sortValues: Record<AnalysisColumnId, number | null> & {
     position: number;
     bpm: number | null;
@@ -142,11 +151,52 @@ function camelotOrder(camelot: string): number | null {
   return Number(m[1]) * 2 + (m[2] === "B" ? 1 : 0);
 }
 
-/** An analysed value as shown, and its sort value. */
+/**
+ * A `Genre---Style` label (Discogs style) shows only the style; any other
+ * label as it is.
+ */
+export function genreLabel(label: string): string {
+  const i = label.lastIndexOf("---");
+  return i < 0 ? label : label.slice(i + 3);
+}
+
+/**
+ * A ranked value as a list. A bare string (a label from before genre was
+ * ranked) becomes one label with no known confidence (NaN).
+ */
+export function toRanked(
+  value: TrackResults[string] | undefined,
+): RankedLabel[] | null {
+  if (Array.isArray(value)) return value.length > 0 ? value : null;
+  if (typeof value === "string" && value !== "") {
+    return [{ label: value, confidence: Number.NaN }];
+  }
+  return null;
+}
+
+/**
+ * Labels in rank order, each with a whole percentage when its confidence is
+ * known: "Drum n Bass 62%, Jungle 21%".
+ */
+export function formatRanked(labels: RankedLabel[]): string {
+  return labels
+    .map((l) => {
+      const name = genreLabel(l.label);
+      return Number.isFinite(l.confidence)
+        ? `${name} ${Math.round(l.confidence * 100)}%`
+        : name;
+    })
+    .join(", ");
+}
+
+/**
+ * An analysed value as shown, its sort value and, for ranked Aspects, the top
+ * label as shown (sorted on first).
+ */
 function analysed(
   aspect: string,
   value: TrackResults[string] | undefined,
-): [string, number | null] {
+): [string, number | null, string?] {
   if (aspect === "bpm" && typeof value === "number") {
     return [formatBpm(value), value];
   }
@@ -154,9 +204,15 @@ function analysed(
     const camelot = toCamelot(value);
     return [camelot, camelotOrder(camelot)];
   }
-  if (aspect === "genre" && typeof value === "string") {
-    // Sorted by its text, so no sort value.
-    return [value, null];
+  if (TEXT_ASPECTS.has(aspect)) {
+    const labels = toRanked(value);
+    if (!labels) return ["", null];
+    const top = labels[0].confidence;
+    return [
+      formatRanked(labels),
+      Number.isFinite(top) ? top : null,
+      genreLabel(labels[0].label),
+    ];
   }
   if (typeof value !== "number" || !Number.isFinite(value)) return ["", null];
   switch (aspect) {
@@ -184,11 +240,15 @@ export function toTableRows(
     const trackResults = results[t.id] ?? {};
     const cells = {} as AnalysisCells;
     const sorts = {} as Record<AnalysisColumnId, number | null>;
+    const sortLabels: TrackTableRow["sortLabels"] = {};
     for (const c of ANALYSIS_COLUMNS) {
-      [cells[c.id], sorts[c.id]] = analysed(
+      const [cell, sort, label] = analysed(
         c.aspect,
         trackResults[resultKey(c.engine, c.aspect)],
       );
+      cells[c.id] = cell;
+      sorts[c.id] = sort;
+      if (label) sortLabels[c.id] = label;
     }
     return {
       id: t.id,
@@ -205,6 +265,7 @@ export function toTableRows(
       status: statusLabel(unplayable),
       unplayable,
       ...cells,
+      sortLabels,
       sortValues: {
         ...sorts,
         position: i + 1,
@@ -270,23 +331,43 @@ const NUMERIC_KEYS = new Set<string>([
   ),
 ]);
 
-function compare(a: TrackTableRow, b: TrackTableRow, key: SortKey): number {
-  if (NUMERIC_KEYS.has(key)) {
-    const av = a.sortValues[key as NumericKey];
-    const bv = b.sortValues[key as NumericKey];
-    if (av == null && bv == null) return 0;
-    // Empty values sort last in ascending order.
-    if (av == null) return 1;
-    if (bv == null) return -1;
-    return av - bv;
-  }
-  type TextKey = "title" | "artist" | "album" | "status" | "oximediaGenre";
-  const av = a[key as TextKey];
-  const bv = b[key as TextKey];
+const RANKED_KEYS = new Set<string>(
+  ANALYSIS_COLUMNS.filter((c) => TEXT_ASPECTS.has(c.aspect)).map((c) => c.id),
+);
+
+/** Numbers; empty values sort last in ascending order. */
+function compareNumbers(av: number | null, bv: number | null): number {
+  if (av == null && bv == null) return 0;
+  if (av == null) return 1;
+  if (bv == null) return -1;
+  return av - bv;
+}
+
+/** Text, ignoring case; empty values sort last in ascending order. */
+function compareText(av: string | undefined, bv: string | undefined): number {
   if (!av && !bv) return 0;
   if (!av) return 1;
   if (!bv) return -1;
   return collator.compare(av, bv);
+}
+
+function compare(a: TrackTableRow, b: TrackTableRow, key: SortKey): number {
+  if (NUMERIC_KEYS.has(key)) {
+    return compareNumbers(
+      a.sortValues[key as NumericKey],
+      b.sortValues[key as NumericKey],
+    );
+  }
+  if (RANKED_KEYS.has(key)) {
+    // The top label, then its confidence.
+    const k = key as AnalysisColumnId;
+    return (
+      compareText(a.sortLabels[k], b.sortLabels[k]) ||
+      compareNumbers(a.sortValues[k], b.sortValues[k])
+    );
+  }
+  type TextKey = "title" | "artist" | "album" | "status";
+  return compareText(a[key as TextKey], b[key as TextKey]);
 }
 
 /** Sorts a copy of `rows`; ties fall back to list position. */

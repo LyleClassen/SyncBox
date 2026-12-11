@@ -20,7 +20,7 @@ use serde::Serialize;
 
 use super::snapshot::{PlaylistKind, Snapshot};
 use super::sync::{Phase, Progress};
-use crate::analysis::Aspect;
+use crate::analysis::{Aspect, AspectValue};
 
 const SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS rb_playlist (
@@ -94,7 +94,7 @@ CREATE TABLE IF NOT EXISTS sb_analysis_result (
     track_id       TEXT NOT NULL,  -- Rekordbox Track id (ADR-0003)
     engine         TEXT NOT NULL,
     aspect         TEXT NOT NULL,
-    value,                         -- untyped: REAL for bpm, canonical TEXT for key (ADR-0004)
+    value,                         -- untyped: REAL for bpm, canonical TEXT for key (ADR-0004), JSON TEXT for genre (ADR-0008)
     confidence     REAL,
     engine_version TEXT NOT NULL,
     analysed_at    INTEGER NOT NULL,  -- ms since UNIX epoch
@@ -1139,7 +1139,9 @@ pub struct ResultRow {
     pub track_id: String,
     pub engine: String,
     pub aspect: String,
-    /// A number or a string.
+    /// A number, a string, or a ranked label array (`[{label, confidence}]`,
+    /// highest first). A ranked Aspect is always an array, even when stored
+    /// as plain text from before ranked values.
     pub value: serde_json::Value,
     pub confidence: Option<f64>,
 }
@@ -1157,18 +1159,19 @@ pub fn analysis_results(
     let mut out = Vec::new();
     for id in track_ids {
         let rows = stmt.query_map([id], |r| {
-            let value = match r.get::<_, Value>(2)? {
-                Value::Real(n) => serde_json::json!(n),
-                Value::Integer(n) => serde_json::json!(n),
-                Value::Text(s) => serde_json::Value::String(s),
-                Value::Null | Value::Blob(_) => serde_json::Value::Null,
-            };
+            let aspect: String = r.get(1)?;
+            let confidence: Option<f64> = r.get(3)?;
+            // The Aspect decides how its value reads back (ADR-0008).
+            let value =
+                AspectValue::from_sql(Aspect::parse(&aspect), r.get::<_, Value>(2)?, confidence)
+                    .and_then(|v| serde_json::to_value(v).ok())
+                    .unwrap_or(serde_json::Value::Null);
             Ok(ResultRow {
                 track_id: id.clone(),
                 engine: r.get(0)?,
-                aspect: r.get(1)?,
+                aspect,
                 value,
-                confidence: r.get(3)?,
+                confidence,
             })
         })?;
         for row in rows {
@@ -2056,6 +2059,69 @@ mod tests {
             ),
             1
         );
+    }
+
+    #[test]
+    fn ranked_genre_round_trips_as_a_json_array() {
+        use crate::analysis::RankedLabel;
+        let mut conn = db();
+        sync(&mut conn, &snapshot(&["t1"]));
+        enqueue_analysis(&mut conn, &ids(&["t1"]), &all_engines(), false, 1).unwrap();
+        let item = claim_next_analysis(&mut conn, 2).unwrap().unwrap();
+        let labels = vec![
+            RankedLabel {
+                label: "Electronic---Drum n Bass".into(),
+                confidence: 0.625,
+            },
+            RankedLabel {
+                label: "Electronic---Jungle".into(),
+                confidence: 0.25,
+            },
+        ];
+        let finished = FinishedItem {
+            item_id: item.item_id,
+            track_id: "t1".into(),
+            status: "done",
+            error: None,
+            results: vec![NewResult {
+                engine: "oximedia".into(),
+                engine_version: "v1".into(),
+                aspect: "genre",
+                value: AspectValue::Ranked(labels).into(),
+                confidence: Some(0.625),
+            }],
+            history: Vec::new(),
+            now: 3,
+        };
+        assert!(finish_analysis(&mut conn, &finished).unwrap());
+
+        let results = analysis_results(&conn, &ids(&["t1"])).unwrap();
+        assert_eq!(
+            results[0].value,
+            serde_json::json!([
+                {"label": "Electronic---Drum n Bass", "confidence": 0.625},
+                {"label": "Electronic---Jungle", "confidence": 0.25},
+            ])
+        );
+        assert_eq!(results[0].confidence, Some(0.625));
+    }
+
+    #[test]
+    fn a_legacy_plain_text_genre_reads_back_as_one_label() {
+        let mut conn = db();
+        sync(&mut conn, &snapshot(&["t1"]));
+        conn.execute_batch(
+            "INSERT INTO sb_analysis_result (track_id, engine, aspect, value, confidence, engine_version, analysed_at)
+                 VALUES ('t1', 'oximedia', 'genre', 'rock', 0.4, '0.2.1+sb1', 1),
+                        ('t1', 'oximedia', 'key', 'Am', 0.4, '0.2.1+sb1', 1);",
+        )
+        .unwrap();
+        let results = analysis_results(&conn, &ids(&["t1"])).unwrap();
+        assert_eq!(
+            results[0].value,
+            serde_json::json!([{"label": "rock", "confidence": 0.4}])
+        );
+        assert_eq!(results[1].value, serde_json::json!("Am"));
     }
 
     #[test]

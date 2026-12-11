@@ -38,7 +38,7 @@ pub enum Aspect {
     Dynamics,
     /// No Engine computes it yet, so Settings shows it as unavailable.
     Danceability,
-    /// The top genre label, as text.
+    /// Up to five ranked labels, highest confidence first.
     Genre,
 }
 
@@ -71,16 +71,57 @@ impl Aspect {
     pub fn parse(s: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|a| a.as_str() == s)
     }
+
+    /// Whether this Aspect's value is a ranked label list (ADR-0008).
+    pub fn is_ranked(self) -> bool {
+        matches!(self, Self::Genre)
+    }
+}
+
+/// One entry of a ranked label list.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RankedLabel {
+    pub label: String,
+    /// 0–1.
+    pub confidence: f64,
+}
+
+/// The most labels a ranked Aspect keeps.
+pub const MAX_RANKED: usize = 5;
+
+/// The top [`MAX_RANKED`] labels, highest confidence first, each clamped to
+/// 0–1 (NaN scores are dropped, ties go by label so the order is stable).
+/// Returns the value and the top confidence, for `AspectResult.confidence`;
+/// `None` when there are no scores.
+pub fn ranked(scores: impl IntoIterator<Item = (String, f64)>) -> Option<(AspectValue, f64)> {
+    let mut labels: Vec<RankedLabel> = scores
+        .into_iter()
+        .filter(|(_, c)| !c.is_nan())
+        .map(|(label, c)| RankedLabel {
+            label,
+            confidence: c.clamp(0.0, 1.0),
+        })
+        .collect();
+    labels.sort_by(|a, b| {
+        b.confidence
+            .total_cmp(&a.confidence)
+            .then_with(|| a.label.cmp(&b.label))
+    });
+    labels.truncate(MAX_RANKED);
+    let top = labels.first()?.confidence;
+    Some((AspectValue::Ranked(labels), top))
 }
 
 /// An Analysis Result's value. Key is a canonical key name such as `Am` or
-/// `F#` (see [`key::Key::canonical`]) and genre is a label; the rest are
-/// numbers.
+/// `F#` (see [`key::Key::canonical`]) and genre is a ranked label list; the
+/// rest are numbers.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum AspectValue {
     Number(f64),
     Text(String),
+    /// Highest confidence first. Stored as JSON text (ADR-0008).
+    Ranked(Vec<RankedLabel>),
 }
 
 impl From<AspectValue> for Value {
@@ -88,16 +129,30 @@ impl From<AspectValue> for Value {
         match v {
             AspectValue::Number(n) => Value::Real(n),
             AspectValue::Text(s) => Value::Text(s),
+            AspectValue::Ranked(labels) => {
+                Value::Text(serde_json::to_string(&labels).expect("ranked labels serialize"))
+            }
         }
     }
 }
 
 impl AspectValue {
-    /// Reads a stored value back. `None` for NULL or a blob.
-    pub fn from_sql(v: Value) -> Option<Self> {
+    /// Reads a stored value of `aspect` back. A ranked Aspect's text is its
+    /// JSON list or, from before ranked values, a single plain label, which
+    /// becomes a one-label list with the row's `confidence`. `None` for NULL
+    /// or a blob.
+    pub fn from_sql(aspect: Option<Aspect>, v: Value, confidence: Option<f64>) -> Option<Self> {
         match v {
             Value::Real(n) => Some(Self::Number(n)),
             Value::Integer(n) => Some(Self::Number(n as f64)),
+            Value::Text(s) if aspect.is_some_and(Aspect::is_ranked) => Some(Self::Ranked(
+                serde_json::from_str(&s).unwrap_or_else(|_| {
+                    vec![RankedLabel {
+                        label: s,
+                        confidence: confidence.unwrap_or(0.0),
+                    }]
+                }),
+            )),
             Value::Text(s) => Some(Self::Text(s)),
             Value::Null | Value::Blob(_) => None,
         }
@@ -167,11 +222,82 @@ mod tests {
         assert_eq!(Aspect::parse("valence"), None);
     }
 
+    fn label(label: &str, confidence: f64) -> RankedLabel {
+        RankedLabel {
+            label: label.into(),
+            confidence,
+        }
+    }
+
     #[test]
     fn values_round_trip_through_sql() {
-        for v in [AspectValue::Number(128.5), AspectValue::Text("Am".into())] {
-            assert_eq!(AspectValue::from_sql(Value::from(v.clone())), Some(v));
+        let cases = [
+            (Aspect::Bpm, AspectValue::Number(128.5)),
+            (Aspect::Key, AspectValue::Text("Am".into())),
+            (
+                Aspect::Genre,
+                AspectValue::Ranked(vec![label("Electronic---Jungle", 0.6), label("rock", 0.2)]),
+            ),
+        ];
+        for (aspect, v) in cases {
+            let stored = Value::from(v.clone());
+            assert_eq!(
+                AspectValue::from_sql(Some(aspect), stored, Some(0.6)),
+                Some(v)
+            );
         }
-        assert_eq!(AspectValue::from_sql(Value::Null), None);
+        assert_eq!(
+            AspectValue::from_sql(Some(Aspect::Bpm), Value::Null, None),
+            None
+        );
+    }
+
+    #[test]
+    fn ranked_values_are_stored_as_json_text() {
+        let v = AspectValue::Ranked(vec![label("rock", 0.5)]);
+        assert_eq!(
+            Value::from(v),
+            Value::Text(r#"[{"label":"rock","confidence":0.5}]"#.into())
+        );
+    }
+
+    #[test]
+    fn a_legacy_plain_genre_is_a_one_label_list() {
+        assert_eq!(
+            AspectValue::from_sql(Some(Aspect::Genre), Value::Text("rock".into()), Some(0.4)),
+            Some(AspectValue::Ranked(vec![label("rock", 0.4)]))
+        );
+        // Key text is never read as a list.
+        assert_eq!(
+            AspectValue::from_sql(Some(Aspect::Key), Value::Text("Am".into()), Some(0.4)),
+            Some(AspectValue::Text("Am".into()))
+        );
+    }
+
+    #[test]
+    fn ranked_keeps_the_top_five_clamped() {
+        let scores = [
+            ("a", 0.1),
+            ("b", 1.5),
+            ("c", 0.3),
+            ("d", f64::NAN),
+            ("e", -0.2),
+            ("f", 0.3),
+            ("g", 0.2),
+        ]
+        .map(|(l, c)| (l.to_string(), c));
+        let (value, top) = ranked(scores).unwrap();
+        assert_eq!(top, 1.0);
+        assert_eq!(
+            value,
+            AspectValue::Ranked(vec![
+                label("b", 1.0),
+                label("c", 0.3),
+                label("f", 0.3),
+                label("g", 0.2),
+                label("a", 0.1),
+            ])
+        );
+        assert_eq!(ranked(Vec::new()), None);
     }
 }

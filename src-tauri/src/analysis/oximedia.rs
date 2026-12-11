@@ -15,7 +15,7 @@ pub static OXIMEDIA: Oximedia = Oximedia;
 
 /// The crate version, then this adapter's version. Bump the adapter part
 /// whenever the adapter changes what it computes.
-const VERSION: &str = "0.2.1+sb1";
+const VERSION: &str = "0.2.1+sb2";
 
 const ASPECTS: [Aspect; 6] = [
     Aspect::Bpm,
@@ -158,9 +158,20 @@ impl Engine for Oximedia {
                     }
                 }
                 Aspect::Genre => {
-                    if let Some(g) = result.as_ref().and_then(|r| r.genre.as_ref()) {
-                        let (name, confidence) = g.top_genre();
-                        push(aspect, AspectValue::Text(name.to_owned()), Some(confidence));
+                    // The top five of the crate's six genre scores.
+                    let ranked = result
+                        .as_ref()
+                        .and_then(|r| r.genre.as_ref())
+                        .and_then(|g| {
+                            super::ranked(
+                                g.genres
+                                    .iter()
+                                    .map(|(label, &score)| (label.clone(), f64::from(score))),
+                            )
+                        });
+                    if let Some((value, top)) = ranked {
+                        // Already clamped to 0–1.
+                        push(aspect, value, Some(top as f32));
                     }
                 }
                 Aspect::Energy => push(aspect, AspectValue::Number(energy(pcm, rate)), None),
@@ -404,19 +415,29 @@ mod tests {
     }
 
     #[test]
-    fn genre_is_a_label_with_a_confidence() {
+    fn genre_is_up_to_five_ranked_labels() {
         let results = OXIMEDIA
             .analyse(input(&click_track(15)), &[Aspect::Genre], &mut |_| {})
             .unwrap();
         let [r] = results.as_slice() else {
             panic!("{results:?}")
         };
-        let AspectValue::Text(label) = &r.value else {
+        let AspectValue::Ranked(labels) = &r.value else {
             panic!("{r:?}")
         };
-        assert!(!label.is_empty());
-        let confidence = r.confidence.expect("genre has a confidence");
-        assert!((0.0..=1.0).contains(&confidence), "{confidence}");
+        assert!((1..=5).contains(&labels.len()), "{labels:?}");
+        assert!(labels.iter().all(|l| !l.label.is_empty()));
+        assert!(
+            labels.iter().all(|l| (0.0..=1.0).contains(&l.confidence)),
+            "{labels:?}"
+        );
+        assert!(
+            labels
+                .windows(2)
+                .all(|w| w[0].confidence >= w[1].confidence),
+            "{labels:?}"
+        );
+        assert_eq!(r.confidence, Some(labels[0].confidence));
     }
 
     #[test]

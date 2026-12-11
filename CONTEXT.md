@@ -83,7 +83,7 @@ How many Queue Items may run at once. Fixed at 1 for now.
 _Avoid_: Concurrency, threads, workers
 
 **Analysis Result**:
-One Engine's current value of one Aspect for one Track, with its confidence where the Engine gives one. A new run replaces it.
+One Engine's current value of one Aspect for one Track: a number, a text value, or for genre a ranked list of up to five labels, each with a confidence, highest first. Its confidence is the Engine's confidence in the value, or in the top label for a ranked list, where the Engine gives one. A new run replaces it.
 _Avoid_: Analysis, score, output
 
 **Analysis History**:

@@ -66,7 +66,7 @@ mod tests {
     use crate::analysis::engine::AspectResult;
     use crate::analysis::worker::EngineRun;
     use crate::analysis::worker::Job;
-    use crate::analysis::{Aspect, AspectValue};
+    use crate::analysis::{Aspect, AspectValue, RankedLabel};
 
     fn round_trip<T>(msg: &T) -> T
     where
@@ -151,6 +151,20 @@ mod tests {
                                 aspect: Aspect::Key,
                                 value: AspectValue::Text("F#m".into()),
                                 confidence: None,
+                            },
+                            AspectResult {
+                                aspect: Aspect::Genre,
+                                value: AspectValue::Ranked(vec![
+                                    RankedLabel {
+                                        label: "rock".into(),
+                                        confidence: 0.5,
+                                    },
+                                    RankedLabel {
+                                        label: "pop".into(),
+                                        confidence: 0.25,
+                                    },
+                                ]),
+                                confidence: Some(0.5),
                             },
                         ]),
                     },

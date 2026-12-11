@@ -198,14 +198,17 @@ describe("More Aspects", () => {
       "oximedia:energy": 0.95,
       "oximedia:loudness": -8.04,
       "oximedia:dynamics": 9.25,
-      "oximedia:genre": "rock",
+      "oximedia:genre": [
+        { label: "Electronic---Drum n Bass", confidence: 0.62 },
+        { label: "Electronic---Jungle", confidence: 0.214 },
+      ],
     },
     b: {
       "syncbox:bitrate": 128,
       "oximedia:energy": 0,
       "oximedia:loudness": -20,
       "oximedia:dynamics": 14,
-      "oximedia:genre": "electronic",
+      "oximedia:genre": [{ label: "Rock", confidence: 0.5 }],
     },
   };
   const rows = toTableRows(
@@ -220,18 +223,65 @@ describe("More Aspects", () => {
     expect(rows[1].oximediaEnergy).toBe("1");
     expect(rows[0].oximediaLoudness).toBe("-8.0 dB");
     expect(rows[0].oximediaDynamics).toBe("9.3 dB");
-    expect(rows[0].oximediaGenre).toBe("rock");
+    expect(rows[1].oximediaGenre).toBe("Rock 50%");
     expect(rows[2].oximediaGenre).toBe("");
     expect(rows[2].syncboxBitrate).toBe("");
   });
 
-  test("numbers sort as numbers and genre as text", () => {
+  test("genre shows ranked labels with whole percentages, styles only", () => {
+    expect(rows[0].oximediaGenre).toBe("Drum n Bass 62%, Jungle 21%");
+  });
+
+  test("a legacy single genre label still shows", () => {
+    const [bare, one] = toTableRows(
+      [track({ id: "x" }), track({ id: "y" })],
+      {},
+      {
+        // A bare string has no confidence to show.
+        x: { "oximedia:genre": "rock" },
+        // The backend turns a legacy row into a one-label list.
+        y: { "oximedia:genre": [{ label: "rock", confidence: 0.4 }] },
+      },
+    );
+    expect(bare.oximediaGenre).toBe("rock");
+    expect(one.oximediaGenre).toBe("rock 40%");
+  });
+
+  test("numbers sort as numbers and genre by its top label", () => {
     const ids = (sortKey: SortKey) =>
       sortRows(rows, [{ sortKey, direction: "ascending" }]).map((r) => r.id);
     expect(ids("syncboxBitrate")).toEqual(["b", "a", "c"]);
     expect(ids("oximediaLoudness")).toEqual(["b", "a", "c"]);
     expect(ids("oximediaDynamics")).toEqual(["a", "b", "c"]);
-    expect(ids("oximediaGenre")).toEqual(["b", "a", "c"]);
+    // "Drum n Bass" (the style shown), then "Rock", then no genre.
+    expect(ids("oximediaGenre")).toEqual(["a", "b", "c"]);
+  });
+
+  test("genre ties on the top label sort by its confidence", () => {
+    const same = toTableRows(
+      [track({ id: "hi" }), track({ id: "none" }), track({ id: "lo" })],
+      {},
+      {
+        hi: {
+          "oximedia:genre": [
+            { label: "House", confidence: 0.9 },
+            { label: "Acid", confidence: 0.05 },
+          ],
+        },
+        lo: {
+          "oximedia:genre": [
+            { label: "Electronic---House", confidence: 0.3 },
+            { label: "Zouk", confidence: 0.2 },
+          ],
+        },
+      },
+    );
+    const ids = (direction: "ascending" | "descending") =>
+      sortRows(same, [{ sortKey: "oximediaGenre", direction }]).map(
+        (r) => r.id,
+      );
+    expect(ids("ascending")).toEqual(["lo", "hi", "none"]);
+    expect(ids("descending")).toEqual(["none", "hi", "lo"]);
   });
 
   test("numeric columns line up on the right", () => {
