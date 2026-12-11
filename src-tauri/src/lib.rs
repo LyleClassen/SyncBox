@@ -87,6 +87,7 @@ pub fn run() {
             analyse::analysis_settings_set,
             analyse::analysis_engines,
             analyse::analysis_control,
+            analyse::analysis_stats,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

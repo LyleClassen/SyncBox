@@ -28,7 +28,10 @@ import { badgeCount } from "./analysis/queueView";
 import { useAnalysisQueue } from "./analysis/useAnalysisQueue";
 import { useAnalysisSettings } from "./analysis/useAnalysisSettings";
 import { PlayerBar } from "./features/player/PlayerBar";
-import { ProcessingView } from "./features/processing/ProcessingView";
+import {
+  type ProcessingTab,
+  ProcessingView,
+} from "./features/processing/ProcessingView";
 import { SettingsView } from "./features/settings/SettingsView";
 import { PlaylistSidebar } from "./features/sidebar/PlaylistSidebar";
 import {
@@ -67,6 +70,7 @@ export default function App() {
   const queue = useAnalysisQueue();
   const [tab, setTab] = useState<AppTab>("library");
   const [queueFilter, setQueueFilter] = useState<QueueFilter>("all");
+  const [processingTab, setProcessingTab] = useState<ProcessingTab>("queue");
   const [reveal, setReveal] = useState<RevealRequest | null>(null);
   const { sync, selectedId, tree, noteReason } = library;
   const toast = useToast();
@@ -293,6 +297,8 @@ export default function App() {
     >
       {tab === "processing" && (
         <ProcessingView
+          tab={processingTab}
+          onTabChange={setProcessingTab}
           summary={queue.summary}
           lastChange={queue.lastChange}
           filter={queueFilter}

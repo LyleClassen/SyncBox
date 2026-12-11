@@ -15,6 +15,7 @@ pub mod oximedia;
 pub mod protocol;
 pub mod queue;
 pub mod settings;
+pub mod stats;
 pub mod subprocess;
 pub mod syncbox;
 pub mod worker;

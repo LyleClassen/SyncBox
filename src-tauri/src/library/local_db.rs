@@ -11,7 +11,8 @@
 //!   Beat Grid as read from its ANLZ file. `sb_analysis_*` hold the Analysis
 //!   Queue, Analysis Results, Analysis History and its Phase Timings
 //!   (`sb_analysis_phase_timing`, a child of `sb_analysis_history` by
-//!   `run_id`).
+//!   `run_id`). [`analysis_history_for_stats`] and [`analysis_phase_timings`]
+//!   load them whole for the Stats tab (`analysis::stats`).
 //! - `sb_settings` holds Settings as key/value pairs. It has no `track_id`,
 //!   so a Sync leaves it alone.
 
@@ -1458,6 +1459,87 @@ pub fn analysis_items_by_id(conn: &Connection, ids: &[i64]) -> rusqlite::Result<
         }
     }
     Ok(out)
+}
+
+/// One Analysis History row, as the Stats tab needs it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StatsHistoryRow {
+    /// `None` for rows saved before run ids.
+    pub run_id: Option<i64>,
+    pub track_id: String,
+    pub queue_item_id: Option<i64>,
+    pub finished_at: i64,
+    /// `None` when the run failed before any Engine ran.
+    pub engine: Option<String>,
+    pub engine_version: Option<String>,
+    /// `done` or `failed`.
+    pub status: String,
+    pub decode_ms: Option<u64>,
+    pub analyse_ms: Option<u64>,
+    /// `None` when the run didn't decode, or was saved before run ids.
+    pub audio_sec: Option<f64>,
+}
+
+/// Every Analysis History row, in id order.
+pub fn analysis_history_for_stats(conn: &Connection) -> rusqlite::Result<Vec<StatsHistoryRow>> {
+    conn.prepare(
+        "SELECT run_id, track_id, queue_item_id, finished_at, engine, engine_version, status,
+                decode_ms, analyse_ms, audio_sec
+         FROM sb_analysis_history ORDER BY id",
+    )?
+    .query_map([], |r| {
+        Ok(StatsHistoryRow {
+            run_id: r.get(0)?,
+            track_id: r.get(1)?,
+            queue_item_id: r.get(2)?,
+            finished_at: r.get(3)?,
+            engine: r.get(4)?,
+            engine_version: r.get(5)?,
+            status: r.get(6)?,
+            decode_ms: r.get::<_, Option<i64>>(7)?.map(|v| v.max(0) as u64),
+            analyse_ms: r.get::<_, Option<i64>>(8)?.map(|v| v.max(0) as u64),
+            audio_sec: r.get(9)?,
+        })
+    })?
+    .collect()
+}
+
+/// One Phase Timing, as the Stats tab needs it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StatsTimingRow {
+    pub run_id: i64,
+    /// `checking`, `decoding`, `analysing` or `saving`.
+    pub phase: String,
+    /// The Engine, its version and its group of Aspects, when analysing.
+    pub engine: Option<String>,
+    pub engine_version: Option<String>,
+    /// Aspect names. Ones this SyncBox doesn't know are kept as stored, so
+    /// old data never breaks the Stats tab. Empty when not analysing.
+    pub aspects: Vec<String>,
+    pub ms: u64,
+}
+
+/// Every Phase Timing, in id order.
+pub fn analysis_phase_timings(conn: &Connection) -> rusqlite::Result<Vec<StatsTimingRow>> {
+    conn.prepare(
+        "SELECT run_id, phase, engine, engine_version, aspects, ms
+         FROM sb_analysis_phase_timing ORDER BY id",
+    )?
+    .query_map([], |r| {
+        let aspects: Vec<String> = from_json(r.get(4)?).unwrap_or_default();
+        Ok(StatsTimingRow {
+            run_id: r.get(0)?,
+            phase: r.get(1)?,
+            engine: r.get(2)?,
+            engine_version: r.get(3)?,
+            aspects: aspects
+                .into_iter()
+                .map(|a| Aspect::parse(&a).map_or(a, |a| a.as_str().to_string()))
+                .collect(),
+            ms: r.get::<_, i64>(5)?.max(0) as u64,
+        })
+    })?
+    .collect()
 }
 
 #[cfg(test)]
