@@ -64,8 +64,8 @@ mod tests {
 
     use super::*;
     use crate::analysis::engine::AspectResult;
-    use crate::analysis::worker::EngineRun;
     use crate::analysis::worker::Job;
+    use crate::analysis::worker::{AspectSplit, EngineRun};
     use crate::analysis::{Aspect, AspectValue, RankedLabel};
 
     fn round_trip<T>(msg: &T) -> T
@@ -168,15 +168,30 @@ mod tests {
                                 confidence: Some(0.5),
                             },
                         ]),
+                        splits: vec![
+                            AspectSplit {
+                                aspects: vec![Aspect::Bpm, Aspect::Key, Aspect::Genre],
+                                ms: 18,
+                            },
+                            AspectSplit {
+                                aspects: vec![Aspect::Energy],
+                                ms: 2,
+                            },
+                        ],
                     },
                     EngineRun {
                         engine: "other".into(),
                         version: "1".into(),
                         analyse_ms: 1,
                         result: Err("Not enough audio".into()),
+                        splits: vec![AspectSplit {
+                            aspects: vec![Aspect::Bpm],
+                            ms: 1,
+                        }],
                     },
                 ],
                 total_ms: 31,
+                audio_sec: Some(2.5),
             },
         };
         assert_eq!(round_trip(&ran), ran);

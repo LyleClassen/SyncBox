@@ -101,12 +101,23 @@ fn a_worker_analyses_a_file_and_exits() {
     let spawner = spawner();
     let (phases, rx) = start(&spawner, job(1, tone_wav("ok.wav")));
     let outcome = rx.recv_timeout(TIMEOUT).unwrap();
-    let Outcome::Ran { runs, .. } = &outcome else {
+    let Outcome::Ran {
+        runs, audio_sec, ..
+    } = &outcome
+    else {
         panic!("{outcome:?}")
     };
     assert_eq!(runs.len(), 1);
     assert_eq!(runs[0].engine, "oximedia");
     use Aspect::*;
+    // One Phase Timing for the shared MIR pass, then one per later step.
+    let splits: Vec<&[Aspect]> = runs[0].splits.iter().map(|s| &s.aspects[..]).collect();
+    assert_eq!(
+        splits,
+        [&[Bpm, Key, Genre][..], &[Energy], &[Loudness], &[Dynamics]]
+    );
+    let audio_sec = audio_sec.expect("the file was decoded");
+    assert!((audio_sec - 2.0).abs() < 0.01, "{audio_sec}");
     assert_eq!(
         *phases.lock().unwrap(),
         [
@@ -120,6 +131,26 @@ fn a_worker_analyses_a_file_and_exits() {
     );
     // `done` comes after the process has been waited on: nothing to kill.
     assert!(!spawner.kill(1));
+}
+
+#[test]
+fn a_job_that_needs_no_audio_has_no_audio_length() {
+    let job = Job {
+        engines: vec!["syncbox".into()],
+        aspects: vec![Aspect::Bitrate],
+        ..job(3, tone_wav("bitrate.wav"))
+    };
+    let (_, rx) = start(&spawner(), job);
+    let outcome = rx.recv_timeout(TIMEOUT).unwrap();
+    let Outcome::Ran {
+        runs, audio_sec, ..
+    } = &outcome
+    else {
+        panic!("{outcome:?}")
+    };
+    assert_eq!(*audio_sec, None);
+    let splits: Vec<&[Aspect]> = runs[0].splits.iter().map(|s| &s.aspects[..]).collect();
+    assert_eq!(splits, [&[Aspect::Bitrate][..]]);
 }
 
 #[test]

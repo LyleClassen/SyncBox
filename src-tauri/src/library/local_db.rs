@@ -9,7 +9,9 @@
 //!   New `sb_*` tables are picked up automatically; there is no list to update.
 //!   `sb_peaks` holds each Track's Peaks; `sb_beat_grid` holds each Track's
 //!   Beat Grid as read from its ANLZ file. `sb_analysis_*` hold the Analysis
-//!   Queue, Analysis Results and Analysis History.
+//!   Queue, Analysis Results, Analysis History and its Phase Timings
+//!   (`sb_analysis_phase_timing`, a child of `sb_analysis_history` by
+//!   `run_id`).
 //! - `sb_settings` holds Settings as key/value pairs. It has no `track_id`,
 //!   so a Sync leaves it alone.
 
@@ -112,8 +114,21 @@ CREATE TABLE IF NOT EXISTS sb_analysis_history (
     decode_ms      INTEGER,
     analyse_ms     INTEGER,        -- this Engine only
     total_ms       INTEGER,        -- the whole run
-    finished_at    INTEGER NOT NULL
+    finished_at    INTEGER NOT NULL,
+    run_id         INTEGER,        -- shared by every row of one run: the id of its first row; NULL before run ids
+    audio_sec      REAL            -- decoded audio length; NULL when the run didn't decode
 );
+CREATE TABLE IF NOT EXISTS sb_analysis_phase_timing (
+    id             INTEGER PRIMARY KEY AUTOINCREMENT,
+    track_id       TEXT NOT NULL,     -- Rekordbox Track id (ADR-0003)
+    run_id         INTEGER NOT NULL,  -- sb_analysis_history.run_id
+    phase          TEXT NOT NULL,     -- checking | decoding | analysing | saving
+    engine         TEXT,              -- analysing only
+    engine_version TEXT,              -- analysing only
+    aspects        TEXT,              -- JSON list of Aspects, analysing only
+    ms             INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS sb_analysis_phase_timing_run ON sb_analysis_phase_timing (run_id);
 CREATE TABLE IF NOT EXISTS sb_settings (
     key   TEXT PRIMARY KEY,       -- no track_id, so a Sync leaves it alone
     value TEXT NOT NULL           -- JSON
@@ -156,6 +171,9 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     add_column(conn, "sb_analysis_queue", "engines", "TEXT")?;
     add_column(conn, "sb_analysis_queue", "aspects", "TEXT")?;
     add_column(conn, "sb_analysis_queue", "position", "INTEGER")?;
+    // Older history rows keep NULL: they were saved before run ids.
+    add_column(conn, "sb_analysis_history", "run_id", "INTEGER")?;
+    add_column(conn, "sb_analysis_history", "audio_sec", "REAL")?;
     // Here rather than in SCHEMA, which runs before `position` is added.
     // The trigger gives an item inserted without a position (by an older
     // SyncBox, or a test) a place at the back.
@@ -1066,12 +1084,29 @@ pub struct FinishedItem {
     pub error: Option<String>,
     pub results: Vec<NewResult>,
     pub history: Vec<NewHistory>,
+    /// The decoded audio's length; `None` when the run didn't decode.
+    pub audio_sec: Option<f64>,
+    /// The run's Phase Timings, in Phase order.
+    pub timings: Vec<NewPhaseTiming>,
     pub now: i64,
 }
 
+/// One Phase Timing to append.
+#[derive(Debug, Clone, PartialEq)]
+pub struct NewPhaseTiming {
+    /// `checking`, `decoding`, `analysing` or `saving`.
+    pub phase: &'static str,
+    /// The Engine, its version and the group of Aspects, when analysing.
+    pub engine: Option<String>,
+    pub engine_version: Option<String>,
+    pub aspects: Option<Vec<Aspect>>,
+    pub ms: u64,
+}
+
 /// Stores a finished Queue Item's results (replacing earlier ones from the
-/// same Engine), appends its history, and sets its status, in one
-/// transaction. Writes nothing if the Track is no longer in the Local DB (a
+/// same Engine), appends its history and Phase Timings under a new run id,
+/// and sets its status, in one transaction. A run with no history writes no
+/// Phase Timings. Writes nothing if the Track is no longer in the Local DB (a
 /// Sync removed it while it ran). Returns whether anything was written.
 pub fn finish_analysis(conn: &mut Connection, item: &FinishedItem) -> rusqlite::Result<bool> {
     let tx = conn.transaction()?;
@@ -1103,9 +1138,11 @@ pub fn finish_analysis(conn: &mut Connection, item: &FinishedItem) -> rusqlite::
         let mut history = tx.prepare(
             "INSERT INTO sb_analysis_history
              (track_id, queue_item_id, engine, engine_version, status, error_kind, error,
-              decode_ms, analyse_ms, total_ms, finished_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+              decode_ms, analyse_ms, total_ms, finished_at, audio_sec)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
         )?;
+        // The run's rows, first and last: the first one's id is the run id.
+        let mut rows: Option<(i64, i64)> = None;
         for h in &item.history {
             history.execute(params![
                 item.track_id,
@@ -1118,8 +1155,33 @@ pub fn finish_analysis(conn: &mut Connection, item: &FinishedItem) -> rusqlite::
                 h.decode_ms.map(|v| v as i64),
                 h.analyse_ms.map(|v| v as i64),
                 h.total_ms.map(|v| v as i64),
-                item.now
+                item.now,
+                item.audio_sec
             ])?;
+            let id = tx.last_insert_rowid();
+            rows = Some(rows.map_or((id, id), |(first, _)| (first, id)));
+        }
+        if let Some((run_id, last)) = rows {
+            tx.execute(
+                "UPDATE sb_analysis_history SET run_id = ?1 WHERE id BETWEEN ?1 AND ?2",
+                [run_id, last],
+            )?;
+            let mut timing = tx.prepare(
+                "INSERT INTO sb_analysis_phase_timing
+                 (track_id, run_id, phase, engine, engine_version, aspects, ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            for t in &item.timings {
+                timing.execute(params![
+                    item.track_id,
+                    run_id,
+                    t.phase,
+                    t.engine,
+                    t.engine_version,
+                    t.aspects.as_deref().map(to_json),
+                    t.ms as i64
+                ])?;
+            }
         }
     }
     tx.execute(
@@ -1550,6 +1612,7 @@ mod tests {
             local_tables(&db()).unwrap(),
             [
                 "sb_analysis_history",
+                "sb_analysis_phase_timing",
                 "sb_analysis_queue",
                 "sb_analysis_result",
                 "sb_beat_grid",
@@ -1572,7 +1635,9 @@ mod tests {
                  VALUES ('t1', 'oximedia', 'bpm', 128.0, 'v', 1),
                         ('t2', 'oximedia', 'bpm', 90.0, 'v', 1);
              INSERT INTO sb_analysis_history (track_id, status, finished_at)
-                 VALUES ('t1', 'done', 1), ('t2', 'done', 1);",
+                 VALUES ('t1', 'done', 1), ('t2', 'done', 1);
+             INSERT INTO sb_analysis_phase_timing (track_id, run_id, phase, ms)
+                 VALUES ('t1', 1, 'checking', 1), ('t2', 2, 'checking', 1);",
         )
         .unwrap();
 
@@ -1599,6 +1664,7 @@ mod tests {
             "sb_analysis_queue",
             "sb_analysis_result",
             "sb_analysis_history",
+            "sb_analysis_phase_timing",
         ] {
             assert_eq!(
                 count(
@@ -1861,6 +1927,36 @@ mod tests {
     }
 
     #[test]
+    fn migrates_old_analysis_history_without_run_id() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sb_analysis_history (
+                id INTEGER PRIMARY KEY AUTOINCREMENT, track_id TEXT NOT NULL,
+                queue_item_id INTEGER, engine TEXT, engine_version TEXT,
+                status TEXT NOT NULL, error_kind TEXT, error TEXT,
+                decode_ms INTEGER, analyse_ms INTEGER, total_ms INTEGER,
+                finished_at INTEGER NOT NULL
+             );
+             INSERT INTO sb_analysis_history (track_id, status, finished_at) VALUES ('t1', 'done', 1);",
+        )
+        .unwrap();
+        init(&conn).unwrap();
+        init(&conn).unwrap();
+        assert_eq!(
+            count(
+                &conn,
+                "SELECT COUNT(*) FROM sb_analysis_history WHERE run_id IS NULL AND audio_sec IS NULL"
+            ),
+            1,
+            "older rows have no run id"
+        );
+        assert_eq!(
+            count(&conn, "SELECT COUNT(*) FROM sb_analysis_phase_timing"),
+            0
+        );
+    }
+
+    #[test]
     fn reads_track_cues_in_position_order() {
         let mut conn = db();
         let mut snap = snapshot(&["t1", "t2"]);
@@ -2030,18 +2126,102 @@ mod tests {
                     confidence: None,
                 },
             ],
-            history: vec![NewHistory {
-                engine: Some("oximedia".into()),
-                status: "done",
-                decode_ms: Some(10),
-                analyse_ms: Some(20),
-                total_ms: Some(31),
-                ..Default::default()
-            }],
+            history: vec![
+                NewHistory {
+                    engine: Some("oximedia".into()),
+                    status: "done",
+                    decode_ms: Some(10),
+                    analyse_ms: Some(20),
+                    total_ms: Some(31),
+                    ..Default::default()
+                },
+                NewHistory {
+                    engine: Some("other".into()),
+                    status: "done",
+                    ..Default::default()
+                },
+            ],
+            audio_sec: Some(2.5),
+            timings: vec![
+                NewPhaseTiming {
+                    phase: "checking",
+                    engine: None,
+                    engine_version: None,
+                    aspects: None,
+                    ms: 1,
+                },
+                NewPhaseTiming {
+                    phase: "analysing",
+                    engine: Some("oximedia".into()),
+                    engine_version: Some("v1".into()),
+                    aspects: Some(vec![Aspect::Bpm, Aspect::Key]),
+                    ms: 20,
+                },
+            ],
             now: 3,
         };
         assert!(finish_analysis(&mut conn, &finished).unwrap());
         assert!(finish_analysis(&mut conn, &finished).unwrap());
+
+        // Each finish is one run: its history rows share a run id, which
+        // its Phase Timings carry.
+        let runs: Vec<(i64, i64, f64)> = conn
+            .prepare(
+                "SELECT run_id, COUNT(*), audio_sec FROM sb_analysis_history
+                 GROUP BY run_id ORDER BY run_id",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(runs.len(), 2, "{runs:?}");
+        assert_ne!(runs[0].0, runs[1].0);
+        assert!(
+            runs.iter().all(|&(_, n, sec)| n == 2 && sec == 2.5),
+            "{runs:?}"
+        );
+        type Timing = (
+            i64,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+            i64,
+        );
+        let timings: Vec<Timing> = conn
+            .prepare(
+                "SELECT run_id, phase, engine, engine_version, aspects, ms
+                 FROM sb_analysis_phase_timing WHERE track_id = 't1' ORDER BY id",
+            )
+            .unwrap()
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        let run = |run_id: i64| {
+            [
+                (run_id, "checking".into(), None, None, None, 1),
+                (
+                    run_id,
+                    "analysing".into(),
+                    Some("oximedia".into()),
+                    Some("v1".into()),
+                    Some(r#"["bpm","key"]"#.into()),
+                    20,
+                ),
+            ]
+        };
+        assert_eq!(timings, [run(runs[0].0), run(runs[1].0)].concat());
 
         let results = analysis_results(&conn, &ids(&["t1", "gone"])).unwrap();
         assert_eq!(results.len(), 2, "re-running replaces results");
@@ -2049,7 +2229,7 @@ mod tests {
         assert_eq!(results[1].value, serde_json::json!("Am"));
         assert_eq!(
             count(&conn, "SELECT COUNT(*) FROM sb_analysis_history"),
-            2,
+            4,
             "history is appended"
         );
         assert_eq!(
@@ -2091,6 +2271,8 @@ mod tests {
                 confidence: Some(0.625),
             }],
             history: Vec::new(),
+            audio_sec: None,
+            timings: Vec::new(),
             now: 3,
         };
         assert!(finish_analysis(&mut conn, &finished).unwrap());
@@ -2147,11 +2329,23 @@ mod tests {
                 status: "done",
                 ..Default::default()
             }],
+            audio_sec: Some(1.0),
+            timings: vec![NewPhaseTiming {
+                phase: "checking",
+                engine: None,
+                engine_version: None,
+                aspects: None,
+                ms: 1,
+            }],
             now: 3,
         };
         assert!(!finish_analysis(&mut conn, &finished).unwrap());
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM sb_analysis_result"), 0);
         assert_eq!(count(&conn, "SELECT COUNT(*) FROM sb_analysis_history"), 0);
+        assert_eq!(
+            count(&conn, "SELECT COUNT(*) FROM sb_analysis_phase_timing"),
+            0
+        );
     }
 
     /// A queue of: t1 done (took 40 ms, before this batch), t2 failed and t3
