@@ -93,3 +93,7 @@ _Avoid_: Log, runs, stats
 **Phase Timing**:
 How long one Phase of one run took. A run has one for each Phase it completed: checking, decoding, saving, and for analysing one for each Engine and group of Aspects the Engine reports as it goes (or one covering all its Aspects, if it reports none). Kept with the run's Analysis History: Clear keeps it, and it is removed only when a Sync removes the Track. A killed run has none.
 _Avoid_: Duration, stat, metric
+
+**Stats tab**:
+The Processing tab's view of how fast each Engine is at each Aspect, worked out from Analysis History and its Phase Timings: per Engine version and Aspect group, per Phase, and per Aspect, fastest first. A group of more than one Aspect is shared, since its time covers them together. Runs from before Phase Timings count by their Engine and decoding times only.
+_Avoid_: Metrics, dashboard

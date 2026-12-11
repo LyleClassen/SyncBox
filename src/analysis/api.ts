@@ -226,3 +226,75 @@ export const setAnalysisSettings = (settings: AnalysisSettings) =>
 
 export const getAnalysisEngines = () =>
   invoke<EngineCatalog>("analysis_engines");
+
+// ── Stats (the Processing tab's Stats view) ─────────────────────────────────
+
+/** Only each Engine's current version, or every version listed separately. */
+export type StatsScope = "current" | "every";
+
+/** One Engine version's timings for one Aspect group. */
+export interface EngineGroupStats {
+  engine: string;
+  version: string;
+  /** Whether this is the registry's version of the Engine. */
+  isCurrent: boolean;
+  /** Empty for older history of an Engine no longer registered: all its Aspects. */
+  aspects: string[];
+  /** More than one Aspect, timed together. */
+  shared: boolean;
+  /** Made only from history saved before Phase Timings. */
+  fromHistoryOnly: boolean;
+  /** Done runs, which the timing figures cover. */
+  runs: number;
+  failures: number;
+  medianMs: number | null;
+  p95Ms: number | null;
+  meanMs: number | null;
+  /** Done runs with a known audio length. */
+  perMinuteRuns: number;
+  /** Median ms per minute of audio. */
+  medianMsPerMin: number | null;
+}
+
+export type StatsPhase = "checking" | "decoding" | "analysing" | "saving";
+
+/** One Phase's share of the time. */
+export interface PhaseStats {
+  phase: StatsPhase;
+  /** Runs with time in this Phase. */
+  runs: number;
+  totalMs: number;
+  /** 0–1 of every Phase's total. */
+  share: number;
+  /** Median time per run. */
+  medianMs: number | null;
+}
+
+/** One Engine group that timed an Aspect. */
+export interface AspectEntry {
+  engine: string;
+  version: string;
+  medianMsPerMin: number | null;
+  perMinuteRuns: number;
+  runs: number;
+  shared: boolean;
+  /** The group's other Aspects. */
+  sharedWith: string[];
+}
+
+export interface AspectStats {
+  aspect: string;
+  entries: AspectEntry[];
+}
+
+export interface AnalysisStats {
+  engines: EngineGroupStats[];
+  phases: PhaseStats[];
+  aspects: AspectStats[];
+  /** The runs the Phase breakdown covers. */
+  totalRuns: number;
+}
+
+/** How fast each Engine is at each Aspect, from Analysis History. */
+export const getAnalysisStats = (scope: StatsScope) =>
+  invoke<AnalysisStats>("analysis_stats", { scope });

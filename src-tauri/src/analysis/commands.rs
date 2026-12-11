@@ -9,6 +9,7 @@ use super::engine::engines;
 use super::events;
 use super::queue::{QueueAction, QueueError};
 use super::settings::{self, AnalysisSettings};
+use super::stats::{self, AnalysisStats, KnownEngine, StatsScope};
 use super::{AnalysisQueue, Aspect};
 use crate::library::Library;
 use crate::library::error::LocalDbError;
@@ -208,6 +209,31 @@ pub async fn analysis_snapshot(
             offset: range.offset,
             items,
         })
+    })
+    .await
+    .unwrap_or(Err(LocalDbError::Interrupted))
+}
+
+/// How fast each Engine is at each Aspect, for the Processing tab's Stats.
+#[tauri::command]
+pub async fn analysis_stats(
+    app: AppHandle,
+    scope: StatsScope,
+) -> Result<AnalysisStats, LocalDbError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let registry: Vec<KnownEngine> = engines()
+            .iter()
+            .map(|e| KnownEngine {
+                id: e.id(),
+                version: e.version(),
+                aspects: e.aspects(),
+            })
+            .collect();
+        Ok(stats::analysis_stats(
+            &app.state::<Library>().conn(),
+            scope,
+            &registry,
+        )?)
     })
     .await
     .unwrap_or(Err(LocalDbError::Interrupted))
