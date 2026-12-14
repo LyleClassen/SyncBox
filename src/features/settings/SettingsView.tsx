@@ -1,4 +1,4 @@
-// The Settings tab: which Engines run, which Analysis Aspects are computed,
+// The Settings tab: which Engines run, which Analysis Aspects each computes,
 // and the Parallelism of the Analysis Queue.
 import { Banner } from "@astryxdesign/core/Banner";
 import { Heading } from "@astryxdesign/core/Heading";
@@ -10,7 +10,8 @@ import type { AnalysisSettings, EngineCatalog } from "../../analysis/api";
 import {
   aspectAvailability,
   aspectLabel,
-  toggled,
+  withEngine,
+  withPair,
 } from "../../analysis/settingsView";
 
 interface Props {
@@ -69,7 +70,6 @@ function Form({
   blockedReason: string | null;
   onChange: (settings: AnalysisSettings) => void;
 }) {
-  const engineIds = catalog.engines.map((e) => e.id);
   return (
     <>
       {blockedReason && (
@@ -86,8 +86,8 @@ function Form({
           Engines
         </Heading>
         <Text type="supporting">
-          Each Queue Item runs every enabled Engine on a single decode, so their
-          results can be compared.
+          Each Queue Item runs every enabled Engine on a single decode. Turning
+          an Engine off turns off its Aspects; turning it back on restores them.
         </Text>
         {catalog.engines.map((e) => (
           <Switch
@@ -106,10 +106,7 @@ function Form({
             isDisabled={!!e.unavailableReason}
             disabledMessage={e.unavailableReason ?? undefined}
             onChange={(isOn) =>
-              onChange({
-                ...settings,
-                engines: toggled(settings.engines, e.id, isOn, engineIds),
-              })
+              onChange(withEngine(settings, catalog, e.id, isOn))
             }
           />
         ))}
@@ -119,29 +116,34 @@ function Form({
           Aspects
         </Heading>
         <Text type="supporting">
-          What to compute for each Track. Changes apply to Tracks queued from
-          now on.
+          What to compute for each Track, and with which Engines. Changes apply
+          to Tracks queued from now on; turning one off keeps its stored
+          results.
         </Text>
         {aspectAvailability(catalog, settings).map((a) => (
-          <Switch
-            key={a.aspect}
-            label={a.label}
-            description={a.reason ?? undefined}
-            value={a.isAvailable && settings.aspects.includes(a.aspect)}
-            isDisabled={!a.isAvailable}
-            disabledMessage={a.reason ?? undefined}
-            onChange={(isOn) =>
-              onChange({
-                ...settings,
-                aspects: toggled(
-                  settings.aspects,
-                  a.aspect,
-                  isOn,
-                  catalog.aspects,
-                ),
-              })
-            }
-          />
+          <div key={a.aspect} className="sb-settings-aspect">
+            <Text type="label">{a.label}</Text>
+            {a.reason && <Text type="supporting">{a.reason}</Text>}
+            {a.engines.length > 0 && (
+              <div className="sb-settings-pairs">
+                {a.engines.map((p) => (
+                  <Switch
+                    key={p.engine}
+                    label={p.engine}
+                    description={p.disabledReason ?? undefined}
+                    value={p.isOn}
+                    isDisabled={p.isDisabled}
+                    disabledMessage={p.disabledReason ?? undefined}
+                    onChange={(isOn) =>
+                      onChange(
+                        withPair(settings, catalog, p.engine, a.aspect, isOn),
+                      )
+                    }
+                  />
+                ))}
+              </div>
+            )}
+          </div>
         ))}
       </section>
       <section className="sb-settings-group" aria-labelledby="sb-parallelism">
