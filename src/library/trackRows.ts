@@ -27,6 +27,12 @@ export const ANALYSIS_COLUMNS = [
     header: "BPM · oximedia",
   },
   {
+    id: "essentiaBpm",
+    engine: "essentia",
+    aspect: "bpm",
+    header: "BPM · essentia",
+  },
+  {
     id: "oximediaKey",
     engine: "oximedia",
     aspect: "key",
