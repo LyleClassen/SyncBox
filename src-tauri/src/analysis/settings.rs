@@ -1,4 +1,4 @@
-//! Analysis Settings: which Engines run, which Analysis Aspects are
+//! Analysis Settings: which Engines run, which (Engine, Aspect) pairs are
 //! computed, and the Parallelism. Stored in `sb_settings`, which a Sync
 //! leaves alone, one key each.
 
@@ -6,11 +6,19 @@ use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 
 use super::Aspect;
-use super::engine::engines;
+use super::engine::{engine, engines};
 use crate::library::local_db::{read_setting, write_setting};
 
-pub const ENGINES_KEY: &str = "analysis.engines";
-pub const ASPECTS_KEY: &str = "analysis.aspects";
+/// The Engines turned on.
+pub const ENGINES_ON_KEY: &str = "analysis.engines_on";
+/// The (Engine, Aspect) pairs turned on.
+pub const PAIRS_KEY: &str = "analysis.pairs";
+/// Before per-Engine Aspects: the Engines turned on. Only read, to migrate,
+/// and left in place so an older SyncBox still finds it.
+pub const LEGACY_ENGINES_KEY: &str = "analysis.engines";
+/// Before per-Engine Aspects: the Aspects turned on for every Engine. Only
+/// read, to migrate.
+pub const LEGACY_ASPECTS_KEY: &str = "analysis.aspects";
 pub const PARALLELISM_KEY: &str = "analysis.parallelism";
 /// Whether the Analysis Queue is paused. Not a Setting the user picks, but
 /// kept here so a restart can come back paused.
@@ -24,31 +32,55 @@ pub fn cores() -> usize {
     std::thread::available_parallelism().map_or(1, |n| n.get())
 }
 
+/// One Aspect as computed by one Engine.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AspectPair {
+    pub engine: String,
+    pub aspect: Aspect,
+}
+
+impl AspectPair {
+    pub fn new(engine: &str, aspect: Aspect) -> Self {
+        Self {
+            engine: engine.into(),
+            aspect,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AnalysisSettings {
     /// Enabled Engine ids, in registry order.
     pub engines: Vec<String>,
-    /// Enabled Aspects, in [`Aspect::ALL`] order.
-    pub aspects: Vec<Aspect>,
+    /// Enabled (Engine, Aspect) pairs, in registry then [`Aspect::ALL`]
+    /// order. Kept whether or not their Engine is on, so turning an Engine
+    /// off and on again brings its pairs back. A pair is computed only when
+    /// its Engine is on too.
+    pub pairs: Vec<AspectPair>,
     /// How many Queue Items may run at once: 1 up to the cores.
     pub parallelism: usize,
 }
 
 impl AnalysisSettings {
-    /// Every Engine and every Aspect, with the default Parallelism.
+    /// Every Engine with every Aspect it supports, and the default
+    /// Parallelism.
     pub fn defaults(cores: usize) -> Self {
         Self {
             engines: engines().iter().map(|e| e.id().into()).collect(),
-            aspects: Aspect::ALL.to_vec(),
+            pairs: engines()
+                .iter()
+                .flat_map(|e| e.aspects().iter().map(|a| AspectPair::new(e.id(), *a)))
+                .collect(),
             parallelism: DEFAULT_PARALLELISM,
         }
         .normalised(cores)
     }
 
-    /// Drops Engines that aren't registered and duplicates, puts Engines and
-    /// Aspects in their canonical order, and clamps Parallelism to 1 up to
-    /// `cores`.
+    /// Drops Engines that aren't registered, pairs an Engine doesn't
+    /// support, and duplicates; puts Engines and pairs in their canonical
+    /// order; and clamps Parallelism to 1 up to `cores`. A pair whose Engine
+    /// is off is kept.
     pub fn normalised(self, cores: usize) -> Self {
         Self {
             engines: engines()
@@ -57,15 +89,25 @@ impl AnalysisSettings {
                 .filter(|id| self.engines.iter().any(|e| e == id))
                 .map(Into::into)
                 .collect(),
-            aspects: Aspect::ALL
-                .into_iter()
-                .filter(|a| self.aspects.contains(a))
+            pairs: engines()
+                .iter()
+                .flat_map(|e| {
+                    Aspect::ALL
+                        .into_iter()
+                        .filter(|a| e.aspects().contains(a))
+                        .map(|a| AspectPair::new(e.id(), a))
+                })
+                .filter(|p| self.pairs.contains(p))
                 .collect(),
             parallelism: self.parallelism.clamp(1, cores.max(1)),
         }
     }
 
-    /// The stored Settings. A key never set, or unreadable, gets its default.
+    /// The stored Settings. A key never set, or unreadable, gets its
+    /// default. Settings stored before per-Engine Aspects (neither new key
+    /// set) are migrated: every Aspect that was on is on for every Engine
+    /// that was on and supports it. The migration isn't written back; the
+    /// next change stores it.
     pub fn read(conn: &Connection, cores: usize) -> rusqlite::Result<Self> {
         let defaults = Self::defaults(cores);
         let json = |key| -> rusqlite::Result<Option<serde_json::Value>> {
@@ -73,19 +115,50 @@ impl AnalysisSettings {
         };
         let strings =
             |v: serde_json::Value| -> Option<Vec<String>> { serde_json::from_value(v).ok() };
+        let parallelism = json(PARALLELISM_KEY)?
+            .and_then(|v| v.as_u64())
+            .map_or(defaults.parallelism, |n| n as usize);
+
+        let migrated = read_setting(conn, ENGINES_ON_KEY)?.is_some()
+            || read_setting(conn, PAIRS_KEY)?.is_some();
+        if migrated {
+            return Ok(Self {
+                engines: json(ENGINES_ON_KEY)?
+                    .and_then(strings)
+                    .unwrap_or(defaults.engines),
+                // A pair this SyncBox can't read (an Aspect stored by a newer
+                // one, say) is left out, rather than losing the whole list.
+                pairs: json(PAIRS_KEY)?
+                    .and_then(|v| serde_json::from_value::<Vec<serde_json::Value>>(v).ok())
+                    .map(|v| v.iter().filter_map(lenient_pair).collect())
+                    .unwrap_or(defaults.pairs),
+                parallelism,
+            }
+            .normalised(cores));
+        }
+
+        let old_engines = json(LEGACY_ENGINES_KEY)?
+            .and_then(strings)
+            .unwrap_or(defaults.engines);
+        // An Aspect this SyncBox doesn't know is left out.
+        let old_aspects: Vec<Aspect> = json(LEGACY_ASPECTS_KEY)?
+            .and_then(strings)
+            .map(|v| v.iter().filter_map(|a| Aspect::parse(a)).collect())
+            .unwrap_or_else(|| Aspect::ALL.to_vec());
+        let pairs = engines()
+            .iter()
+            .filter(|e| old_engines.iter().any(|id| id == e.id()))
+            .flat_map(|e| {
+                old_aspects
+                    .iter()
+                    .filter(|a| e.aspects().contains(a))
+                    .map(|a| AspectPair::new(e.id(), *a))
+            })
+            .collect();
         Ok(Self {
-            engines: json(ENGINES_KEY)?
-                .and_then(strings)
-                .unwrap_or(defaults.engines),
-            // An Aspect this SyncBox doesn't know (stored by a newer one) is
-            // left out, rather than losing the whole list.
-            aspects: json(ASPECTS_KEY)?
-                .and_then(strings)
-                .map(|v| v.iter().filter_map(|a| Aspect::parse(a)).collect())
-                .unwrap_or(defaults.aspects),
-            parallelism: json(PARALLELISM_KEY)?
-                .and_then(|v| v.as_u64())
-                .map_or(defaults.parallelism, |n| n as usize),
+            engines: old_engines,
+            pairs,
+            parallelism,
         }
         .normalised(cores))
     }
@@ -93,10 +166,21 @@ impl AnalysisSettings {
     /// Stores every key, in one transaction.
     pub fn write(&self, conn: &Connection) -> rusqlite::Result<()> {
         let tx = conn.unchecked_transaction()?;
-        write_setting(&tx, ENGINES_KEY, &to_json(&self.engines))?;
-        write_setting(&tx, ASPECTS_KEY, &to_json(&self.aspects))?;
+        write_setting(&tx, ENGINES_ON_KEY, &to_json(&self.engines))?;
+        write_setting(&tx, PAIRS_KEY, &to_json(&self.pairs))?;
         write_setting(&tx, PARALLELISM_KEY, &to_json(&self.parallelism))?;
         tx.commit()
+    }
+
+    /// Whether this Engine is turned on.
+    pub fn engine_on(&self, id: &str) -> bool {
+        self.engines.iter().any(|e| e == id)
+    }
+
+    /// The pairs whose Engine is on: what Analyse computes, where the
+    /// Engine is available.
+    pub fn active_pairs(&self) -> impl Iterator<Item = &AspectPair> {
+        self.pairs.iter().filter(|p| self.engine_on(&p.engine))
     }
 
     /// Why Analyse can't run with these Settings, or `None` if it can.
@@ -104,19 +188,26 @@ impl AnalysisSettings {
         if self.engines.is_empty() {
             return Some("No Engine is turned on in Settings.");
         }
-        if self.aspects.is_empty() {
+        if self.active_pairs().next().is_none() {
             return Some("No Aspect is turned on in Settings.");
         }
-        let supported = engines()
-            .iter()
-            .filter(|e| self.engines.iter().any(|id| id == e.id()))
-            .filter(|e| e.unavailable().is_none())
-            .any(|e| self.aspects.iter().any(|a| e.aspects().contains(a)));
+        let supported = self.active_pairs().any(|p| {
+            engine(&p.engine)
+                .is_some_and(|e| e.unavailable().is_none() && e.aspects().contains(&p.aspect))
+        });
         if !supported {
             return Some("No enabled Engine supports the Aspects turned on in Settings.");
         }
         None
     }
+}
+
+/// A stored pair, or `None` if this SyncBox can't read it.
+fn lenient_pair(v: &serde_json::Value) -> Option<AspectPair> {
+    Some(AspectPair {
+        engine: v.get("engine")?.as_str()?.to_owned(),
+        aspect: Aspect::parse(v.get("aspect")?.as_str()?)?,
+    })
 }
 
 /// The stored Parallelism, or the default if it can't be read.
@@ -146,21 +237,40 @@ fn to_json(v: &impl Serialize) -> String {
 mod tests {
     use super::*;
     use crate::library::local_db::test_support::synced_db;
+    use Aspect::*;
 
-    fn settings(engines: &[&str], aspects: &[Aspect], parallelism: usize) -> AnalysisSettings {
+    fn settings(
+        engines: &[&str],
+        pairs: &[(&str, Aspect)],
+        parallelism: usize,
+    ) -> AnalysisSettings {
         AnalysisSettings {
             engines: engines.iter().map(|s| (*s).to_owned()).collect(),
-            aspects: aspects.to_vec(),
+            pairs: pairs.iter().map(|(e, a)| AspectPair::new(e, *a)).collect(),
             parallelism,
         }
     }
 
+    const ALL_ENGINES: [&str; 3] = ["oximedia", "syncbox", "essentia"];
+
+    /// Every pair the registry supports, in canonical order.
+    const ALL_PAIRS: [(&str, Aspect); 8] = [
+        ("oximedia", Bpm),
+        ("oximedia", Key),
+        ("oximedia", Energy),
+        ("oximedia", Loudness),
+        ("oximedia", Dynamics),
+        ("oximedia", Genre),
+        ("syncbox", Bitrate),
+        ("essentia", Genre),
+    ];
+
     #[test]
-    fn defaults_to_everything_and_parallelism_two() {
+    fn defaults_to_every_engine_with_every_supported_pair() {
         let conn = synced_db(&[]);
         assert_eq!(
             AnalysisSettings::read(&conn, 8).unwrap(),
-            settings(&["oximedia", "syncbox", "essentia"], &Aspect::ALL, 2)
+            settings(&ALL_ENGINES, &ALL_PAIRS, 2)
         );
         // Never more than the cores.
         assert_eq!(AnalysisSettings::read(&conn, 1).unwrap().parallelism, 1);
@@ -169,23 +279,63 @@ mod tests {
     #[test]
     fn round_trips_through_the_local_db() {
         let conn = synced_db(&[]);
-        let s = settings(&[], &[Aspect::Key], 5);
+        let s = settings(&["essentia"], &[("oximedia", Key), ("essentia", Genre)], 5);
         s.write(&conn).unwrap();
         assert_eq!(AnalysisSettings::read(&conn, 8).unwrap(), s);
         // The Parallelism is clamped to this machine's cores when read.
         assert_eq!(AnalysisSettings::read(&conn, 4).unwrap().parallelism, 4);
+        // Nothing on at all round-trips too, rather than falling back.
+        let none = settings(&[], &[], 1);
+        none.write(&conn).unwrap();
+        assert_eq!(AnalysisSettings::read(&conn, 8).unwrap(), none);
     }
 
     #[test]
-    fn normalising_drops_unknown_engines_and_clamps_parallelism() {
+    fn stores_pairs_as_engine_and_aspect() {
+        let conn = synced_db(&[]);
+        settings(&["oximedia"], &[("oximedia", Genre)], 1)
+            .write(&conn)
+            .unwrap();
+        assert_eq!(
+            read_setting(&conn, PAIRS_KEY).unwrap().as_deref(),
+            Some(r#"[{"engine":"oximedia","aspect":"genre"}]"#)
+        );
+    }
+
+    #[test]
+    fn an_engine_turned_off_keeps_its_pairs() {
+        let conn = synced_db(&[]);
+        let s = settings(&["syncbox"], &[("oximedia", Bpm), ("syncbox", Bitrate)], 2);
+        s.write(&conn).unwrap();
+        let read = AnalysisSettings::read(&conn, 8).unwrap();
+        assert_eq!(read.pairs, s.pairs);
+        assert_eq!(
+            read.active_pairs().collect::<Vec<_>>(),
+            [&AspectPair::new("syncbox", Bitrate)]
+        );
+    }
+
+    #[test]
+    fn normalising_drops_unknown_and_unsupported_and_orders_pairs() {
         let s = settings(
-            &["nope", "oximedia", "oximedia"],
-            &[Aspect::Key, Aspect::Bpm],
+            &["essentia", "nope", "oximedia", "oximedia"],
+            &[
+                ("essentia", Genre),
+                ("oximedia", Genre),
+                ("nope", Bpm),
+                ("oximedia", Bitrate),
+                ("oximedia", Bpm),
+                ("oximedia", Genre),
+            ],
             0,
         );
         assert_eq!(
             s.normalised(4),
-            settings(&["oximedia"], &[Aspect::Bpm, Aspect::Key], 1)
+            settings(
+                &["oximedia", "essentia"],
+                &[("oximedia", Bpm), ("oximedia", Genre), ("essentia", Genre)],
+                1
+            )
         );
         assert_eq!(settings(&[], &[], 99).normalised(6).parallelism, 6);
     }
@@ -193,38 +343,114 @@ mod tests {
     #[test]
     fn unreadable_or_unknown_values_fall_back() {
         let conn = synced_db(&[]);
-        write_setting(&conn, ENGINES_KEY, "not json").unwrap();
-        write_setting(&conn, ASPECTS_KEY, r#"["key", "valence"]"#).unwrap();
+        write_setting(&conn, ENGINES_ON_KEY, "not json").unwrap();
+        write_setting(
+            &conn,
+            PAIRS_KEY,
+            r#"[{"engine":"oximedia","aspect":"key"},
+                {"engine":"oximedia","aspect":"valence"},
+                {"engine":"nope","aspect":"bpm"},
+                {"aspect":"bpm"},
+                "junk"]"#,
+        )
+        .unwrap();
         write_setting(&conn, PARALLELISM_KEY, r#""three""#).unwrap();
         assert_eq!(
             AnalysisSettings::read(&conn, 8).unwrap(),
-            settings(&["oximedia", "syncbox", "essentia"], &[Aspect::Key], 2)
+            settings(&ALL_ENGINES, &[("oximedia", Key)], 2)
+        );
+        // Unreadable pairs fall back to every pair.
+        write_setting(&conn, PAIRS_KEY, "{}").unwrap();
+        assert_eq!(AnalysisSettings::read(&conn, 8).unwrap().pairs.len(), 8);
+    }
+
+    #[test]
+    fn migrates_old_settings_with_every_previously_on_combination() {
+        let conn = synced_db(&[]);
+        write_setting(&conn, LEGACY_ENGINES_KEY, r#"["oximedia","essentia"]"#).unwrap();
+        write_setting(&conn, LEGACY_ASPECTS_KEY, r#"["genre","bpm","bitrate"]"#).unwrap();
+        write_setting(&conn, PARALLELISM_KEY, "3").unwrap();
+        // syncbox was off, so it gets no bitrate pair.
+        let migrated = settings(
+            &["oximedia", "essentia"],
+            &[("oximedia", Bpm), ("oximedia", Genre), ("essentia", Genre)],
+            3,
+        );
+        assert_eq!(AnalysisSettings::read(&conn, 8).unwrap(), migrated);
+        // Reading doesn't write the migration back; storing a change does.
+        assert_eq!(read_setting(&conn, PAIRS_KEY).unwrap(), None);
+        migrated.write(&conn).unwrap();
+        assert_eq!(AnalysisSettings::read(&conn, 8).unwrap(), migrated);
+    }
+
+    #[test]
+    fn migrating_drops_unknown_engines_and_aspects() {
+        let conn = synced_db(&[]);
+        write_setting(&conn, LEGACY_ENGINES_KEY, r#"["nope","syncbox"]"#).unwrap();
+        write_setting(&conn, LEGACY_ASPECTS_KEY, r#"["valence","bitrate","key"]"#).unwrap();
+        assert_eq!(
+            AnalysisSettings::read(&conn, 8).unwrap(),
+            settings(&["syncbox"], &[("syncbox", Bitrate)], 2)
+        );
+        // Only the old Aspects stored: every Engine was on.
+        let conn = synced_db(&[]);
+        write_setting(&conn, LEGACY_ASPECTS_KEY, r#"["genre"]"#).unwrap();
+        assert_eq!(
+            AnalysisSettings::read(&conn, 8).unwrap(),
+            settings(&ALL_ENGINES, &[("oximedia", Genre), ("essentia", Genre)], 2)
+        );
+    }
+
+    #[test]
+    fn the_old_keys_are_ignored_once_a_new_one_is_stored() {
+        let conn = synced_db(&[]);
+        write_setting(&conn, LEGACY_ENGINES_KEY, r#"["syncbox"]"#).unwrap();
+        write_setting(&conn, LEGACY_ASPECTS_KEY, r#"["bitrate"]"#).unwrap();
+        write_setting(
+            &conn,
+            PAIRS_KEY,
+            r#"[{"engine":"oximedia","aspect":"bpm"}]"#,
+        )
+        .unwrap();
+        // The Engines key is missing, so it falls back to its default.
+        assert_eq!(
+            AnalysisSettings::read(&conn, 8).unwrap(),
+            settings(&ALL_ENGINES, &[("oximedia", Bpm)], 2)
         );
     }
 
     #[test]
     fn says_why_there_is_nothing_to_analyse() {
         assert_eq!(
-            settings(&["oximedia"], &[Aspect::Bpm], 1).nothing_to_analyse(),
+            settings(&["oximedia"], &[("oximedia", Bpm)], 1).nothing_to_analyse(),
             None
         );
         assert_eq!(
-            settings(&[], &[Aspect::Bpm], 1).nothing_to_analyse(),
+            settings(&[], &[("oximedia", Bpm)], 1).nothing_to_analyse(),
             Some("No Engine is turned on in Settings.")
         );
         assert_eq!(
             settings(&["oximedia"], &[], 1).nothing_to_analyse(),
             Some("No Aspect is turned on in Settings.")
         );
-        // No Engine computes danceability; bitrate is only syncbox's.
+        // Pairs only for an Engine that is off.
+        assert_eq!(
+            settings(&["oximedia"], &[("syncbox", Bitrate)], 1).nothing_to_analyse(),
+            Some("No Aspect is turned on in Settings.")
+        );
         let unsupported = Some("No enabled Engine supports the Aspects turned on in Settings.");
+        // Not normalised: oximedia doesn't compute bitrate.
         assert_eq!(
-            settings(&["oximedia", "syncbox"], &[Aspect::Danceability], 1).nothing_to_analyse(),
+            settings(&["oximedia"], &[("oximedia", Bitrate)], 1).nothing_to_analyse(),
             unsupported
         );
-        assert_eq!(
-            settings(&["oximedia"], &[Aspect::Bitrate], 1).nothing_to_analyse(),
+        // An unavailable Engine computes nothing.
+        let essentia_only = settings(&["essentia"], &[("essentia", Genre)], 1);
+        let expected = if engine("essentia").unwrap().unavailable().is_some() {
             unsupported
-        );
+        } else {
+            None
+        };
+        assert_eq!(essentia_only.nothing_to_analyse(), expected);
     }
 }
