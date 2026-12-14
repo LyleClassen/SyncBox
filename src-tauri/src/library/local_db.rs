@@ -2371,6 +2371,97 @@ mod tests {
     }
 
     #[test]
+    fn essentia_energy_sits_next_to_oximedia_energy() {
+        let mut conn = db();
+        sync(&mut conn, &snapshot(&["t1"]));
+        let energy = |engine: &str, version: &str, value: f64| NewResult {
+            engine: engine.into(),
+            engine_version: version.into(),
+            aspect: "energy",
+            value: rusqlite::types::Value::Real(value),
+            confidence: None,
+        };
+        let finish = |conn: &mut Connection, now: i64, results: Vec<NewResult>| {
+            enqueue_analysis(conn, &ids(&["t1"]), &all_engines(), false, now).unwrap();
+            let item = claim_next_analysis(conn, now).unwrap().unwrap();
+            let finished = FinishedItem {
+                item_id: item.item_id,
+                track_id: "t1".into(),
+                status: "done",
+                error: None,
+                results,
+                history: Vec::new(),
+                audio_sec: None,
+                timings: Vec::new(),
+                now,
+            };
+            assert!(finish_analysis(conn, &finished).unwrap());
+        };
+        finish(
+            &mut conn,
+            1,
+            vec![
+                energy("oximedia", "0.2.1+sb1", 0.7),
+                energy("essentia", "discogs-effnet-bsdynamic-1+3", 0.4),
+            ],
+        );
+        let rows = |conn: &Connection| -> Vec<(String, String, f64, String)> {
+            conn.prepare(
+                "SELECT engine, aspect, value, engine_version FROM sb_analysis_result
+                 WHERE track_id = 't1' ORDER BY engine",
+            )
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+        };
+        let expected = |essentia: f64| {
+            vec![
+                (
+                    "essentia".to_string(),
+                    "energy".to_string(),
+                    essentia,
+                    "discogs-effnet-bsdynamic-1+3".to_string(),
+                ),
+                (
+                    "oximedia".to_string(),
+                    "energy".to_string(),
+                    0.7,
+                    "0.2.1+sb1".to_string(),
+                ),
+            ]
+        };
+        assert_eq!(rows(&conn), expected(0.4));
+
+        // A later essentia-only run replaces only essentia's energy.
+        conn.execute(
+            "UPDATE sb_analysis_queue SET status = 'done' WHERE track_id = 't1'",
+            [],
+        )
+        .unwrap();
+        finish(
+            &mut conn,
+            2,
+            vec![energy("essentia", "discogs-effnet-bsdynamic-1+3", 0.5)],
+        );
+        assert_eq!(rows(&conn), expected(0.5));
+
+        let results = analysis_results(&conn, &ids(&["t1"])).unwrap();
+        let read: Vec<_> = results
+            .iter()
+            .map(|r| (r.engine.as_str(), r.aspect.as_str(), r.value.clone()))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                ("essentia", "energy", serde_json::json!(0.5)),
+                ("oximedia", "energy", serde_json::json!(0.7)),
+            ]
+        );
+    }
+
+    #[test]
     fn a_legacy_plain_text_genre_reads_back_as_one_label() {
         let mut conn = db();
         sync(&mut conn, &snapshot(&["t1"]));

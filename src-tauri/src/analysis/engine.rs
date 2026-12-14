@@ -109,8 +109,9 @@ mod tests {
         assert_eq!(s.aspects(), &[Aspect::Bitrate]);
         assert!(!s.needs_pcm(&[Aspect::Bitrate]));
         let g = engine("essentia").expect("essentia is registered");
-        assert_eq!(g.aspects(), &[Aspect::Genre]);
-        assert_eq!(g.version(), "discogs-effnet-bsdynamic-1+2");
+        assert_eq!(g.aspects(), &[Aspect::Energy, Aspect::Genre]);
+        assert_eq!(g.version(), "discogs-effnet-bsdynamic-1+3");
+        assert!(g.needs_pcm(&[Aspect::Energy]));
         assert!(g.needs_pcm(&[Aspect::Genre]));
         assert!(g.licence().is_some_and(|l| l.contains("CC BY-NC-SA 4.0")));
         assert!(engine("nope").is_none());

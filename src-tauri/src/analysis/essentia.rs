@@ -3,6 +3,10 @@
 //! `TensorflowInputMusiCNN` mel front-end, reimplemented in Rust
 //! ([`super::mel`]). No Essentia code runs; the name is the model family's.
 //!
+//! It also computes energy (0–1) with its own code ([`energy`]), which needs
+//! no model and shares nothing with the `oximedia` Engine's energy. The
+//! Engine is still unavailable as a whole when the model is missing.
+//!
 //! Everything runs on the calling thread: rubato and realfft start no
 //! threads, tract is built without `multithread-mm`, and nothing here uses
 //! rayon. So inference uses one thread, as the Analysis Worker expects
@@ -13,7 +17,7 @@ use std::time::{Duration, Instant};
 
 use super::effnet::{self, CLASS_COUNT, EffnetModel, MEL_BANDS, PATCH_FRAMES};
 use super::engine::{AspectResult, Engine, EngineError, Input};
-use super::{Aspect, mel};
+use super::{Aspect, AspectValue, mel};
 
 pub struct Essentia;
 
@@ -21,9 +25,20 @@ pub static ESSENTIA: Essentia = Essentia;
 
 /// The model, then the Engine's own version. Bump the second part whenever
 /// the front-end or the ranking changes what is computed.
-const VERSION: &str = "discogs-effnet-bsdynamic-1+2";
+const VERSION: &str = "discogs-effnet-bsdynamic-1+3";
 
-const ASPECTS: [Aspect; 1] = [Aspect::Genre];
+const ASPECTS: [Aspect; 2] = [Aspect::Energy, Aspect::Genre];
+
+/// Length of one energy frame, in seconds. Frames overlap by half.
+const ENERGY_FRAME_SEC: f64 = 0.05;
+
+/// Frames quieter than this many dBFS are silence and left out of energy,
+/// so leading and trailing silence and breakdowns don't drag it down.
+const ENERGY_GATE_DB: f64 = -70.0;
+
+/// A mean frame level at or below minus this many dBFS is energy 0; 0 dBFS
+/// is 1.
+const ENERGY_RANGE_DB: f64 = 60.0;
 
 /// Patches per model run, so a long mix never holds every patch's
 /// intermediate tensors at once.
@@ -56,22 +71,76 @@ impl Engine for Essentia {
         aspects: &[Aspect],
         step: &mut dyn FnMut(&[Aspect]),
     ) -> Result<Vec<AspectResult>, EngineError> {
-        if !aspects.contains(&Aspect::Genre) {
-            return Ok(Vec::new());
+        let mut out = Vec::new();
+        if aspects.contains(&Aspect::Energy) {
+            step(&[Aspect::Energy]);
+            out.push(AspectResult {
+                aspect: Aspect::Energy,
+                value: AspectValue::Number(energy(input.pcm, input.sample_rate)?),
+                confidence: None,
+            });
         }
-        step(&[Aspect::Genre]);
-        let dir = input
-            .model_dir
-            .map_or_else(effnet::model_dir, Path::to_path_buf);
-        let (styles, _) = top_styles(input.pcm, input.sample_rate, &dir)?;
-        let (value, top) = super::ranked(styles)
-            .ok_or_else(|| EngineError::Failed("The model gave no style activations.".into()))?;
-        Ok(vec![AspectResult {
-            aspect: Aspect::Genre,
-            value,
-            confidence: Some(top),
-        }])
+        if aspects.contains(&Aspect::Genre) {
+            step(&[Aspect::Genre]);
+            // Only genre touches the model.
+            let dir = input
+                .model_dir
+                .map_or_else(effnet::model_dir, Path::to_path_buf);
+            let (styles, _) = top_styles(input.pcm, input.sample_rate, &dir)?;
+            let (value, top) = super::ranked(styles).ok_or_else(|| {
+                EngineError::Failed("The model gave no style activations.".into())
+            })?;
+            out.push(AspectResult {
+                aspect: Aspect::Genre,
+                value,
+                confidence: Some(top),
+            });
+        }
+        Ok(out)
     }
+}
+
+/// dBFS of an amplitude, floored at -120.
+fn to_db(amplitude: f64) -> f64 {
+    if amplitude <= 1e-6 {
+        -120.0
+    } else {
+        (20.0 * amplitude.log10()).max(-120.0)
+    }
+}
+
+/// 0–1, louder is higher: the mean level in dBFS of the Track's non-silent
+/// frames (RMS over [`ENERGY_FRAME_SEC`], half overlapping, gated at
+/// [`ENERGY_GATE_DB`]), mapped from -[`ENERGY_RANGE_DB`]..0 to 0..1.
+/// Digital silence is 0. `pcm` is mono at `rate`; no model is used.
+pub fn energy(pcm: &[f32], rate: u32) -> Result<f64, EngineError> {
+    let frame = (f64::from(rate) * ENERGY_FRAME_SEC) as usize;
+    if pcm.is_empty() || rate == 0 || frame == 0 || pcm.len() < frame {
+        return Err(EngineError::TooShort(
+            "Needs at least 50 milliseconds of audio.".into(),
+        ));
+    }
+    let hop = (frame / 2).max(1);
+    let (mut sum, mut count) = (0.0f64, 0usize);
+    let mut start = 0;
+    while start + frame <= pcm.len() {
+        let power = pcm[start..start + frame]
+            .iter()
+            .map(|&x| f64::from(x) * f64::from(x))
+            .sum::<f64>()
+            / frame as f64;
+        let db = to_db(power.sqrt());
+        if db >= ENERGY_GATE_DB {
+            sum += db;
+            count += 1;
+        }
+        start += hop;
+    }
+    if count == 0 {
+        return Ok(0.0);
+    }
+    let mean = sum / count as f64;
+    Ok(((mean + ENERGY_RANGE_DB) / ENERGY_RANGE_DB).clamp(0.0, 1.0))
 }
 
 /// How long each stage of [`top_styles`] took.
@@ -152,8 +221,8 @@ mod tests {
     use std::f32::consts::TAU;
 
     use super::*;
+    use crate::analysis::MAX_RANKED;
     use crate::analysis::effnet::model_or_skip;
-    use crate::analysis::{AspectValue, MAX_RANKED};
 
     /// Noise plus a 220 Hz tone, `seconds` long at `rate`.
     fn audio(rate: u32, seconds: f32) -> Vec<f32> {
@@ -214,6 +283,80 @@ mod tests {
             assert!(r.is_empty());
             assert_eq!(steps, 0);
         }
+    }
+
+    #[test]
+    fn energy_alone_needs_no_model() {
+        let pcm = audio(44_100, 2.0);
+        let mut steps = Vec::new();
+        let r = ESSENTIA
+            .analyse(
+                input(&pcm, 44_100, Some(Path::new("Z:/no/model/here"))),
+                &[Aspect::Energy],
+                &mut |s| steps.push(s.to_vec()),
+            )
+            .unwrap();
+        assert_eq!(steps, [vec![Aspect::Energy]]);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].aspect, Aspect::Energy);
+        assert!(
+            matches!(r[0].value, AspectValue::Number(_)),
+            "{:?}",
+            r[0].value
+        );
+        assert_eq!(r[0].confidence, None);
+    }
+
+    #[test]
+    fn energy_is_0_to_1_and_louder_is_higher() {
+        let rate = 44_100;
+        let sine = |amp: f32| -> Vec<f32> {
+            (0..rate as usize)
+                .map(|i| amp * (TAU * 440.0 * i as f32 / rate as f32).sin())
+                .collect()
+        };
+        let quiet = energy(&sine(0.05), rate).unwrap();
+        let loud = energy(&sine(0.8), rate).unwrap();
+        assert!((0.0..=1.0).contains(&quiet), "quiet {quiet}");
+        assert!((0.0..=1.0).contains(&loud), "loud {loud}");
+        assert!(loud > quiet, "loud {loud} quiet {quiet}");
+        let mix = energy(&audio(rate, 1.0), rate).unwrap();
+        assert!((0.0..=1.0).contains(&mix), "mix {mix}");
+        assert_eq!(energy(&vec![0.0; rate as usize], rate).unwrap(), 0.0);
+    }
+
+    #[test]
+    fn too_short_or_empty_audio_fails_energy() {
+        let nowhere = Path::new("Z:/no/model/here");
+        for pcm in [Vec::new(), vec![0.5f32; 10]] {
+            let err = ESSENTIA
+                .analyse(
+                    input(&pcm, 44_100, Some(nowhere)),
+                    &[Aspect::Energy],
+                    &mut |_| {},
+                )
+                .unwrap_err();
+            assert!(matches!(err, EngineError::TooShort(_)), "{err:?}");
+        }
+        let err = energy(&audio(44_100, 1.0), 0).unwrap_err();
+        assert!(matches!(err, EngineError::TooShort(_)), "{err:?}");
+    }
+
+    #[test]
+    fn energy_and_genre_run_as_two_steps() {
+        let Some(dir) = model_or_skip() else { return };
+        let pcm = audio(44_100, 4.0);
+        let mut steps = Vec::new();
+        let results = ESSENTIA
+            .analyse(
+                input(&pcm, 44_100, Some(&dir)),
+                &[Aspect::Bpm, Aspect::Energy, Aspect::Genre],
+                &mut |s| steps.push(s.to_vec()),
+            )
+            .unwrap();
+        assert_eq!(steps, [vec![Aspect::Energy], vec![Aspect::Genre]]);
+        let aspects: Vec<_> = results.iter().map(|r| r.aspect).collect();
+        assert_eq!(aspects, [Aspect::Energy, Aspect::Genre]);
     }
 
     #[test]

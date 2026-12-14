@@ -45,6 +45,12 @@ export const ANALYSIS_COLUMNS = [
     header: "Energy · oximedia",
   },
   {
+    id: "essentiaEnergy",
+    engine: "essentia",
+    aspect: "energy",
+    header: "Energy · essentia",
+  },
+  {
     id: "oximediaLoudness",
     engine: "oximedia",
     aspect: "loudness",
