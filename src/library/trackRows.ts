@@ -39,6 +39,12 @@ export const ANALYSIS_COLUMNS = [
     header: "Key · oximedia",
   },
   {
+    id: "essentiaKey",
+    engine: "essentia",
+    aspect: "key",
+    header: "Key · essentia",
+  },
+  {
     id: "syncboxBitrate",
     engine: "syncbox",
     aspect: "bitrate",
