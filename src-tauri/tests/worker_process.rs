@@ -9,7 +9,7 @@ use std::time::Duration;
 use syncbox_lib::analysis::effnet::{model_dir, model_missing};
 use syncbox_lib::analysis::queue::WorkerSpawner;
 use syncbox_lib::analysis::subprocess::{FAULT_ENV, ProcessSpawner};
-use syncbox_lib::analysis::worker::{Job, Outcome};
+use syncbox_lib::analysis::worker::{EngineAspects, Job, Outcome};
 use syncbox_lib::analysis::{Aspect, Phase};
 
 const TIMEOUT: Duration = Duration::from_secs(60);
@@ -56,13 +56,19 @@ fn spawner() -> ProcessSpawner {
     ProcessSpawner::new(env!("CARGO_BIN_EXE_syncbox"))
 }
 
+fn plan(engine: &str, aspects: &[Aspect]) -> EngineAspects {
+    EngineAspects {
+        engine: engine.into(),
+        aspects: aspects.to_vec(),
+    }
+}
+
 fn job(item_id: i64, path: PathBuf) -> Job {
     Job {
         item_id,
         track_id: format!("t{item_id}"),
         path,
-        engines: vec!["oximedia".into()],
-        aspects: Aspect::ALL.to_vec(),
+        engines: vec![plan("oximedia", &Aspect::ALL)],
         model_dir: None,
     }
 }
@@ -136,8 +142,7 @@ fn a_worker_analyses_a_file_and_exits() {
 #[test]
 fn a_job_that_needs_no_audio_has_no_audio_length() {
     let job = Job {
-        engines: vec!["syncbox".into()],
-        aspects: vec![Aspect::Bitrate],
+        engines: vec![plan("syncbox", &[Aspect::Bitrate])],
         ..job(3, tone_wav("bitrate.wav"))
     };
     let (_, rx) = start(&spawner(), job);
@@ -232,8 +237,7 @@ fn kill_terminates_a_running_essentia_item() {
     }
     let spawner = spawner();
     let job = Job {
-        engines: vec!["essentia".into()],
-        aspects: vec![Aspect::Genre],
+        engines: vec![plan("essentia", &[Aspect::Genre])],
         model_dir: Some(dir),
         ..job(9, long_tone_wav("essentia-kill.wav", 60))
     };

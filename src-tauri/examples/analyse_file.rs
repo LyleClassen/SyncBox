@@ -12,12 +12,11 @@ use std::path::PathBuf;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-use syncbox_lib::analysis::Aspect;
 use syncbox_lib::analysis::effnet::model_dir;
 use syncbox_lib::analysis::engine::engines;
 use syncbox_lib::analysis::queue::WorkerSpawner;
 use syncbox_lib::analysis::subprocess::ProcessSpawner;
-use syncbox_lib::analysis::worker::Job;
+use syncbox_lib::analysis::worker::{EngineAspects, Job};
 
 fn main() {
     let mut args = std::env::args().skip(1).peekable();
@@ -54,8 +53,13 @@ fn main() {
             item_id,
             track_id: String::new(),
             path,
-            engines: engines().iter().map(|e| e.id().into()).collect(),
-            aspects: Aspect::ALL.to_vec(),
+            engines: engines()
+                .iter()
+                .map(|e| EngineAspects {
+                    engine: e.id().into(),
+                    aspects: e.aspects().to_vec(),
+                })
+                .collect(),
             model_dir: Some(model_dir()),
         };
         let start = Instant::now();
