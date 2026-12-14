@@ -206,10 +206,12 @@ describe("More Aspects", () => {
         { label: "Electronic---Liquid Funk", confidence: 0.48 },
         { label: "Electronic---Drum n Bass", confidence: 0.31 },
       ],
+      "essentia:energy": 0.3,
     },
     b: {
       "syncbox:bitrate": 128,
       "oximedia:energy": 0,
+      "essentia:energy": 1,
       "oximedia:loudness": -20,
       "oximedia:dynamics": 14,
       "oximedia:genre": [{ label: "Rock", confidence: 0.5 }],
@@ -225,6 +227,10 @@ describe("More Aspects", () => {
     expect(rows[0].syncboxBitrate).toBe("320");
     expect(rows[0].oximediaEnergy).toBe("10");
     expect(rows[1].oximediaEnergy).toBe("1");
+    // Essentia's energy is its own column, next to oximedia's.
+    expect(rows[0].essentiaEnergy).toBe("4");
+    expect(rows[1].essentiaEnergy).toBe("10");
+    expect(rows[2].essentiaEnergy).toBe("");
     expect(rows[0].oximediaLoudness).toBe("-8.0 dB");
     expect(rows[0].oximediaDynamics).toBe("9.3 dB");
     expect(rows[1].oximediaGenre).toBe("Rock 50%");
@@ -259,6 +265,9 @@ describe("More Aspects", () => {
     expect(ids("syncboxBitrate")).toEqual(["b", "a", "c"]);
     expect(ids("oximediaLoudness")).toEqual(["b", "a", "c"]);
     expect(ids("oximediaDynamics")).toEqual(["a", "b", "c"]);
+    // The reverse of oximedia's energy, with no result last.
+    expect(ids("oximediaEnergy")).toEqual(["b", "a", "c"]);
+    expect(ids("essentiaEnergy")).toEqual(["a", "b", "c"]);
     // "Drum n Bass" (the style shown), then "Rock", then no genre.
     expect(ids("oximediaGenre")).toEqual(["a", "b", "c"]);
   });
