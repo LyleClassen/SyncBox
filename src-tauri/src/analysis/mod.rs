@@ -18,6 +18,7 @@ pub mod settings;
 pub mod stats;
 pub mod subprocess;
 pub mod syncbox;
+pub mod tempo;
 pub mod worker;
 
 use rusqlite::types::Value;

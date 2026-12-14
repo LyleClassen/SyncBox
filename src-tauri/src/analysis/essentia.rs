@@ -3,9 +3,14 @@
 //! `TensorflowInputMusiCNN` mel front-end, reimplemented in Rust
 //! ([`super::mel`]). No Essentia code runs; the name is the model family's.
 //!
-//! It also computes energy (0–1) with its own code ([`energy`]), which needs
-//! no model and shares nothing with the `oximedia` Engine's energy. The
-//! Engine is still unavailable as a whole when the model is missing.
+//! It also computes BPM ([`super::tempo`]) and energy (0–1, [`energy`]) with
+//! its own code, which needs no model and shares nothing with the `oximedia`
+//! Engine's BPM and energy. The Engine is still unavailable as a whole when
+//! the model is missing.
+//!
+//! Each Aspect is its own step. When one fails (BPM on too-short audio, say)
+//! the others' results are still returned; only when every requested Aspect
+//! fails does `analyse` fail.
 //!
 //! Everything runs on the calling thread: rubato and realfft start no
 //! threads, tract is built without `multithread-mm`, and nothing here uses
@@ -17,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use super::effnet::{self, CLASS_COUNT, EffnetModel, MEL_BANDS, PATCH_FRAMES};
 use super::engine::{AspectResult, Engine, EngineError, Input};
-use super::{Aspect, AspectValue, mel};
+use super::{Aspect, AspectValue, mel, tempo};
 
 pub struct Essentia;
 
@@ -25,9 +30,9 @@ pub static ESSENTIA: Essentia = Essentia;
 
 /// The model, then the Engine's own version. Bump the second part whenever
 /// the front-end or the ranking changes what is computed.
-const VERSION: &str = "discogs-effnet-bsdynamic-1+3";
+const VERSION: &str = "discogs-effnet-bsdynamic-1+4";
 
-const ASPECTS: [Aspect; 2] = [Aspect::Energy, Aspect::Genre];
+const ASPECTS: [Aspect; 3] = [Aspect::Bpm, Aspect::Energy, Aspect::Genre];
 
 /// Length of one energy frame, in seconds. Frames overlap by half.
 const ENERGY_FRAME_SEC: f64 = 0.05;
@@ -72,16 +77,38 @@ impl Engine for Essentia {
         step: &mut dyn FnMut(&[Aspect]),
     ) -> Result<Vec<AspectResult>, EngineError> {
         let mut out = Vec::new();
-        if aspects.contains(&Aspect::Energy) {
-            step(&[Aspect::Energy]);
-            out.push(AspectResult {
-                aspect: Aspect::Energy,
-                value: AspectValue::Number(energy(input.pcm, input.sample_rate)?),
-                confidence: None,
-            });
+        let mut failed = Vec::new();
+        for aspect in ASPECTS.into_iter().filter(|a| aspects.contains(a)) {
+            step(&[aspect]);
+            match compute(input, aspect) {
+                Ok(r) => out.push(r),
+                Err(e) => failed.push((aspect, e)),
+            }
         }
-        if aspects.contains(&Aspect::Genre) {
-            step(&[Aspect::Genre]);
+        if out.is_empty() {
+            if let Some((_, e)) = failed.into_iter().next() {
+                return Err(e);
+            }
+        } else {
+            for (aspect, e) in failed {
+                log::warn!("essentia dropped {}: {e}", aspect.as_str());
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// One of [`ASPECTS`] for `input`.
+fn compute(input: Input, aspect: Aspect) -> Result<AspectResult, EngineError> {
+    let number = |v: f64| AspectResult {
+        aspect,
+        value: AspectValue::Number(v),
+        confidence: None,
+    };
+    match aspect {
+        Aspect::Bpm => Ok(number(tempo::bpm(input.pcm, input.sample_rate)?)),
+        Aspect::Energy => Ok(number(energy(input.pcm, input.sample_rate)?)),
+        Aspect::Genre => {
             // Only genre touches the model.
             let dir = input
                 .model_dir
@@ -90,13 +117,13 @@ impl Engine for Essentia {
             let (value, top) = super::ranked(styles).ok_or_else(|| {
                 EngineError::Failed("The model gave no style activations.".into())
             })?;
-            out.push(AspectResult {
-                aspect: Aspect::Genre,
+            Ok(AspectResult {
+                aspect,
                 value,
                 confidence: Some(top),
-            });
+            })
         }
-        Ok(out)
+        other => unreachable!("essentia doesn't compute {other:?}"),
     }
 }
 
@@ -223,6 +250,7 @@ mod tests {
     use super::*;
     use crate::analysis::MAX_RANKED;
     use crate::analysis::effnet::model_or_skip;
+    use crate::analysis::tempo::tests::click_track;
 
     /// Noise plus a 220 Hz tone, `seconds` long at `rate`.
     fn audio(rate: u32, seconds: f32) -> Vec<f32> {
@@ -273,7 +301,7 @@ mod tests {
         // Never touches the model: the folder doesn't exist.
         let pcm = audio(44_100, 4.0);
         let nowhere = Path::new("Z:/no/model/here");
-        for aspects in [&[Aspect::Bpm][..], &[]] {
+        for aspects in [&[Aspect::Key][..], &[]] {
             let mut steps = 0;
             let r = ESSENTIA
                 .analyse(input(&pcm, 44_100, Some(nowhere)), aspects, &mut |_| {
@@ -343,9 +371,76 @@ mod tests {
     }
 
     #[test]
-    fn energy_and_genre_run_as_two_steps() {
+    fn bpm_alone_needs_no_model() {
+        let pcm = click_track(44_100, 120.0, 10.0);
+        let mut steps = Vec::new();
+        let r = ESSENTIA
+            .analyse(
+                input(&pcm, 44_100, Some(Path::new("Z:/no/model/here"))),
+                &[Aspect::Bpm],
+                &mut |s| steps.push(s.to_vec()),
+            )
+            .unwrap();
+        assert_eq!(steps, [vec![Aspect::Bpm]]);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].aspect, Aspect::Bpm);
+        let AspectValue::Number(bpm) = r[0].value else {
+            panic!("{:?}", r[0].value)
+        };
+        assert!((bpm - 120.0).abs() <= 0.2, "{bpm}");
+        assert_eq!(r[0].confidence, None);
+    }
+
+    #[test]
+    fn too_short_audio_fails_bpm_but_keeps_energy() {
+        let nowhere = Path::new("Z:/no/model/here");
+        let pcm = audio(44_100, 3.0);
+        let mut steps = Vec::new();
+        let r = ESSENTIA
+            .analyse(
+                input(&pcm, 44_100, Some(nowhere)),
+                &[Aspect::Bpm, Aspect::Energy],
+                &mut |s| steps.push(s.to_vec()),
+            )
+            .unwrap();
+        assert_eq!(steps, [vec![Aspect::Bpm], vec![Aspect::Energy]]);
+        let aspects: Vec<_> = r.iter().map(|r| r.aspect).collect();
+        assert_eq!(aspects, [Aspect::Energy]);
+
+        for (pcm, rate) in [
+            (pcm, 44_100),
+            (Vec::new(), 44_100),
+            (audio(44_100, 10.0), 0),
+        ] {
+            let err = ESSENTIA
+                .analyse(
+                    input(&pcm, rate, Some(nowhere)),
+                    &[Aspect::Bpm],
+                    &mut |_| {},
+                )
+                .unwrap_err();
+            assert!(matches!(err, EngineError::TooShort(_)), "{err:?}");
+        }
+    }
+
+    #[test]
+    fn silence_fails_bpm() {
+        let pcm = vec![0.0f32; 44_100 * 10];
+        let err = ESSENTIA
+            .analyse(
+                input(&pcm, 44_100, Some(Path::new("Z:/no/model/here"))),
+                &[Aspect::Bpm],
+                &mut |_| {},
+            )
+            .unwrap_err();
+        assert!(matches!(err, EngineError::Failed(_)), "{err:?}");
+    }
+
+    #[test]
+    fn bpm_energy_and_genre_run_as_three_steps() {
         let Some(dir) = model_or_skip() else { return };
-        let pcm = audio(44_100, 4.0);
+        // Long enough for BPM.
+        let pcm = audio(44_100, 8.0);
         let mut steps = Vec::new();
         let results = ESSENTIA
             .analyse(
@@ -354,9 +449,12 @@ mod tests {
                 &mut |s| steps.push(s.to_vec()),
             )
             .unwrap();
-        assert_eq!(steps, [vec![Aspect::Energy], vec![Aspect::Genre]]);
+        assert_eq!(
+            steps,
+            [vec![Aspect::Bpm], vec![Aspect::Energy], vec![Aspect::Genre]]
+        );
         let aspects: Vec<_> = results.iter().map(|r| r.aspect).collect();
-        assert_eq!(aspects, [Aspect::Energy, Aspect::Genre]);
+        assert_eq!(aspects, [Aspect::Bpm, Aspect::Energy, Aspect::Genre]);
     }
 
     #[test]
@@ -371,7 +469,7 @@ mod tests {
             let results = ESSENTIA
                 .analyse(
                     input(&pcm, rate, Some(&dir)),
-                    &[Aspect::Bpm, Aspect::Genre],
+                    &[Aspect::Key, Aspect::Genre],
                     &mut |s| steps.push(s.to_vec()),
                 )
                 .unwrap();

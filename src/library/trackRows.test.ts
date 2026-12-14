@@ -162,8 +162,8 @@ describe("Unplayable Reasons", () => {
 
 describe("Analysis Results", () => {
   const results = {
-    a: { "oximedia:bpm": 124.03, "oximedia:key": "Am" },
-    b: { "oximedia:bpm": 90, "oximedia:key": "C" },
+    a: { "oximedia:bpm": 124.03, "oximedia:key": "Am", "essentia:bpm": 174 },
+    b: { "oximedia:bpm": 90, "oximedia:key": "C", "essentia:bpm": 87.5 },
   };
   const rows = toTableRows(
     [track({ id: "a" }), track({ id: "b" }), track({ id: "c" })],
@@ -178,15 +178,25 @@ describe("Analysis Results", () => {
     expect(rows[1].oximediaKey).toBe("8B");
   });
 
+  test("essentia's BPM is its own column, formatted like oximedia's", () => {
+    expect(rows[0].essentiaBpm).toBe("174");
+    expect(rows[1].essentiaBpm).toBe("87.50");
+    // oximedia's BPM next to it is unchanged.
+    expect(rows[0].oximediaBpm).toBe("124.03");
+    expect(rows[1].oximediaBpm).toBe("90");
+  });
+
   test("a missing result shows as empty", () => {
     expect(rows[2].oximediaBpm).toBe("");
     expect(rows[2].oximediaKey).toBe("");
+    expect(rows[2].essentiaBpm).toBe("");
   });
 
   test("analysed columns sort numerically and in Camelot order", () => {
-    const ids = (sortKey: "oximediaBpm" | "oximediaKey") =>
+    const ids = (sortKey: "oximediaBpm" | "essentiaBpm" | "oximediaKey") =>
       sortRows(rows, [{ sortKey, direction: "ascending" }]).map((r) => r.id);
     expect(ids("oximediaBpm")).toEqual(["b", "a", "c"]);
+    expect(ids("essentiaBpm")).toEqual(["b", "a", "c"]);
     expect(ids("oximediaKey")).toEqual(["a", "b", "c"]);
   });
 });
