@@ -33,6 +33,7 @@ import {
   type ProcessingTab,
   ProcessingView,
 } from "./features/processing/ProcessingView";
+import { LookupProgressBar } from "./features/reference/LookupProgressBar";
 import { SettingsView } from "./features/settings/SettingsView";
 import { PlaylistSidebar } from "./features/sidebar/PlaylistSidebar";
 import {
@@ -121,7 +122,10 @@ export default function App() {
     ),
     onFinished: useCallback(
       (summary: LookupSummary) =>
-        lookupToast(summary.stopped ? "error" : "info", finishedMessage(summary)),
+        lookupToast(
+          summary.stopped ? "error" : "info",
+          finishedMessage(summary),
+        ),
       [lookupToast],
     ),
     onError: useCallback(
@@ -203,6 +207,11 @@ export default function App() {
       analyse({ kind: "tracks", trackIds }, force),
     [analyse],
   );
+  const { lookUp } = reference;
+  const lookUpTracks = useCallback(
+    (trackIds: string[]) => lookUp({ kind: "tracks", trackIds }),
+    [lookUp],
+  );
   const analysePlaylist = useCallback(
     () => analyse({ kind: "playlist", playlistId: selectedId }, false),
     [analyse, selectedId],
@@ -281,6 +290,12 @@ export default function App() {
           hasValueLabel
         />
       )}
+      {reference.progress && (
+        <LookupProgressBar
+          progress={reference.progress}
+          onStop={reference.stop}
+        />
+      )}
       <PlayerBar
         playback={playback}
         title={loaded?.title ?? null}
@@ -327,6 +342,8 @@ export default function App() {
             isSyncing={isSyncing}
             onAnalyse={analyse}
             analyseDisabledReason={analysisSettings.blockedReason}
+            onLookUp={reference.lookUp}
+            lookUpDisabledReason={reference.blockedReason}
           />
         )
       }
@@ -396,7 +413,7 @@ export default function App() {
             selectedId === ALL_TRACKS_ID ? undefined : analysePlaylist
           }
           analyseDisabledReason={analysisSettings.blockedReason}
-          onLookUp={reference.lookUp}
+          onLookUp={lookUpTracks}
           lookUpDisabledReason={reference.blockedReason}
           listKey={selectedId}
           optionalColumns={optionalColumns.visible}

@@ -1,6 +1,7 @@
 // Typed wrappers for the Rust Reference Lookup commands (src-tauri/src/reference/commands.rs).
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type { EnqueueTarget } from "../analysis/api";
 
 /** What a Reference Lookup still needs before it can run. */
 export interface ReferenceStatus {
@@ -10,6 +11,22 @@ export interface ReferenceStatus {
   hasUserKey: boolean;
   /** Whether the user agreed to what a lookup sends. */
   isConfirmed: boolean;
+  /** The run going on now, if any. */
+  progress: LookupProgress | null;
+}
+
+/** How far the current run is. */
+export interface LookupProgress {
+  done: number;
+  left: number;
+  /** Set while waiting to try a Track again. */
+  waiting: {
+    reason: string;
+    /** The whole wait, not what is left of it. */
+    seconds: number;
+  } | null;
+  /** The user stopped it, and the last request is still ending. */
+  isStopping: boolean;
 }
 
 /** What starting a lookup did. */
@@ -19,6 +36,8 @@ export interface LookupStarted {
   withoutFingerprint: number;
   /** Already waiting in the current run. */
   already: number;
+  /** Left out: looked up before, with an answer. */
+  answered: number;
 }
 
 /** How a run went. */
@@ -26,12 +45,17 @@ export interface LookupSummary {
   matched: number;
   noMatch: number;
   failed: number;
-  /** Why it ended before every Track was looked up. */
+  /** Not looked up because the run ended early. */
+  left: number;
+  /** The user stopped it. */
+  isCanceled: boolean;
+  /** The problem that ended it early. */
   stopped: string | null;
 }
 
 export type LookupEvent =
   | { kind: "track"; trackId: string }
+  | { kind: "progress"; progress: LookupProgress }
   | { kind: "finished"; summary: LookupSummary };
 
 /** A Track's last lookup. Tracks never looked up have none. */
@@ -59,9 +83,12 @@ export const setReferenceUserKey = (key: string) =>
 export const confirmReferenceLookup = () =>
   invoke<ReferenceStatus>("reference_confirm");
 
-/** Looks these Tracks up in the background. */
-export const referenceLookUp = (trackIds: string[]) =>
-  invoke<LookupStarted>("reference_look_up", { trackIds });
+/** Looks Tracks up in the background, except those with an answer. */
+export const referenceLookUp = (target: EnqueueTarget) =>
+  invoke<LookupStarted>("reference_look_up", { target });
+
+/** Ends the current run, keeping what it found. */
+export const stopReferenceLookup = () => invoke<void>("reference_stop");
 
 export const getReferenceMatches = (trackIds: string[]) =>
   invoke<ReferenceMatch[]>("get_reference_matches", { trackIds });

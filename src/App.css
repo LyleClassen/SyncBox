@@ -20,6 +20,19 @@ body {
   width: 100%;
 }
 
+/* A running Reference Lookup: its progress, then Stop. */
+.sb-lookup {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-4);
+  padding: 0 var(--spacing-4);
+}
+
+.sb-lookup > :first-child {
+  flex: 1;
+  min-width: 0;
+}
+
 /* Player: the Waveform above transport, Track, time and volume. */
 .sb-player {
   display: flex;

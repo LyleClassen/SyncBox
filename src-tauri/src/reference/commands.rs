@@ -7,6 +7,7 @@ use tauri::{AppHandle, Manager, State};
 use super::ReferenceLookup;
 use super::lookup::{ReferenceError, Started, Status};
 use super::store::{self, MatchRow};
+use crate::analysis::commands::EnqueueTarget;
 use crate::library::Library;
 
 /// Event sent with a [`super::lookup::LookupEvent`] payload as a lookup runs.
@@ -50,11 +51,23 @@ pub async fn reference_confirm(lookup: Lookup<'_>) -> Result<Status, ReferenceEr
 /// waiting; each sends [`REFERENCE_LOOKUP_EVENT`] as it ends.
 #[tauri::command]
 pub async fn reference_look_up(
+    app: AppHandle,
     lookup: Lookup<'_>,
-    track_ids: Vec<String>,
+    target: EnqueueTarget,
 ) -> Result<Started, ReferenceError> {
     let lookup = lookup.inner().clone();
-    blocking(move || lookup.start(&track_ids)).await
+    blocking(move || {
+        let track_ids = target.track_ids(&app.state::<Library>().conn())?;
+        lookup.start(&track_ids)
+    })
+    .await
+}
+
+/// Ends the current run, keeping what it found.
+#[tauri::command]
+pub async fn reference_stop(lookup: Lookup<'_>) -> Result<(), ReferenceError> {
+    lookup.stop();
+    Ok(())
 }
 
 /// The last lookup of each of these Tracks that has one.
