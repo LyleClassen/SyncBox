@@ -616,3 +616,46 @@ body {
 .sb-stats [data-phase="saving"] {
   background-color: var(--color-text-secondary);
 }
+
+.sb-accuracy-coverage {
+  display: grid;
+  grid-template-columns: max-content max-content;
+  gap: var(--spacing-1) var(--spacing-4);
+  margin: 0;
+}
+
+.sb-accuracy-coverage > div {
+  display: contents;
+}
+
+.sb-accuracy-coverage dt {
+  color: var(--color-text-secondary);
+}
+
+.sb-accuracy-coverage dd {
+  margin: 0;
+}
+
+.sb-accuracy-track {
+  padding: 0;
+  border: none;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+  text-decoration: underline;
+  text-decoration-color: var(--color-border);
+}
+
+.sb-accuracy-track:hover,
+.sb-accuracy-track:focus-visible {
+  text-decoration-color: currentColor;
+}
+
+/* Long titles and artists wrap, so the outcome and values stay in view. */
+.sb-stats-table .sb-accuracy-name {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  min-width: 8em;
+}

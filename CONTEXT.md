@@ -115,8 +115,12 @@ The recording a Reference Lookup found for a Track: its title and artist as publ
 _Avoid_: Hit, result (that's an Analysis Result)
 
 **Reference Value**:
-A value of one Aspect, such as BPM, key or genre, that a public database publishes for a Track's matched recording: for AcousticBrainz, the median BPM and the most common key of up to five submissions. Published by others, not the truth, and not an Analysis Result, so it never counts in the Stats tab or for an Engine. A rejected Match's Reference Values aren't shown. Many recordings have none. For MusicBrainz, the genre is its users' genres for the recording, most votes first, or else for its release group.
+A value of one Aspect, such as BPM, key or genre, that a public database publishes for a Track's matched recording: for AcousticBrainz, the median BPM and the most common key of up to five submissions. Published by others, not the truth, and never an Analysis Result, so it never counts in the Stats tab. The Accuracy tab compares Engines with it, but a disagreement isn't an Engine error. A rejected Match's Reference Values aren't shown. Many recordings have none. For MusicBrainz, the genre is its users' genres for the recording, most votes first, or else for its release group.
 _Avoid_: Ground truth, expected value, correct BPM
+
+**Accuracy tab**:
+The Processing tab's view of how often each Engine version agrees with the Reference BPM and key, with the Tracks where it doesn't. A BPM is a match within 2% of the Reference Value, half or double when within 2% once halved or doubled, and otherwise different. A key is a match when it is the same key, however it is spelled, related when it is the relative, the parallel or a fifth away in the same mode, and otherwise different. Outcomes are worked out each time the tab is read and never stored. Only matched Tracks count: a Rejected Match never does, and a Track whose value doesn't read as a BPM or key isn't compared. It also shows how many Tracks were looked up and matched, and how many have a Reference BPM and key.
+_Avoid_: Correctness, score, error rate
 
 **Rejected**:
 A Match the user said is wrong. It stays shown, marked as rejected, and never counts for or against an Engine. Lookups skip the Track until its Fingerprint changes; looking it up again is the only way to replace a rejected Match. Rejecting a Track that is waiting to be looked up again cancels that, and rejecting never changes an Analysis Result.

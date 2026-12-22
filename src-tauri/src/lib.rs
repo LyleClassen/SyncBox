@@ -123,6 +123,8 @@ pub fn run() {
             refer::reference_stop,
             refer::reference_reject,
             refer::get_reference_matches,
+            refer::get_reference_accuracy,
+            refer::get_reference_disagreements,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
