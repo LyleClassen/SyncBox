@@ -23,6 +23,10 @@ bun run tauri dev
 
 The first build also downloads MTG's Discogs-EffNet genre model (about 18 MB) from `essentia.upf.edu` into `src-tauri/models/`, which git ignores, and checks it against pinned SHA-256 sums. Without network access, put `discogs-effnet-bsdynamic-1.onnx` and `discogs-effnet-bsdynamic-1.json` in a folder and set `SYNCBOX_MODEL_SRC_DIR` to it.
 
+### AcoustID key (optional)
+
+Reference Lookup needs SyncBox's AcoustID application key at build time. Set `ACOUSTID_CLIENT_KEY`, or put `ACOUSTID_CLIENT_KEY=...` in a `.env` file in the repo root, which git ignores. After creating `.env` for the first time, touch `src-tauri/build.rs` so Cargo notices it. Without a key everything else works, and lookups show as unavailable. Each user also adds their own user key in Settings.
+
 ## Testing
 
 ```sh
@@ -40,3 +44,7 @@ cargo run --release --example essentia_genre -- <path>
 ## Third-party models
 
 SyncBox bundles [Discogs-EffNet](https://essentia.upf.edu/models.html#discogs-effnet) by the Music Technology Group, Universitat Pompeu Fabra (Alonso-Jiménez, Serra and Bogdanov, "Music Representation Learning Based on Editorial Metadata from Discogs", ISMIR 2022). It is licensed for non-commercial use only ([CC BY-NC-SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0/); see [MTG's licence file](https://essentia.upf.edu/models/LICENSE)). It isn't in this repo; the build fetches it. See [ADR-0007](docs/adr/0007-fetch-noncommercial-model-at-build-time.md).
+
+## Third-party services
+
+Reference Lookup identifies recordings with [AcoustID](https://acoustid.org/), which is free for non-commercial use. Its data is licensed under [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/). See [ADR-0010](docs/adr/0010-online-lookups-separate-from-analysis.md).

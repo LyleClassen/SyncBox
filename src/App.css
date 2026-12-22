@@ -447,6 +447,12 @@ body {
   width: 240px;
 }
 
+/* A row of buttons under a field. */
+.sb-settings-actions {
+  display: flex;
+  gap: var(--spacing-2);
+}
+
 /* One Aspect: its label, then a switch for each Engine that computes it. */
 .sb-settings-aspect {
   display: flex;

@@ -32,9 +32,38 @@ const MODEL_FILES: [(&str, &str); 2] = [
 
 const SRC_DIR_VAR: &str = "SYNCBOX_MODEL_SRC_DIR";
 
+/// SyncBox's AcoustID application key, for Reference Lookup. Without it the
+/// build works, and lookups show as unavailable.
+const ACOUSTID_VAR: &str = "ACOUSTID_CLIENT_KEY";
+
 fn main() {
+    acoustid_key();
     fetch_model();
     tauri_build::build()
+}
+
+/// Passes on the AcoustID key from the environment, or else from the
+/// git-ignored `.env` in the repo root. Never prints it as a message.
+fn acoustid_key() {
+    println!("cargo:rerun-if-env-changed={ACOUSTID_VAR}");
+    let env_file = Path::new("../.env");
+    // Watching a file that doesn't exist would run this on every build.
+    if env_file.exists() {
+        println!("cargo:rerun-if-changed=../.env");
+    }
+    let from_file = || {
+        let text = fs::read_to_string(env_file).ok()?;
+        text.lines()
+            .filter_map(|line| line.split_once('='))
+            .find(|(name, _)| name.trim() == ACOUSTID_VAR)
+            .map(|(_, value)| value.trim().trim_matches(['"', '\'']).to_owned())
+    };
+    let key = std::env::var(ACOUSTID_VAR)
+        .ok()
+        .filter(|k| !k.trim().is_empty())
+        .or_else(from_file)
+        .unwrap_or_default();
+    println!("cargo:rustc-env=SYNCBOX_ACOUSTID_APP_KEY={}", key.trim());
 }
 
 fn fetch_model() {

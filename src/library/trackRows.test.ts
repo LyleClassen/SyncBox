@@ -1,4 +1,5 @@
 import { describe, expect, test } from "bun:test";
+import type { ReferenceMatch } from "../reference/api";
 import type { Track } from "./api";
 import {
   filterRows,
@@ -336,5 +337,55 @@ describe("More Aspects", () => {
     expect(isNumericAspect("loudness")).toBe(true);
     expect(isNumericAspect("key")).toBe(false);
     expect(isNumericAspect("genre")).toBe(false);
+  });
+});
+
+describe("the match column", () => {
+  const match = (
+    trackId: string,
+    over: Partial<ReferenceMatch>,
+  ): ReferenceMatch => ({
+    trackId,
+    status: "matched",
+    score: 0.9,
+    title: "Song",
+    artist: null,
+    error: null,
+    ...over,
+  });
+  const rows = toTableRows(
+    ["never", "failed", "b", "none", "a"].map((id) => track({ id })),
+    {},
+    {},
+    {
+      failed: match("failed", { status: "failed", error: "Busy" }),
+      none: match("none", { status: "noMatch" }),
+      a: match("a", { title: "Alpha", score: 0.95 }),
+      b: match("b", { title: "Beta" }),
+    },
+  );
+
+  test("shows how each Track's last lookup ended", () => {
+    expect(rows.map((r) => r.referenceMatch)).toEqual([
+      "Not looked up",
+      "Failed",
+      "90% · Beta",
+      "No match",
+      "95% · Alpha",
+    ]);
+    expect(rows[1].matchTooltip).toBe("Busy");
+  });
+
+  test("sorts matches by title, then the other outcomes", () => {
+    const sorted = sortRows(rows, [
+      { sortKey: "referenceMatch", direction: "ascending" },
+    ]);
+    expect(sorted.map((r) => r.id)).toEqual([
+      "a",
+      "b",
+      "none",
+      "failed",
+      "never",
+    ]);
   });
 });

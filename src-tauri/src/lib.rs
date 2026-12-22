@@ -1,6 +1,7 @@
 pub mod analysis;
 pub mod library;
 pub mod playback;
+pub mod reference;
 pub mod waveform;
 
 use std::sync::Arc;
@@ -14,12 +15,23 @@ use analysis::subprocess::ProcessSpawner;
 use analysis::{AnalysisQueue, commands as analyse};
 use library::{Library, commands, local_db};
 use playback::commands as play;
+use reference::acoustid::{self, AcoustId};
+use reference::commands::{self as refer, REFERENCE_LOOKUP_EVENT};
+use reference::{ReferenceLookup, ReferenceSource};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_log::Builder::new().build())
+        .plugin(
+            tauri_plugin_log::Builder::new()
+                // At trace level the HTTP client logs the bytes it sends, and
+                // those hold the AcoustID keys.
+                .level_for("ureq", log::LevelFilter::Warn)
+                .level_for("ureq_proto", log::LevelFilter::Warn)
+                .level_for("rustls", log::LevelFilter::Warn)
+                .build(),
+        )
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&data_dir)?;
@@ -50,6 +62,14 @@ pub fn run() {
                 },
                 move |change| throttle.notify(change),
             );
+            let handle = app.handle().clone();
+            app.manage(ReferenceLookup::new(
+                library.shared_db(),
+                acoustid::app_key().map(|k| Box::new(AcoustId::new(k)) as Box<dyn ReferenceSource>),
+                move |event| {
+                    let _ = handle.emit(REFERENCE_LOOKUP_EVENT, event);
+                },
+            ));
             app.manage(library);
             // Pick up the queue left by the last run, paused.
             std::thread::spawn({
@@ -88,6 +108,11 @@ pub fn run() {
             analyse::analysis_engines,
             analyse::analysis_control,
             analyse::analysis_stats,
+            refer::reference_status,
+            refer::reference_set_user_key,
+            refer::reference_confirm,
+            refer::reference_look_up,
+            refer::get_reference_matches,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

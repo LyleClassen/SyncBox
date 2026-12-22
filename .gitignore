@@ -23,3 +23,7 @@ dist-ssr
 *.njsproj
 *.sln
 *.sw?
+
+# Local build secrets, such as ACOUSTID_CLIENT_KEY
+.env
+.env.*

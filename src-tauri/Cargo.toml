@@ -54,6 +54,8 @@ realfft = "3.5"
 # stored Fingerprints differ from new ones.
 rusty-chromaprint = "=0.3.0"
 base64 = "0.23"
+# Reference Lookup's requests. The same client build.rs uses.
+ureq = { version = "=3.5.2", default-features = false, features = ["rustls"] }
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

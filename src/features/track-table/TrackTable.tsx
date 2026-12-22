@@ -17,8 +17,9 @@ import {
 import { type MouseEvent, useEffect, useMemo, useRef, useState } from "react";
 import {
   ANALYSIS_COLUMNS,
-  type AnalysisColumnId,
   isNumericAspect,
+  MATCH_COLUMN,
+  type OptionalColumnId,
   type SortEntry,
   sortRows,
   type TrackTableRow,
@@ -74,9 +75,9 @@ const BASE_COLUMNS: TableColumn<TrackTableRow>[] = [
   { key: "status", header: "Status", width: pixel(88), sortable: true },
 ];
 
-/** The base columns with the visible analysis columns after Key. */
+/** The base columns with the visible optional columns after Key. */
 function effectiveColumns(
-  visible: ReadonlySet<AnalysisColumnId>,
+  visible: ReadonlySet<OptionalColumnId>,
 ): TableColumn<TrackTableRow>[] {
   const analysis = ANALYSIS_COLUMNS.filter((c) => visible.has(c.id)).map(
     (c): TableColumn<TrackTableRow> => ({
@@ -92,6 +93,16 @@ function effectiveColumns(
   return [
     ...BASE_COLUMNS.slice(0, afterKey),
     ...analysis,
+    ...(visible.has(MATCH_COLUMN.id)
+      ? [
+          {
+            key: MATCH_COLUMN.id,
+            header: MATCH_COLUMN.header,
+            width: pixel(260),
+            sortable: true,
+          },
+        ]
+      : []),
     ...BASE_COLUMNS.slice(afterKey),
   ];
 }
@@ -164,6 +175,18 @@ const keyNameTooltip: TablePlugin<TrackTableRow> = {
             ...props.htmlProps,
             title: `Rekordbox key: ${item.keyName}`,
           },
+        }
+      : props,
+};
+
+/** Shows the whole match, or why a lookup failed, when hovering its cell. */
+const matchTooltip: TablePlugin<TrackTableRow> = {
+  rowModel: "flat",
+  transformBodyCell: (props, column, item) =>
+    column.key === MATCH_COLUMN.id && item.matchTooltip
+      ? {
+          ...props,
+          htmlProps: { ...props.htmlProps, title: item.matchTooltip },
         }
       : props,
 };
@@ -246,10 +269,14 @@ interface Props {
   onAnalysePlaylist?: () => void;
   /** Why Analyse is unavailable (nothing enabled in Settings), if it is. */
   analyseDisabledReason?: string | null;
+  /** Find out which recordings these Tracks are. */
+  onLookUp: (trackIds: string[]) => void;
+  /** Why Tracks can't be looked up, if they can't. */
+  lookUpDisabledReason?: string | null;
   /** Changes when another list is shown; clears the selection. */
   listKey: string;
   /** The optional columns to show (see ColumnsMenu). */
-  optionalColumns: ReadonlySet<AnalysisColumnId>;
+  optionalColumns: ReadonlySet<OptionalColumnId>;
   /** Select this Track and scroll to it, once it is in `rows`. */
   reveal?: RevealRequest | null;
 }
@@ -263,6 +290,8 @@ export function TrackTable({
   onAnalyse,
   onAnalysePlaylist,
   analyseDisabledReason,
+  onLookUp,
+  lookUpDisabledReason,
   listKey,
   optionalColumns,
   reveal,
@@ -390,6 +419,16 @@ export function TrackTable({
               description={analyseDisabledReason ?? "Ignore stored results"}
               onClick={() => onAnalyse(menuIds, true)}
             />
+            <ContextMenuItem
+              label={
+                menuIds.length > 1
+                  ? `Look up ${menuIds.length} recordings`
+                  : "Look up recording"
+              }
+              isDisabled={!!lookUpDisabledReason}
+              description={lookUpDisabledReason ?? "Identify it with AcoustID"}
+              onClick={() => onLookUp(menuIds)}
+            />
             {onAnalysePlaylist && (
               <>
                 <ContextMenuDivider />
@@ -417,6 +456,7 @@ export function TrackTable({
             sortable,
             columnResize,
             keyNameTooltip,
+            matchTooltip,
             behaviour,
             headerOwnsRightClick,
           }}
