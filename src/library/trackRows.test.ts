@@ -215,8 +215,7 @@ describe("Analysis Results", () => {
   test("analysed columns sort numerically and in Camelot order", () => {
     const ids = (
       sortKey: "oximediaBpm" | "essentiaBpm" | "oximediaKey" | "essentiaKey",
-    ) =>
-      sortRows(rows, [{ sortKey, direction: "ascending" }]).map((r) => r.id);
+    ) => sortRows(rows, [{ sortKey, direction: "ascending" }]).map((r) => r.id);
     expect(ids("oximediaBpm")).toEqual(["b", "a", "c"]);
     expect(ids("essentiaBpm")).toEqual(["b", "a", "c"]);
     expect(ids("oximediaKey")).toEqual(["a", "b", "c"]);
@@ -354,12 +353,15 @@ describe("the match column", () => {
     ...over,
   });
   const rows = toTableRows(
-    ["never", "failed", "b", "none", "a"].map((id) => track({ id })),
+    ["never", "failed", "b", "none", "rejected", "a"].map((id) =>
+      track({ id }),
+    ),
     {},
     {},
     {
       failed: match("failed", { status: "failed", error: "Busy" }),
       none: match("none", { status: "noMatch" }),
+      rejected: match("rejected", { status: "rejected", title: "Gamma" }),
       a: match("a", { title: "Alpha", score: 0.95 }),
       b: match("b", { title: "Beta" }),
     },
@@ -371,18 +373,28 @@ describe("the match column", () => {
       "Failed",
       "90% · Beta",
       "No match",
+      "Rejected · Gamma",
       "95% · Alpha",
     ]);
     expect(rows[1].matchTooltip).toBe("Busy");
+    expect(rows.map((r) => r.matchStatus)).toEqual([
+      null,
+      "failed",
+      "matched",
+      "noMatch",
+      "rejected",
+      "matched",
+    ]);
   });
 
-  test("sorts matches by title, then the other outcomes", () => {
+  test("sorts matches by title, then rejected ones, then the other outcomes", () => {
     const sorted = sortRows(rows, [
       { sortKey: "referenceMatch", direction: "ascending" },
     ]);
     expect(sorted.map((r) => r.id)).toEqual([
       "a",
       "b",
+      "rejected",
       "none",
       "failed",
       "never",

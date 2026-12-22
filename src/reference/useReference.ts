@@ -13,10 +13,15 @@ import {
   onReferenceLookup,
   type ReferenceStatus,
   referenceLookUp,
+  rejectReferenceMatches,
   setReferenceUserKey,
   stopReferenceLookup,
 } from "./api";
-import { lookupBlockedReason, startedMessage } from "./referenceView";
+import {
+  lookupBlockedReason,
+  rejectedMessage,
+  startedMessage,
+} from "./referenceView";
 
 /** How often a running lookup's new matches are shown. */
 const REFRESH_MS = 1000;
@@ -25,19 +30,27 @@ interface Options {
   tracks: Track[];
   onStarted: (message: string) => void;
   onFinished: (summary: LookupSummary) => void;
+  onRejected: (message: string) => void;
   onError: (message: string) => void;
+}
+
+/** Tracks to look up, and whether to replace the answers they have. */
+interface LookupRequest {
+  target: EnqueueTarget;
+  again: boolean;
 }
 
 export function useReference({
   tracks,
   onStarted,
   onFinished,
+  onRejected,
   onError,
 }: Options) {
   const [status, setStatus] = useState<ReferenceStatus | null>(null);
   const [matches, setMatches] = useState<MatchesByTrack>({});
   // The Tracks waiting for the user to confirm the first lookup.
-  const [unconfirmed, setUnconfirmed] = useState<EnqueueTarget | null>(null);
+  const [unconfirmed, setUnconfirmed] = useState<LookupRequest | null>(null);
   const [progress, setProgress] = useState<LookupProgress | null>(null);
   const finished = useRef(onFinished);
   finished.current = onFinished;
@@ -111,9 +124,9 @@ export function useReference({
   }, []);
 
   const start = useCallback(
-    async (target: EnqueueTarget) => {
+    async ({ target, again }: LookupRequest) => {
       try {
-        onStarted(startedMessage(await referenceLookUp(target)));
+        onStarted(startedMessage(await referenceLookUp(target, again), again));
       } catch (e) {
         onError(String(e));
       }
@@ -121,26 +134,44 @@ export function useReference({
     [onStarted, onError],
   );
 
-  /** Looks Tracks up, asking first if the user hasn't agreed yet. */
+  /** Looks Tracks up, asking first if the user hasn't agreed yet. With
+   * `again`, those that have an answer are looked up too. */
   const lookUp = useCallback(
-    (target: EnqueueTarget) => {
-      if (status?.isConfirmed) start(target);
-      else setUnconfirmed(target);
+    (target: EnqueueTarget, again = false) => {
+      if (status?.isConfirmed) start({ target, again });
+      else setUnconfirmed({ target, again });
     },
     [status, start],
   );
 
   const confirm = useCallback(async () => {
-    const target = unconfirmed;
+    const request = unconfirmed;
     setUnconfirmed(null);
-    if (!target) return;
+    if (!request) return;
     try {
       setStatus(await confirmReferenceLookup());
-      await start(target);
+      await start(request);
     } catch (e) {
       onError(String(e));
     }
   }, [unconfirmed, start, onError]);
+
+  /** Marks these Tracks' matches as wrong, and shows them as rejected. */
+  const reject = useCallback(
+    async (trackIds: string[]) => {
+      try {
+        onRejected(rejectedMessage(await rejectReferenceMatches(trackIds)));
+        const found = await getReferenceMatches(trackIds);
+        setMatches((prev) => ({
+          ...prev,
+          ...Object.fromEntries(found.map((m) => [m.trackId, m])),
+        }));
+      } catch (e) {
+        onError(String(e));
+      }
+    },
+    [onRejected, onError],
+  );
 
   const stop = useCallback(() => {
     stopReferenceLookup().catch((e) => onError(String(e)));
@@ -165,6 +196,7 @@ export function useReference({
     matches,
     blockedReason: lookupBlockedReason(status),
     lookUp,
+    reject,
     progress,
     stop,
     isConfirming: unconfirmed !== null,

@@ -5,6 +5,7 @@ import {
   lookupBlockedReason,
   lookupProgressLabel,
   matchCell,
+  rejectedMessage,
   startedMessage,
 } from "./referenceView";
 
@@ -51,17 +52,21 @@ describe("matchCell", () => {
   test("the other outcomes read differently and sort after matches", () => {
     const cells = [
       matchCell(match({})),
+      matchCell(match({ status: "rejected" })),
       matchCell(match({ status: "noMatch" })),
       matchCell(match({ status: "failed", error: "Busy" })),
       matchCell(undefined),
     ];
     expect(cells.slice(1).map((c) => c.text)).toEqual([
+      "Rejected · Song – Artist",
       "No match",
       "Failed",
       "Not looked up",
     ]);
-    expect(cells.map((c) => c.rank)).toEqual([0, 1, 2, 3]);
-    expect(cells[2].tooltip).toBe("Busy");
+    expect(cells.map((c) => c.rank)).toEqual([0, 1, 2, 3, 4]);
+    expect(cells[1].tooltip).toBe("Rejected: Song – Artist");
+    expect(cells[1].name).toBe("Song – Artist");
+    expect(cells[3].tooltip).toBe("Busy");
   });
 });
 
@@ -105,6 +110,31 @@ test("starting again says how many already have an answer", () => {
       answered: 30,
     }),
   ).toBe("Looking up 1,200 Tracks; skipped 30 Tracks already looked up");
+});
+
+test("looking up again says so", () => {
+  const started = {
+    queued: 3,
+    withoutFingerprint: 1,
+    already: 0,
+    answered: 0,
+  };
+  expect(startedMessage(started, true)).toBe(
+    "Looking up 3 Tracks again; skipped 1 Track without a Fingerprint (analyse it first)",
+  );
+  expect(startedMessage({ ...started, queued: 0 }, true)).toStartWith(
+    "Nothing to look up;",
+  );
+});
+
+test("rejecting says how many matches, and what had none", () => {
+  expect(rejectedMessage({ rejected: 1, skipped: 0 })).toBe("Rejected 1 match");
+  expect(rejectedMessage({ rejected: 2, skipped: 1 })).toBe(
+    "Rejected 2 matches; skipped 1 Track without a match",
+  );
+  expect(rejectedMessage({ rejected: 0, skipped: 3 })).toBe(
+    "Nothing to reject; skipped 3 Tracks without a match",
+  );
 });
 
 test("progress says what is done and left, and why it waits", () => {

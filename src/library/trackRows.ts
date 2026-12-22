@@ -7,7 +7,7 @@ import {
   resultKey,
   type TrackResults,
 } from "../analysis/api";
-import type { MatchesByTrack } from "../reference/api";
+import type { MatchesByTrack, ReferenceMatch } from "../reference/api";
 import { matchCell } from "../reference/referenceView";
 import type {
   Track,
@@ -142,6 +142,8 @@ export interface TrackTableRow extends Record<string, unknown>, AnalysisCells {
   matchName: string;
   /** The whole match, or why the last lookup failed. */
   matchTooltip: string | null;
+  /** How the last lookup ended, or null if never looked up. */
+  matchStatus: ReferenceMatch["status"] | null;
   /** The top label as shown, for sorting ranked (genre) columns. */
   sortLabels: Partial<Record<AnalysisColumnId, string>>;
   /**
@@ -313,6 +315,7 @@ export function toTableRows(
       referenceMatch: match.text,
       matchName: match.name,
       matchTooltip: match.tooltip,
+      matchStatus: matches[t.id]?.status ?? null,
       ...cells,
       sortLabels,
       sortValues: {

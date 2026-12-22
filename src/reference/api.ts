@@ -61,13 +61,21 @@ export type LookupEvent =
 /** A Track's last lookup. Tracks never looked up have none. */
 export interface ReferenceMatch {
   trackId: string;
-  status: "matched" | "noMatch" | "failed";
+  /** "rejected": matched, but the user said the match is wrong. */
+  status: "matched" | "noMatch" | "failed" | "rejected";
   /** 0–1. */
   score: number | null;
   title: string | null;
   artist: string | null;
   /** Why it failed. */
   error: string | null;
+}
+
+/** What rejecting matches did. */
+export interface Rejected {
+  rejected: number;
+  /** Left alone: they had no match to reject. */
+  skipped: number;
 }
 
 /** Last lookups by Track id. */
@@ -83,9 +91,14 @@ export const setReferenceUserKey = (key: string) =>
 export const confirmReferenceLookup = () =>
   invoke<ReferenceStatus>("reference_confirm");
 
-/** Looks Tracks up in the background, except those with an answer. */
-export const referenceLookUp = (target: EnqueueTarget) =>
-  invoke<LookupStarted>("reference_look_up", { target });
+/** Looks Tracks up in the background, except those with an answer unless
+ * `again`. Looking up again replaces an answer, but a failure keeps it. */
+export const referenceLookUp = (target: EnqueueTarget, again = false) =>
+  invoke<LookupStarted>("reference_look_up", { target, again });
+
+/** Marks these Tracks' matches as wrong; those without one are skipped. */
+export const rejectReferenceMatches = (trackIds: string[]) =>
+  invoke<Rejected>("reference_reject", { trackIds });
 
 /** Ends the current run, keeping what it found. */
 export const stopReferenceLookup = () => invoke<void>("reference_stop");

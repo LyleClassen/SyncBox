@@ -65,6 +65,15 @@ pub struct Started {
     pub answered: usize,
 }
 
+/// What rejecting matches did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Rejected {
+    pub rejected: usize,
+    /// Left alone: they had no match to reject.
+    pub skipped: usize,
+}
+
 /// How far the current run is.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -147,7 +156,8 @@ impl Backoff {
 
 #[derive(Default)]
 struct State {
-    pending: VecDeque<String>,
+    /// Each Track, and whether to look it up again even if it has an answer.
+    pending: VecDeque<(String, bool)>,
     /// The Track being looked up.
     current: Option<String>,
     done: usize,
@@ -244,10 +254,31 @@ impl ReferenceLookup {
         Ok(self.status()?)
     }
 
+    /// Marks these Tracks' matches as wrong. Those without a match are
+    /// skipped. Nothing is sent, so it needs no key or consent.
+    pub fn reject(&self, track_ids: &[String]) -> Result<Rejected, ReferenceError> {
+        let mut seen = HashSet::new();
+        let ids: Vec<String> = track_ids
+            .iter()
+            .filter(|id| seen.insert(*id))
+            .cloned()
+            .collect();
+        let rejected = store::reject(&lock(&self.db), &ids)?;
+        Ok(Rejected {
+            rejected,
+            skipped: ids.len() - rejected,
+        })
+    }
+
     /// Looks these Tracks up in the background, after any already waiting.
-    /// Leaves out those that have an answer for their current Fingerprint.
+    /// Leaves out those that have an answer for their current Fingerprint,
+    /// unless `again`: then any answer is replaced, but a failure keeps it.
     /// Fails before any request when something is missing.
-    pub fn start(self: &Arc<Self>, track_ids: &[String]) -> Result<Started, ReferenceError> {
+    pub fn start(
+        self: &Arc<Self>,
+        track_ids: &[String],
+        again: bool,
+    ) -> Result<Started, ReferenceError> {
         if self.source.is_none() {
             return Err(ReferenceError::NoAppKey);
         }
@@ -278,7 +309,8 @@ impl ReferenceLookup {
                 match store::need(&conn, id)? {
                     Need::New(_) => found.push((*id).clone()),
                     Need::Retry(_) => failed_before.push((*id).clone()),
-                    Need::Answered => started.answered += 1,
+                    Need::Answered(_) if again => found.push((*id).clone()),
+                    Need::Answered(_) => started.answered += 1,
                     Need::NoFingerprint => started.without_fingerprint += 1,
                 }
             }
@@ -289,16 +321,27 @@ impl ReferenceLookup {
         let waiting: HashSet<String> = state
             .pending
             .iter()
+            .map(|(id, _)| id)
             // One being stopped may end without an answer, so it can be added.
             .chain(state.current.as_ref().filter(|_| !state.is_stopping))
             .cloned()
             .collect();
+        // Waiting already, but now to be looked up again whatever its answer.
+        let mut upgrade = HashSet::new();
         for id in found {
             if waiting.contains(&id) {
                 started.already += 1;
+                if again {
+                    upgrade.insert(id);
+                }
             } else {
-                state.pending.push_back(id);
+                state.pending.push_back((id, again));
                 started.queued += 1;
+            }
+        }
+        if !upgrade.is_empty() {
+            for (id, pending_again) in &mut state.pending {
+                *pending_again |= upgrade.contains(id);
             }
         }
         if started.queued > 0 {
@@ -336,17 +379,17 @@ impl ReferenceLookup {
         // Whether the last Track used up its retries.
         let mut gave_up = false;
         loop {
-            let track_id = {
+            let (track_id, again) = {
                 let mut state = lock(&self.state);
                 let was_stopped = std::mem::take(&mut state.is_stopping);
                 match state.pending.pop_front() {
-                    Some(id) => {
+                    Some((id, again)) => {
                         if was_stopped {
                             // Started again before the stop was done.
                             state.summary.left = 0;
                         }
                         state.current = Some(id.clone());
-                        id
+                        (id, again)
                     }
                     None => {
                         let mut summary = std::mem::take(&mut *state).summary;
@@ -357,7 +400,7 @@ impl ReferenceLookup {
                     }
                 }
             };
-            let ended = self.look_up(&track_id, &mut gave_up);
+            let ended = self.look_up(&track_id, again, &mut gave_up);
             let mut state = lock(&self.state);
             state.current = None;
             if let Err(e) = ended {
@@ -370,8 +413,9 @@ impl ReferenceLookup {
         }
     }
 
-    /// Looks one Track up and stores how it ended. An `Err` ends the run.
-    fn look_up(&self, track_id: &str, gave_up: &mut bool) -> Result<(), String> {
+    /// Looks one Track up and stores how it ended. With `again`, it is looked
+    /// up even if it has an answer. An `Err` ends the run.
+    fn look_up(&self, track_id: &str, again: bool, gave_up: &mut bool) -> Result<(), String> {
         let db_error = |e: rusqlite::Error| ReferenceError::LocalDb(e).to_string();
         let not_done = |e: String| {
             lock(&self.state).summary.left += 1;
@@ -381,9 +425,13 @@ impl ReferenceLookup {
         let need = store::need(&lock(&self.db), track_id)
             .map_err(db_error)
             .map_err(not_done)?;
-        let (Need::New(fingerprint) | Need::Retry(fingerprint)) = need else {
-            lock(&self.state).done += 1;
-            return Ok(());
+        let fingerprint = match need {
+            Need::New(f) | Need::Retry(f) => f,
+            Need::Answered(f) if again => f,
+            Need::Answered(_) | Need::NoFingerprint => {
+                lock(&self.state).done += 1;
+                return Ok(());
+            }
         };
         let answer = match self.ask(&fingerprint, *gave_up).map_err(not_done)? {
             Ended::Answer(answer) => answer,
@@ -501,6 +549,8 @@ mod tests {
         sent: Sent,
         /// Retryable errors to answer with first.
         busy: Arc<Mutex<u32>>,
+        /// When set, "known" has no match any more, as if the data changed.
+        forgets: Arc<Mutex<bool>>,
         /// When set, each request waits for one message.
         gate: Option<Mutex<Receiver<()>>>,
     }
@@ -515,6 +565,9 @@ mod tests {
             if *busy > 0 {
                 *busy -= 1;
                 return Err(LookupError::Retryable("Busy".into()));
+            }
+            if *lock(&self.forgets) && q.fingerprint == "known" {
+                return Ok(None);
             }
             match q.fingerprint {
                 "known" => Ok(Some(a_match("Song"))),
@@ -532,6 +585,7 @@ mod tests {
         db: SharedDb,
         sent: Sent,
         busy: Arc<Mutex<u32>>,
+        forgets: Arc<Mutex<bool>>,
         events: Receiver<LookupEvent>,
     }
 
@@ -560,7 +614,7 @@ mod tests {
             gate: gate.map(Mutex::new),
             ..Fake::default()
         };
-        let (sent, busy) = (fake.sent.clone(), fake.busy.clone());
+        let (sent, busy, forgets) = (fake.sent.clone(), fake.busy.clone(), fake.forgets.clone());
         let (tx, events) = channel();
         let tx = Mutex::new(tx);
         let lookup = ReferenceLookup::new(db.clone(), Some(Box::new(fake)), backoff, move |e| {
@@ -571,14 +625,27 @@ mod tests {
             db,
             sent,
             busy,
+            forgets,
             events,
         }
     }
 
+    fn strings(ids: &[&str]) -> Vec<String> {
+        ids.iter().map(|s| (*s).into()).collect()
+    }
+
     impl Setup {
         fn start(&self, ids: &[&str]) -> Started {
-            let ids: Vec<String> = ids.iter().map(|s| (*s).into()).collect();
-            self.lookup.start(&ids).unwrap()
+            self.start_with(ids, false)
+        }
+
+        /// Starts looking these up again, whatever their answer.
+        fn start_again(&self, ids: &[&str]) -> Started {
+            self.start_with(ids, true)
+        }
+
+        fn start_with(&self, ids: &[&str], again: bool) -> Started {
+            self.lookup.start(&strings(ids), again).unwrap()
         }
 
         fn next(&self) -> LookupEvent {
@@ -612,6 +679,43 @@ mod tests {
             let started = self.start(ids);
             let (summary, tracks) = self.finish();
             (started, summary, tracks)
+        }
+
+        fn run_again(&self, ids: &[&str]) -> (Started, Summary, Vec<String>) {
+            let started = self.start_again(ids);
+            let (summary, tracks) = self.finish();
+            (started, summary, tracks)
+        }
+
+        fn reject(&self, ids: &[&str]) -> Rejected {
+            self.lookup.reject(&strings(ids)).unwrap()
+        }
+
+        fn title(&self, id: &str) -> Option<String> {
+            store::matches(&lock(&self.db), &[id.into()])
+                .unwrap()
+                .pop()
+                .and_then(|m| m.title)
+        }
+
+        /// Every Analysis Result, to check nothing changed them.
+        fn analysis_results(&self) -> Vec<Vec<String>> {
+            let conn = lock(&self.db);
+            let mut stmt = conn
+                .prepare("SELECT * FROM sb_analysis_result ORDER BY track_id, engine, aspect")
+                .unwrap();
+            let columns = stmt.column_count();
+            stmt.query_map([], |r| {
+                (0..columns)
+                    .map(|i| {
+                        r.get::<_, rusqlite::types::Value>(i)
+                            .map(|v| format!("{v:?}"))
+                    })
+                    .collect()
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap()
         }
 
         fn sent(&self) -> Vec<String> {
@@ -679,7 +783,7 @@ mod tests {
         s.lookup.set_user_key("  ").unwrap();
         assert!(!s.lookup.status().unwrap().has_user_key);
         assert!(matches!(
-            s.lookup.start(&ids),
+            s.lookup.start(&ids, false),
             Err(ReferenceError::NoUserKey)
         ));
         assert!(s.lookup.set_user_key(" new-key ").unwrap().has_user_key);
@@ -690,7 +794,7 @@ mod tests {
             )
             .unwrap();
         assert!(matches!(
-            s.lookup.start(&ids),
+            s.lookup.start(&ids, false),
             Err(ReferenceError::NotConfirmed)
         ));
         assert!(lock(&s.sent).is_empty());
@@ -706,7 +810,7 @@ mod tests {
         let reason = lookup.status().unwrap().unavailable_reason.unwrap();
         assert!(reason.contains("application key"), "{reason}");
         assert!(matches!(
-            lookup.start(&["t1".into()]),
+            lookup.start(&["t1".into()], false),
             Err(ReferenceError::NoAppKey)
         ));
     }
@@ -724,7 +828,7 @@ mod tests {
     #[test]
     fn nothing_to_look_up_starts_no_run() {
         let s = setup(&[("t1", None)]);
-        let started = s.lookup.start(&["t1".into()]).unwrap();
+        let started = s.lookup.start(&["t1".into()], false).unwrap();
         assert_eq!((started.queued, started.without_fingerprint), (0, 1));
         assert!(s.events.try_recv().is_err());
         assert!(!lock(&s.lookup.state).is_running);
@@ -880,5 +984,126 @@ mod tests {
         let s = setup(&[("t1", Some("known"))]);
         assert_eq!(s.run(&["t1", "t1"]).0.queued, 1);
         assert_eq!(s.sent().len(), 1);
+    }
+
+    #[test]
+    fn a_rejected_match_is_skipped_until_the_fingerprint_changes() {
+        let s = setup(&[("t1", Some("known")), ("t2", Some("unknown"))]);
+        s.run(&["t1", "t2"]);
+        assert_eq!(
+            s.reject(&["t1", "t2", "t1"]),
+            Rejected {
+                rejected: 1,
+                skipped: 1
+            }
+        );
+        assert_eq!(s.status("t1").as_deref(), Some("rejected"));
+        assert_eq!(s.title("t1").as_deref(), Some("Song"));
+        let started = s.start(&["t1"]);
+        assert_eq!((started.queued, started.answered), (0, 1));
+        assert_eq!(s.sent().len(), 2, "nothing more was sent");
+        // Another file: the rejection no longer applies.
+        store_fingerprint(&lock(&s.db), "t1", "unknown");
+        let (_, summary, tracks) = s.run(&["t1"]);
+        assert_eq!((summary.no_match, tracks), (1, vec!["t1".to_owned()]));
+        assert_eq!(s.status("t1").as_deref(), Some("noMatch"));
+    }
+
+    #[test]
+    fn looking_up_again_replaces_any_answer() {
+        let s = setup(&[
+            ("t1", Some("known")),
+            ("t2", Some("unknown")),
+            ("t3", Some("known")),
+            ("t4", None),
+        ]);
+        s.run(&["t1", "t2", "t3"]);
+        s.reject(&["t3"]);
+        *lock(&s.forgets) = true;
+        let (started, summary, tracks) = s.run_again(&["t1", "t2", "t3", "t4"]);
+        assert_eq!(
+            started,
+            Started {
+                queued: 3,
+                without_fingerprint: 1,
+                already: 0,
+                answered: 0
+            }
+        );
+        assert_eq!(tracks, ["t1", "t2", "t3"]);
+        assert_eq!(summary.no_match, 3);
+        assert_eq!(s.sent().len(), 6);
+        for id in ["t1", "t2", "t3"] {
+            assert_eq!(s.status(id).as_deref(), Some("noMatch"), "{id}");
+        }
+        // A rejected Track found again shows as matched again.
+        *lock(&s.forgets) = false;
+        s.run_again(&["t3"]);
+        s.reject(&["t3"]);
+        assert_eq!(s.status("t3").as_deref(), Some("rejected"));
+        assert_eq!(s.run_again(&["t3"]).1.matched, 1);
+        assert_eq!(s.status("t3").as_deref(), Some("matched"));
+    }
+
+    #[test]
+    fn a_failure_when_looking_up_again_keeps_the_earlier_answer() {
+        let s = setup(&[("t1", Some("known")), ("t2", Some("known"))]);
+        s.run(&["t1", "t2"]);
+        s.reject(&["t2"]);
+        // More than the retries: t1 uses them all, then t2 is tried once.
+        *lock(&s.busy) = 10;
+        let (_, summary, _) = s.run_again(&["t1", "t2"]);
+        assert_eq!(summary.failed, 2);
+        assert_eq!(s.status("t1").as_deref(), Some("matched"));
+        assert_eq!(s.title("t1").as_deref(), Some("Song"));
+        assert_eq!(s.status("t2").as_deref(), Some("rejected"));
+        assert_eq!(s.title("t2").as_deref(), Some("Song"));
+    }
+
+    #[test]
+    fn looking_up_again_a_track_already_waiting_marks_it_instead_of_adding_it() {
+        let s = setup(&[("t0", Some("known")), ("t1", Some("known"))]);
+        let (release, gate): (Sender<()>, _) = channel();
+        let s = over(s.db, FAST, Some(gate));
+        s.start(&["t0", "t1"]);
+        while s.sent().is_empty() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let started = s.start_again(&["t1"]);
+        assert_eq!((started.queued, started.already), (0, 1));
+        assert_eq!(lock(&s.lookup.state).pending, [("t1".to_owned(), true)]);
+        for _ in 0..2 {
+            release.send(()).unwrap();
+        }
+        let (summary, tracks) = s.finish();
+        assert_eq!((summary.matched, tracks.len()), (2, 2));
+    }
+
+    #[test]
+    fn rejecting_or_looking_up_again_leaves_analysis_results_alone() {
+        let s = setup(&[("t1", Some("known")), ("t2", Some("unknown"))]);
+        s.run(&["t1", "t2"]);
+        let before = s.analysis_results();
+        assert_eq!(before.len(), 2);
+        s.reject(&["t1", "t2"]);
+        s.run_again(&["t1", "t2"]);
+        assert_eq!(s.analysis_results(), before);
+    }
+
+    #[test]
+    fn rejecting_needs_no_key_or_consent_and_sends_nothing() {
+        let s = setup(&[("t1", Some("known"))]);
+        s.run(&["t1"]);
+        lock(&s.sent).clear();
+        s.lookup.set_user_key("").unwrap();
+        lock(&s.db)
+            .execute(
+                "DELETE FROM sb_settings WHERE key = 'reference.consent'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(s.reject(&["t1"]).rejected, 1);
+        assert!(s.sent().is_empty());
+        assert_eq!(s.status("t1").as_deref(), Some("rejected"));
     }
 }

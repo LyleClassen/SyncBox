@@ -107,12 +107,16 @@ _Avoid_: Metrics, dashboard
 What SyncBox learns about a Track from public databases. It never changes an Analysis Result or the Rekordbox Library.
 
 **Reference Lookup**:
-Finding out online which recording a Track is, from its Fingerprint. Only the user starts one, and it is never part of analysis, which works offline (ADR-0010). For each Track it ends in a match, no match, or a failure. A Track without a Fingerprint is skipped, and so is one that already has an answer for its current Fingerprint. A failure isn't an answer, so the next lookup tries that Track again.
+Finding out online which recording a Track is, from its Fingerprint. Only the user starts one, and it is never part of analysis, which works offline (ADR-0010). For each Track it ends in a match, no match, or a failure. A Track without a Fingerprint is skipped, and so is one that already has an answer for its current Fingerprint. A failure isn't an answer, so the next lookup tries that Track again. The user can also look selected Tracks up again, whatever their answer: the new answer replaces the old one, but a failure keeps the old one.
 _Avoid_: Search, scan, identify, tagging
 
 **Match**:
-The recording a Reference Lookup found for a Track: its title and artist as published, and a score from 0 to 1 for how well the Fingerprint fits. Kept with the Fingerprint that was looked up.
+The recording a Reference Lookup found for a Track: its title and artist as published, and a score from 0 to 1 for how well the Fingerprint fits. Kept with the Fingerprint that was looked up. The user can reject a Match they know is wrong.
 _Avoid_: Hit, result (that's an Analysis Result)
+
+**Rejected**:
+A Match the user said is wrong. It stays shown, marked as rejected, and never counts for or against an Engine. Lookups skip the Track until its Fingerprint changes; looking it up again is the only way to replace a rejected Match, and rejecting never changes an Analysis Result.
+_Avoid_: Dismissed, ignored, hidden, deleted
 
 **User Key**:
 The user's own AcoustID key, which they paste into Settings. AcoustID needs it for every lookup. Not the application key, which identifies SyncBox and is built in.

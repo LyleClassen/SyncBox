@@ -5,7 +5,7 @@ use std::sync::Arc;
 use tauri::{AppHandle, Manager, State};
 
 use super::ReferenceLookup;
-use super::lookup::{ReferenceError, Started, Status};
+use super::lookup::{ReferenceError, Rejected, Started, Status};
 use super::store::{self, MatchRow};
 use crate::analysis::commands::EnqueueTarget;
 use crate::library::Library;
@@ -47,20 +47,32 @@ pub async fn reference_confirm(lookup: Lookup<'_>) -> Result<Status, ReferenceEr
     blocking(move || lookup.confirm()).await
 }
 
-/// Looks these Tracks up in the background. Returns as soon as they are
-/// waiting; each sends [`REFERENCE_LOOKUP_EVENT`] as it ends.
+/// Looks these Tracks up in the background; with `again`, even those that
+/// have an answer. Returns as soon as they are waiting; each sends
+/// [`REFERENCE_LOOKUP_EVENT`] as it ends.
 #[tauri::command]
 pub async fn reference_look_up(
     app: AppHandle,
     lookup: Lookup<'_>,
     target: EnqueueTarget,
+    again: bool,
 ) -> Result<Started, ReferenceError> {
     let lookup = lookup.inner().clone();
     blocking(move || {
         let track_ids = target.track_ids(&app.state::<Library>().conn())?;
-        lookup.start(&track_ids)
+        lookup.start(&track_ids, again)
     })
     .await
+}
+
+/// Marks these Tracks' matches as wrong; those without one are skipped.
+#[tauri::command]
+pub async fn reference_reject(
+    lookup: Lookup<'_>,
+    track_ids: Vec<String>,
+) -> Result<Rejected, ReferenceError> {
+    let lookup = lookup.inner().clone();
+    blocking(move || lookup.reject(&track_ids)).await
 }
 
 /// Ends the current run, keeping what it found.
