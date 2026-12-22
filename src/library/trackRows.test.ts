@@ -162,8 +162,18 @@ describe("Unplayable Reasons", () => {
 
 describe("Analysis Results", () => {
   const results = {
-    a: { "oximedia:bpm": 124.03, "oximedia:key": "Am", "essentia:bpm": 174 },
-    b: { "oximedia:bpm": 90, "oximedia:key": "C", "essentia:bpm": 87.5 },
+    a: {
+      "oximedia:bpm": 124.03,
+      "oximedia:key": "Am",
+      "essentia:bpm": 174,
+      "essentia:key": "C",
+    },
+    b: {
+      "oximedia:bpm": 90,
+      "oximedia:key": "C",
+      "essentia:bpm": 87.5,
+      "essentia:key": "Am",
+    },
   };
   const rows = toTableRows(
     [track({ id: "a" }), track({ id: "b" }), track({ id: "c" })],
@@ -186,18 +196,30 @@ describe("Analysis Results", () => {
     expect(rows[1].oximediaBpm).toBe("90");
   });
 
+  test("essentia's key is its own column, in Camelot like oximedia's", () => {
+    expect(rows[0].essentiaKey).toBe("8B");
+    expect(rows[1].essentiaKey).toBe("8A");
+    // oximedia's key next to it is unchanged.
+    expect(rows[0].oximediaKey).toBe("8A");
+    expect(rows[1].oximediaKey).toBe("8B");
+  });
+
   test("a missing result shows as empty", () => {
     expect(rows[2].oximediaBpm).toBe("");
     expect(rows[2].oximediaKey).toBe("");
     expect(rows[2].essentiaBpm).toBe("");
+    expect(rows[2].essentiaKey).toBe("");
   });
 
   test("analysed columns sort numerically and in Camelot order", () => {
-    const ids = (sortKey: "oximediaBpm" | "essentiaBpm" | "oximediaKey") =>
+    const ids = (
+      sortKey: "oximediaBpm" | "essentiaBpm" | "oximediaKey" | "essentiaKey",
+    ) =>
       sortRows(rows, [{ sortKey, direction: "ascending" }]).map((r) => r.id);
     expect(ids("oximediaBpm")).toEqual(["b", "a", "c"]);
     expect(ids("essentiaBpm")).toEqual(["b", "a", "c"]);
     expect(ids("oximediaKey")).toEqual(["a", "b", "c"]);
+    expect(ids("essentiaKey")).toEqual(["b", "a", "c"]);
   });
 });
 

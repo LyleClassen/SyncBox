@@ -2462,6 +2462,49 @@ mod tests {
     }
 
     #[test]
+    fn essentia_key_sits_next_to_oximedia_key() {
+        let mut conn = db();
+        sync(&mut conn, &snapshot(&["t1"]));
+        let key = |engine: &str, version: &str, value: &str| NewResult {
+            engine: engine.into(),
+            engine_version: version.into(),
+            aspect: "key",
+            value: rusqlite::types::Value::Text(value.into()),
+            confidence: Some(0.8),
+        };
+        enqueue_analysis(&mut conn, &ids(&["t1"]), &all_engines(), false, 1).unwrap();
+        let item = claim_next_analysis(&mut conn, 1).unwrap().unwrap();
+        let finished = FinishedItem {
+            item_id: item.item_id,
+            track_id: "t1".into(),
+            status: "done",
+            error: None,
+            results: vec![
+                key("oximedia", "0.2.1+sb1", "Am"),
+                key("essentia", "discogs-effnet-bsdynamic-1+5", "C"),
+            ],
+            history: Vec::new(),
+            audio_sec: None,
+            timings: Vec::new(),
+            now: 1,
+        };
+        assert!(finish_analysis(&mut conn, &finished).unwrap());
+
+        let results = analysis_results(&conn, &ids(&["t1"])).unwrap();
+        let read: Vec<_> = results
+            .iter()
+            .map(|r| (r.engine.as_str(), r.aspect.as_str(), r.value.clone()))
+            .collect();
+        assert_eq!(
+            read,
+            [
+                ("essentia", "key", serde_json::json!("C")),
+                ("oximedia", "key", serde_json::json!("Am")),
+            ]
+        );
+    }
+
+    #[test]
     fn a_legacy_plain_text_genre_reads_back_as_one_label() {
         let mut conn = db();
         sync(&mut conn, &snapshot(&["t1"]));

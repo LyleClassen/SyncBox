@@ -3,9 +3,9 @@
 //! `TensorflowInputMusiCNN` mel front-end, reimplemented in Rust
 //! ([`super::mel`]). No Essentia code runs; the name is the model family's.
 //!
-//! It also computes BPM ([`super::tempo`]) and energy (0–1, [`energy`]) with
-//! its own code, which needs no model and shares nothing with the `oximedia`
-//! Engine's BPM and energy. The Engine is still unavailable as a whole when
+//! It also computes BPM ([`super::tempo`]), key ([`super::tonality`]) and
+//! energy (0–1, [`energy`]) with its own code, which needs no model and
+//! shares nothing with the `oximedia` Engine's BPM, key and energy. The Engine is still unavailable as a whole when
 //! the model is missing.
 //!
 //! Each Aspect is its own step. When one fails (BPM on too-short audio, say)
@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 
 use super::effnet::{self, CLASS_COUNT, EffnetModel, MEL_BANDS, PATCH_FRAMES};
 use super::engine::{AspectResult, Engine, EngineError, Input};
-use super::{Aspect, AspectValue, mel, tempo};
+use super::{Aspect, AspectValue, mel, tempo, tonality};
 
 pub struct Essentia;
 
@@ -30,9 +30,9 @@ pub static ESSENTIA: Essentia = Essentia;
 
 /// The model, then the Engine's own version. Bump the second part whenever
 /// the front-end or the ranking changes what is computed.
-const VERSION: &str = "discogs-effnet-bsdynamic-1+4";
+const VERSION: &str = "discogs-effnet-bsdynamic-1+5";
 
-const ASPECTS: [Aspect; 3] = [Aspect::Bpm, Aspect::Energy, Aspect::Genre];
+const ASPECTS: [Aspect; 4] = [Aspect::Bpm, Aspect::Key, Aspect::Energy, Aspect::Genre];
 
 /// Length of one energy frame, in seconds. Frames overlap by half.
 const ENERGY_FRAME_SEC: f64 = 0.05;
@@ -107,6 +107,14 @@ fn compute(input: Input, aspect: Aspect) -> Result<AspectResult, EngineError> {
     };
     match aspect {
         Aspect::Bpm => Ok(number(tempo::bpm(input.pcm, input.sample_rate)?)),
+        Aspect::Key => {
+            let (k, strength) = tonality::key(input.pcm, input.sample_rate)?;
+            Ok(AspectResult {
+                aspect,
+                value: AspectValue::Text(k.canonical()),
+                confidence: Some(strength),
+            })
+        }
         Aspect::Energy => Ok(number(energy(input.pcm, input.sample_rate)?)),
         Aspect::Genre => {
             // Only genre touches the model.
@@ -251,6 +259,7 @@ mod tests {
     use crate::analysis::MAX_RANKED;
     use crate::analysis::effnet::model_or_skip;
     use crate::analysis::tempo::tests::click_track;
+    use crate::analysis::tonality::tests::{A_MINOR, C_MAJOR, chords};
 
     /// Noise plus a 220 Hz tone, `seconds` long at `rate`.
     fn audio(rate: u32, seconds: f32) -> Vec<f32> {
@@ -301,7 +310,7 @@ mod tests {
         // Never touches the model: the folder doesn't exist.
         let pcm = audio(44_100, 4.0);
         let nowhere = Path::new("Z:/no/model/here");
-        for aspects in [&[Aspect::Key][..], &[]] {
+        for aspects in [&[Aspect::Loudness][..], &[]] {
             let mut steps = 0;
             let r = ESSENTIA
                 .analyse(input(&pcm, 44_100, Some(nowhere)), aspects, &mut |_| {
@@ -437,24 +446,90 @@ mod tests {
     }
 
     #[test]
-    fn bpm_energy_and_genre_run_as_three_steps() {
+    fn key_alone_needs_no_model() {
+        let pcm = chords(44_100, &A_MINOR, 8.0);
+        let mut steps = Vec::new();
+        let r = ESSENTIA
+            .analyse(
+                input(&pcm, 44_100, Some(Path::new("Z:/no/model/here"))),
+                &[Aspect::Key],
+                &mut |s| steps.push(s.to_vec()),
+            )
+            .unwrap();
+        assert_eq!(steps, [vec![Aspect::Key]]);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].aspect, Aspect::Key);
+        assert_eq!(r[0].value, AspectValue::Text("Am".into()));
+        let c = r[0].confidence.expect("key has a confidence");
+        assert!((0.0..=1.0).contains(&c), "{c}");
+    }
+
+    #[test]
+    fn c_major_and_a_minor_progressions_give_their_key() {
+        let nowhere = Path::new("Z:/no/model/here");
+        for rate in [44_100, 48_000] {
+            for (progression, want) in [(&C_MAJOR, "C"), (&A_MINOR, "Am")] {
+                let pcm = chords(rate, progression, 8.0);
+                let r = ESSENTIA
+                    .analyse(
+                        input(&pcm, rate, Some(nowhere)),
+                        &[Aspect::Key],
+                        &mut |_| {},
+                    )
+                    .unwrap();
+                assert_eq!(r[0].value, AspectValue::Text(want.into()), "{rate} Hz");
+            }
+        }
+    }
+
+    #[test]
+    fn too_short_audio_fails_key_but_keeps_energy() {
+        let nowhere = Path::new("Z:/no/model/here");
+        let pcm = chords(44_100, &A_MINOR, 1.0);
+        let mut steps = Vec::new();
+        let r = ESSENTIA
+            .analyse(
+                input(&pcm, 44_100, Some(nowhere)),
+                &[Aspect::Key, Aspect::Energy],
+                &mut |s| steps.push(s.to_vec()),
+            )
+            .unwrap();
+        assert_eq!(steps, [vec![Aspect::Key], vec![Aspect::Energy]]);
+        let aspects: Vec<_> = r.iter().map(|r| r.aspect).collect();
+        assert_eq!(aspects, [Aspect::Energy]);
+
+        let err = ESSENTIA
+            .analyse(
+                input(&pcm, 44_100, Some(nowhere)),
+                &[Aspect::Key],
+                &mut |_| {},
+            )
+            .unwrap_err();
+        assert!(matches!(err, EngineError::TooShort(_)), "{err:?}");
+    }
+
+    #[test]
+    fn bpm_key_energy_and_genre_run_as_four_steps() {
         let Some(dir) = model_or_skip() else { return };
         // Long enough for BPM.
         let pcm = audio(44_100, 8.0);
         let mut steps = Vec::new();
         let results = ESSENTIA
-            .analyse(
-                input(&pcm, 44_100, Some(&dir)),
-                &[Aspect::Bpm, Aspect::Energy, Aspect::Genre],
-                &mut |s| steps.push(s.to_vec()),
-            )
+            .analyse(input(&pcm, 44_100, Some(&dir)), &ASPECTS, &mut |s| {
+                steps.push(s.to_vec())
+            })
             .unwrap();
         assert_eq!(
             steps,
-            [vec![Aspect::Bpm], vec![Aspect::Energy], vec![Aspect::Genre]]
+            [
+                vec![Aspect::Bpm],
+                vec![Aspect::Key],
+                vec![Aspect::Energy],
+                vec![Aspect::Genre]
+            ]
         );
         let aspects: Vec<_> = results.iter().map(|r| r.aspect).collect();
-        assert_eq!(aspects, [Aspect::Bpm, Aspect::Energy, Aspect::Genre]);
+        assert_eq!(aspects, ASPECTS);
     }
 
     #[test]
@@ -469,7 +544,7 @@ mod tests {
             let results = ESSENTIA
                 .analyse(
                     input(&pcm, rate, Some(&dir)),
-                    &[Aspect::Key, Aspect::Genre],
+                    &[Aspect::Loudness, Aspect::Genre],
                     &mut |s| steps.push(s.to_vec()),
                 )
                 .unwrap();
