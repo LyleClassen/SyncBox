@@ -44,6 +44,8 @@ pub struct Input<'a> {
 ///
 /// Contract: [`Engine::analyse`] returns results only for Aspects it was
 /// asked for, and silently ignores requested Aspects it doesn't support.
+/// It may return results for only some of them when the others fail (the
+/// failures are dropped); an `Err` throws away the whole run's results.
 /// It may call `step` with the Aspects it is starting on, so the queue can
 /// show them; an Engine that never calls it shows every requested Aspect.
 pub trait Engine: Send + Sync {
@@ -109,8 +111,9 @@ mod tests {
         assert_eq!(s.aspects(), &[Aspect::Bitrate]);
         assert!(!s.needs_pcm(&[Aspect::Bitrate]));
         let g = engine("essentia").expect("essentia is registered");
-        assert_eq!(g.aspects(), &[Aspect::Energy, Aspect::Genre]);
-        assert_eq!(g.version(), "discogs-effnet-bsdynamic-1+3");
+        assert_eq!(g.aspects(), &[Aspect::Bpm, Aspect::Energy, Aspect::Genre]);
+        assert_eq!(g.version(), "discogs-effnet-bsdynamic-1+4");
+        assert!(g.needs_pcm(&[Aspect::Bpm]));
         assert!(g.needs_pcm(&[Aspect::Energy]));
         assert!(g.needs_pcm(&[Aspect::Genre]));
         assert!(g.licence().is_some_and(|l| l.contains("CC BY-NC-SA 4.0")));
