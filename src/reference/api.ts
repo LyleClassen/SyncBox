@@ -49,14 +49,16 @@ export interface LookupSummary {
   withValues: number;
   /** Matches AcousticBrainz publishes nothing for. */
   withoutValues: number;
-  /** Matches whose values couldn't be fetched; tried again next lookup. The
-   * match is kept, so these never count as failed. */
+  /** Matches whose values couldn't be fetched, or weren't asked for because
+   * AcousticBrainz was down; tried again next lookup. The match is kept, so
+   * these never count as failed. */
   valuesFailed: number;
   /** Matches that got genres from MusicBrainz. */
   withGenres: number;
   /** Matches MusicBrainz has no genres for. */
   withoutGenres: number;
-  /** Matches whose genres couldn't be fetched; tried again next lookup. */
+  /** Matches whose genres couldn't be fetched, or weren't asked for because
+   * MusicBrainz was down; tried again next lookup. */
   genresFailed: number;
   /** Not looked up because the run ended early. */
   left: number;
@@ -193,8 +195,8 @@ export interface AccuracyTrack {
   title: string | null;
   artist: string | null;
   outcome: AccuracyOutcome;
-  /** A number for BPM, canonical text for key, and labels for genre: the
-   * Engine's top five by rank. */
+  /** A number for BPM, canonical text for key, and labels for genre: those
+   * the Engine is judged on, by rank. */
   engineValue: number | string | string[] | null;
   /** As engineValue; for genre, MusicBrainz's genres by votes. */
   referenceValue: number | string | string[] | null;

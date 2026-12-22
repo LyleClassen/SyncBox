@@ -320,6 +320,16 @@ pub fn families(label: &str) -> &'static [Family] {
         .map_or(&[], |(_, f)| f)
 }
 
+/// How many of an Engine's top labels are compared. `oximedia` ranks only six
+/// broad genres, so its top five would match nearly any Track; it is judged
+/// on its first one.
+pub fn labels_compared(engine: &str) -> usize {
+    match engine {
+        "oximedia" => 1,
+        _ => MAX_RANKED,
+    }
+}
+
 /// The Engine's top labels against the reference genres, or `None` when
 /// either side has none, so the Track isn't compared.
 pub fn genre_outcome(engine: &[&str], reference: &[&str]) -> Option<Outcome> {

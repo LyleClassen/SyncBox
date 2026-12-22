@@ -17,7 +17,7 @@ use serde::Serialize;
 use super::{GenreVotes, acousticbrainz, genre, musicbrainz};
 use crate::analysis::key::{Key, KeyRelation};
 use crate::analysis::stats::KnownEngine;
-use crate::analysis::{Aspect, AspectValue, MAX_RANKED};
+use crate::analysis::{Aspect, AspectValue};
 
 /// How far, as a share of the Reference BPM, an Engine's BPM may be and
 /// still agree. Inclusive.
@@ -140,7 +140,7 @@ pub struct AccuracyTrack {
     pub artist: Option<String>,
     pub outcome: Outcome,
     /// A number for BPM, canonical text for key, and for genre a list of
-    /// labels: the Engine's top five by rank, the reference's by votes.
+    /// labels: those the Engine is judged on by rank, the reference's by votes.
     pub engine_value: serde_json::Value,
     pub reference_value: serde_json::Value,
 }
@@ -172,13 +172,14 @@ fn as_text(v: &Value) -> Option<&str> {
     }
 }
 
-/// An Engine's genre labels by rank: a ranked JSON list or an old plain label.
-fn engine_genres(v: &Value) -> Option<Vec<String>> {
+/// The genre labels an Engine is judged on, by rank, from a ranked JSON list
+/// or an old plain label.
+fn engine_genres(engine: &str, v: &Value) -> Option<Vec<String>> {
     match AspectValue::from_sql(Some(Aspect::Genre), v.clone(), None)? {
         AspectValue::Ranked(labels) => Some(
             labels
                 .into_iter()
-                .take(MAX_RANKED)
+                .take(genre::labels_compared(engine))
                 .map(|l| l.label)
                 .collect(),
         ),
@@ -204,7 +205,7 @@ impl ComparisonRow {
                 as_number(&self.reference_value)?,
             ),
             Aspect::Genre => {
-                let engine = engine_genres(&self.engine_value)?;
+                let engine = engine_genres(&self.engine, &self.engine_value)?;
                 let reference = reference_genres(&self.reference_value)?;
                 fn strs(l: &[String]) -> Vec<&str> {
                     l.iter().map(String::as_str).collect()
@@ -220,7 +221,7 @@ impl ComparisonRow {
 
     fn engine_json(&self) -> serde_json::Value {
         match self.aspect {
-            Aspect::Genre => labels_json(engine_genres(&self.engine_value)),
+            Aspect::Genre => labels_json(engine_genres(&self.engine, &self.engine_value)),
             _ => self.json(&self.engine_value),
         }
     }
@@ -742,6 +743,28 @@ mod tests {
             .map(|(i, l)| serde_json::json!({ "label": l, "confidence": 0.9 - i as f64 / 10.0 }))
             .collect();
         Value::Text(serde_json::to_string(&list).unwrap())
+    }
+
+    #[test]
+    fn oximedia_is_judged_on_its_first_genre_only() {
+        let conn = synced_db(&["t1", "t2"]);
+        let labels = ranked(&["electronic", "rock", "jazz", "hip-hop", "pop"]);
+        for (t, genre) in [("t1", "electronic"), ("t2", "jazz")] {
+            matched(&conn, t, None, None);
+            with_genres(&conn, t, &[(genre, 1)]);
+            result(&conn, t, "oximedia", "1", "genre", labels.clone());
+            result(&conn, t, "essentia", "1", "genre", labels.clone());
+        }
+        let acc = accuracy(&conn, &REGISTRY).unwrap();
+        let of = |engine| counts(acc.groups.iter().find(|g| g.engine == engine).unwrap());
+        use Outcome::*;
+        assert_eq!(of("oximedia"), [(Match, 1), (Related, 0), (Different, 1)]);
+        assert_eq!(of("essentia"), [(Match, 2), (Related, 0), (Different, 0)]);
+        // The list shows only the label that was judged.
+        let list = disagreements(&conn, "oximedia", "1", "genre").unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].track_id, "t2");
+        assert_eq!(list[0].engine_value, serde_json::json!(["electronic"]));
     }
 
     #[test]

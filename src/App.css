@@ -658,3 +658,10 @@ body {
   white-space: normal;
   min-width: 12em;
 }
+
+/* Long titles and artists wrap, so the outcome and values stay in view. */
+.sb-stats-table .sb-accuracy-name {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  min-width: 8em;
+}

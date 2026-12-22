@@ -242,7 +242,7 @@ function Disagreements({
           <tbody>
             {tracks.map((t) => (
               <tr key={t.trackId}>
-                <td>
+                <td className="sb-accuracy-name">
                   <button
                     type="button"
                     className="sb-accuracy-track"
@@ -252,7 +252,7 @@ function Disagreements({
                     {trackTitle(t)}
                   </button>
                 </td>
-                <td>{t.artist ?? ""}</td>
+                <td className="sb-accuracy-name">{t.artist ?? ""}</td>
                 <td>{OUTCOME_LABELS[t.outcome]}</td>
                 <td className={valueClass}>
                   {formatValue(aspect, t.engineValue)}
