@@ -652,3 +652,10 @@ body {
 .sb-accuracy-track:focus-visible {
   text-decoration-color: currentColor;
 }
+
+/* Long titles and artists wrap, so the outcome and values stay in view. */
+.sb-stats-table .sb-accuracy-name {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  min-width: 8em;
+}
