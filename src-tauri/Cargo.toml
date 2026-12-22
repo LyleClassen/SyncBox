@@ -50,6 +50,10 @@ tract-onnx = { version = "=0.23.10", default-features = false }
 # 512-point FFT of its mel front-end. Neither starts threads.
 rubato = "=5.1.0"
 realfft = "3.5"
+# The Fingerprint (ADR-0009). Pinned exactly: a change in its output would make
+# stored Fingerprints differ from new ones.
+rusty-chromaprint = "=0.3.0"
+base64 = "0.23"
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration

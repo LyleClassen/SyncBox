@@ -1229,7 +1229,9 @@ pub struct ResultRow {
     pub confidence: Option<f64>,
 }
 
-/// The stored Analysis Results of these Tracks, in request order.
+/// The stored Analysis Results of these Tracks, in request order, for the
+/// track table. Fingerprints are left out: they are kilobytes each and never
+/// shown.
 pub fn analysis_results(
     conn: &Connection,
     track_ids: &[String],
@@ -1237,11 +1239,11 @@ pub fn analysis_results(
     use rusqlite::types::Value;
     let mut stmt = conn.prepare(
         "SELECT engine, aspect, value, confidence FROM sb_analysis_result
-         WHERE track_id = ?1 ORDER BY engine, aspect",
+         WHERE track_id = ?1 AND aspect <> ?2 ORDER BY engine, aspect",
     )?;
     let mut out = Vec::new();
     for id in track_ids {
-        let rows = stmt.query_map([id], |r| {
+        let rows = stmt.query_map([id.as_str(), Aspect::Fingerprint.as_str()], |r| {
             let aspect: String = r.get(1)?;
             let confidence: Option<f64> = r.get(3)?;
             // The Aspect decides how its value reads back (ADR-0008).
@@ -2406,6 +2408,21 @@ mod tests {
             ),
             1
         );
+    }
+
+    #[test]
+    fn fingerprints_are_left_out_of_the_track_tables_results() {
+        let mut conn = db();
+        sync(&mut conn, &snapshot(&["t1"]));
+        conn.execute_batch(
+            "INSERT INTO sb_analysis_result (track_id, engine, aspect, value, engine_version, analysed_at)
+             VALUES ('t1', 'syncbox', 'bitrate', 320.0, 'v1', 1),
+                    ('t1', 'syncbox', 'fingerprint', '{}', 'v1', 1);",
+        )
+        .unwrap();
+        let results = analysis_results(&conn, &ids(&["t1"])).unwrap();
+        let aspects: Vec<_> = results.iter().map(|r| r.aspect.as_str()).collect();
+        assert_eq!(aspects, ["bitrate"]);
     }
 
     #[test]

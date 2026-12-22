@@ -1,6 +1,7 @@
 //! The built-in `syncbox` Engine: Aspects SyncBox computes itself, with no
-//! analysis crate. Today that's the bitrate, read from the file's packets
-//! with symphonia (the decoder playback uses), so it needs no decoded audio.
+//! analysis Engine crate. The bitrate is read from the file's packets with
+//! symphonia (the decoder playback uses), so it needs no decoded audio. The
+//! Fingerprint does (see [`super::fingerprint`]).
 
 use std::fs::File;
 use std::io::ErrorKind;
@@ -14,17 +15,19 @@ use symphonia::core::meta::MetadataOptions;
 use symphonia::core::probe::Hint;
 
 use super::engine::{AspectResult, Engine, EngineError, Input};
+use super::fingerprint::fingerprint;
 use super::{Aspect, AspectValue};
 
 pub struct Syncbox;
 
 pub static SYNCBOX: Syncbox = Syncbox;
 
-/// The crate version, then the Engine's own version. Bump the second part
-/// whenever the Engine changes what it computes.
-const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+sb1");
+/// SyncBox's version, the Engine's own version, then `rusty-chromaprint`'s.
+/// Bump the second part whenever the Engine changes what it computes, and the
+/// third with the pin in Cargo.toml.
+const VERSION: &str = concat!(env!("CARGO_PKG_VERSION"), "+sb2-chromaprint0.3.0");
 
-const ASPECTS: [Aspect; 1] = [Aspect::Bitrate];
+const ASPECTS: [Aspect; 2] = [Aspect::Bitrate, Aspect::Fingerprint];
 
 impl Engine for Syncbox {
     fn id(&self) -> &'static str {
@@ -39,25 +42,54 @@ impl Engine for Syncbox {
         &ASPECTS
     }
 
-    fn needs_pcm(&self, _aspects: &[Aspect]) -> bool {
-        false
+    fn needs_pcm(&self, aspects: &[Aspect]) -> bool {
+        aspects.contains(&Aspect::Fingerprint)
     }
 
     fn analyse(
         &self,
         input: Input,
         aspects: &[Aspect],
-        _step: &mut dyn FnMut(&[Aspect]),
+        step: &mut dyn FnMut(&[Aspect]),
     ) -> Result<Vec<AspectResult>, EngineError> {
-        if !aspects.contains(&Aspect::Bitrate) {
-            return Ok(Vec::new());
+        let mut out = Vec::new();
+        let mut first_error = None;
+        for aspect in ASPECTS.into_iter().filter(|a| aspects.contains(a)) {
+            step(&[aspect]);
+            match compute(aspect, input) {
+                Ok(value) => out.push(AspectResult {
+                    aspect,
+                    value,
+                    confidence: None,
+                }),
+                Err(e) => {
+                    log::warn!("syncbox could not compute {}: {e}", aspect.as_str());
+                    first_error.get_or_insert(e);
+                }
+            }
         }
-        let kbps = average_bitrate_kbps(input.path)?;
-        Ok(vec![AspectResult {
-            aspect: Aspect::Bitrate,
-            value: AspectValue::Number(kbps),
-            confidence: None,
-        }])
+        // One Aspect failing keeps the other; the run fails only when
+        // nothing could be computed.
+        match first_error {
+            Some(e) if out.is_empty() => Err(e),
+            _ => Ok(out),
+        }
+    }
+}
+
+fn compute(aspect: Aspect, input: Input) -> Result<AspectValue, EngineError> {
+    match aspect {
+        Aspect::Bitrate => average_bitrate_kbps(input.path).map(AspectValue::Number),
+        Aspect::Fingerprint => {
+            let value = fingerprint(input.pcm, input.sample_rate)?;
+            serde_json::to_string(&value)
+                .map(AspectValue::Text)
+                .map_err(|e| EngineError::Failed(e.to_string()))
+        }
+        other => Err(EngineError::Failed(format!(
+            "syncbox doesn't compute {}",
+            other.as_str()
+        ))),
     }
 }
 
@@ -133,6 +165,8 @@ pub fn average_bitrate_kbps(path: &Path) -> Result<f64, EngineError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::analysis::fingerprint::Fingerprint;
+    use crate::analysis::fingerprint::tests::tune;
     use crate::playback::test_audio::{RATE, aiff, wav_samples, write_temp};
 
     fn input(path: &Path) -> Input<'_> {
@@ -188,6 +222,53 @@ mod tests {
                 .unwrap()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn a_requested_fingerprint_is_returned_with_the_tracks_length() {
+        let pcm = tune(1, 22_050, 10);
+        let audio = Input {
+            pcm: &pcm,
+            sample_rate: 22_050,
+            ..input(Path::new("Z:/not/here.wav"))
+        };
+        let mut steps = Vec::new();
+        let results = SYNCBOX
+            .analyse(audio, &[Aspect::Fingerprint], &mut |a| {
+                steps.push(a.to_vec())
+            })
+            .unwrap();
+        assert_eq!(steps, [vec![Aspect::Fingerprint]]);
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].aspect, Aspect::Fingerprint);
+        assert_eq!(results[0].confidence, None);
+        let AspectValue::Text(json) = &results[0].value else {
+            panic!("{results:?}")
+        };
+        let stored: Fingerprint = serde_json::from_str(json).unwrap();
+        assert!(!stored.fingerprint.is_empty());
+        assert_eq!(stored.duration_sec, 10.0);
+    }
+
+    #[test]
+    fn a_track_too_short_to_fingerprint_keeps_its_bitrate() {
+        let samples = vec![0i16; RATE as usize];
+        let path = write_temp("fingerprint-short.wav", &wav_samples(1, RATE, &samples));
+        let pcm = vec![0f32; RATE as usize];
+        let audio = Input {
+            pcm: &pcm,
+            sample_rate: RATE,
+            ..input(&path)
+        };
+        let results = SYNCBOX.analyse(audio, &ASPECTS, &mut |_| {}).unwrap();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].aspect, Aspect::Bitrate);
+        // With nothing else to keep, the run fails and says why.
+        let err = SYNCBOX
+            .analyse(audio, &[Aspect::Fingerprint], &mut |_| {})
+            .unwrap_err();
+        assert!(matches!(err, EngineError::TooShort(_)), "{err}");
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

@@ -17,6 +17,7 @@ const ASPECT_LABELS: Record<string, string> = {
   dynamics: "Dynamics",
   danceability: "Danceability",
   genre: "Genre",
+  fingerprint: "Fingerprint",
 };
 
 export const aspectLabel = (aspect: string) => ASPECT_LABELS[aspect] ?? aspect;

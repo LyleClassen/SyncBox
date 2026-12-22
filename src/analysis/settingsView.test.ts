@@ -21,7 +21,7 @@ const withEssentia = (unavailableReason: string | null): EngineCatalog => ({
     {
       id: "syncbox",
       version: "1",
-      aspects: ["bitrate"],
+      aspects: ["bitrate", "fingerprint"],
       unavailableReason: null,
       licence: null,
     },
@@ -33,7 +33,7 @@ const withEssentia = (unavailableReason: string | null): EngineCatalog => ({
       licence: "MTG Discogs-EffNet · CC BY-NC-SA 4.0 (non-commercial)",
     },
   ],
-  aspects: ["bpm", "key", "bitrate", "danceability", "genre"],
+  aspects: ["bpm", "key", "bitrate", "danceability", "genre", "fingerprint"],
   cores: 8,
 });
 
@@ -72,6 +72,7 @@ describe("aspectAvailability", () => {
         ["Bitrate", ["syncbox"]],
         ["Danceability", []],
         ["Genre", ["oximedia", "essentia"]],
+        ["Fingerprint", ["syncbox"]],
       ],
     );
   });
@@ -185,6 +186,7 @@ describe("withPair", () => {
       "oximedia/key",
       "oximedia/genre",
       "syncbox/bitrate",
+      "syncbox/fingerprint",
       "essentia/genre",
     ]);
   });
