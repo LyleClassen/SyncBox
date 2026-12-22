@@ -11,6 +11,6 @@ AcousticBrainz sits behind its own interface, `ValueSource`: a recording id in, 
 - Both tables have `track_id`, so the Sync prune from ADR-0003 covers them.
 - Values are only stored for the recording the Track is matched to now. A new answer with another recording, or none, deletes the old values in the same transaction. Rejecting a Match keeps them, but the table never shows a rejected Match's values.
 - Values are fetched in the same run as the Match. A Track matched before, without values, is fetched without asking AcoustID again.
-- A failed fetch never fails the Match: it is kept and counted apart. Once AcousticBrainz is down, the rest of the run stops asking it and keeps matching, and the next lookup fetches only the values it missed. AcousticBrainz failures never count towards the two failures in a row that end a run.
+- A failed fetch never fails the Match: it is kept and counted apart. Once AcousticBrainz is down, the rest of the run stops asking it and keeps matching, and the next lookup fetches only the values it missed. The Matches it skipped are counted with the failed fetch, so the message at the end gives the real number. AcousticBrainz failures never count towards the two failures in a row that end a run.
 - AcousticBrainz limits requests with headers; when none are left in its window, SyncBox waits for it to reset, at most 60 seconds.
 - AcousticBrainz's data is CC0. Its service no longer changes, so the values a recording has now are the values it will have.

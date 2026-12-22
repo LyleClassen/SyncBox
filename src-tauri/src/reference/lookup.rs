@@ -104,8 +104,9 @@ pub struct Summary {
     pub with_values: usize,
     /// Matches AcousticBrainz publishes nothing for.
     pub without_values: usize,
-    /// Matches whose values couldn't be fetched; tried again next run. Never
-    /// counted as failed: the match is kept.
+    /// Matches whose values couldn't be fetched, or weren't asked for because
+    /// AcousticBrainz was down; tried again next run. Never counted as
+    /// failed: the match is kept.
     pub values_failed: usize,
     /// Not looked up because the run ended early.
     pub left: usize,
@@ -475,7 +476,9 @@ impl ReferenceLookup {
             Need::Answered(f) | Need::Values { fingerprint: f, .. } if again => f,
             Need::Values { recording_id, .. } if self.values.is_some() => {
                 if run.values_down {
-                    lock(&self.state).summary.left += 1;
+                    let mut state = lock(&self.state);
+                    state.summary.values_failed += 1;
+                    state.done += 1;
                     return Ok(());
                 }
                 let fetched = self
@@ -556,10 +559,13 @@ impl ReferenceLookup {
         // The match is stored, so a values problem never undoes it.
         if let Outcome::Matched(m) = &outcome
             && self.values.is_some()
-            && !run.values_down
         {
-            // The values could not be fetched; the next run tries them again.
-            self.fetch_values(track_id, &m.recording_id, run)?;
+            // Values not fetched now are tried again on the next run.
+            if run.values_down {
+                lock(&self.state).summary.values_failed += 1;
+            } else {
+                self.fetch_values(track_id, &m.recording_id, run)?;
+            }
         }
         let mut state = lock(&self.state);
         state.done += 1;
@@ -1408,8 +1414,8 @@ mod tests {
             Summary {
                 matched: 2,
                 no_match: 1,
-                values_failed: 1,
-                left: 1,
+                // t2 and t3 were skipped, and count too.
+                values_failed: 3,
                 ..Summary::default()
             }
         );
