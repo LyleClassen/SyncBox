@@ -166,6 +166,8 @@ struct State {
     pending: VecDeque<(String, bool)>,
     /// The Track being looked up.
     current: Option<String>,
+    /// The user rejected the current Track's match during its lookup.
+    is_current_rejected: bool,
     done: usize,
     waiting: Option<Waiting>,
     is_running: bool,
@@ -275,7 +277,8 @@ impl ReferenceLookup {
     }
 
     /// Marks these Tracks' matches as wrong. Those without a match are
-    /// skipped. Nothing is sent, so it needs no key or consent.
+    /// skipped. Nothing is sent, so it needs no key or consent. A rejection
+    /// also cancels looking the Track up again, or it would soon be undone.
     pub fn reject(&self, track_ids: &[String]) -> Result<Rejected, ReferenceError> {
         let mut seen = HashSet::new();
         let ids: Vec<String> = track_ids
@@ -283,10 +286,22 @@ impl ReferenceLookup {
             .filter(|id| seen.insert(*id))
             .cloned()
             .collect();
-        let rejected = store::reject(&lock(&self.db), &ids)?;
+        // Locked throughout, so a run can't store an answer in between.
+        let mut state = lock(&self.state);
+        let rejected: HashSet<String> = store::reject(&lock(&self.db), &ids)?.into_iter().collect();
+        for (id, again) in &mut state.pending {
+            *again &= !rejected.contains(id);
+        }
+        if state
+            .current
+            .as_ref()
+            .is_some_and(|id| rejected.contains(id))
+        {
+            state.is_current_rejected = true;
+        }
         Ok(Rejected {
-            rejected,
-            skipped: ids.len() - rejected,
+            rejected: rejected.len(),
+            skipped: ids.len() - rejected.len(),
         })
     }
 
@@ -416,6 +431,7 @@ impl ReferenceLookup {
                             state.summary.left = 0;
                         }
                         state.current = Some(id.clone());
+                        state.is_current_rejected = false;
                         (id, again)
                     }
                     None => {
@@ -513,15 +529,22 @@ impl ReferenceLookup {
             Err(LookupError::KeyRefused(message)) => return Err(not_done(message)),
             Err(e) => Outcome::Failed(e.to_string()),
         };
-        store::save(
-            &lock(&self.db),
-            track_id,
-            &fingerprint.fingerprint,
-            &outcome,
-            now_ms(),
-        )
-        .map_err(db_error)
-        .map_err(not_done)?;
+        let saved = {
+            let mut state = lock(&self.state);
+            if again && state.is_current_rejected {
+                // The user has just answered for this Track, so that stands.
+                state.done += 1;
+                return Ok(());
+            }
+            store::save(
+                &lock(&self.db),
+                track_id,
+                &fingerprint.fingerprint,
+                &outcome,
+                now_ms(),
+            )
+        };
+        saved.map_err(db_error).map_err(not_done)?;
         {
             let mut state = lock(&self.state);
             match &outcome {
@@ -1240,6 +1263,35 @@ mod tests {
         }
         let (summary, tracks) = s.finish();
         assert_eq!((summary.matched, tracks.len()), (2, 2));
+    }
+
+    #[test]
+    fn a_rejection_cancels_looking_the_track_up_again() {
+        let ids = ["t0", "t1", "t2"];
+        let s = setup(&ids.map(|id| (id, Some("known"))));
+        s.run(&ids);
+        let (release, gate): (Sender<()>, _) = channel();
+        let s = over(s.db, FAST, Some(gate));
+        s.start_again(&ids);
+        while s.sent().is_empty() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // t0's request is on its way, and t1 is still waiting.
+        assert_eq!(s.reject(&["t0", "t1"]).rejected, 2);
+        for _ in 0..2 {
+            release.send(()).unwrap();
+        }
+        let (summary, tracks) = s.finish();
+        assert_eq!((summary.matched, tracks), (1, vec!["t2".to_owned()]));
+        assert_eq!(s.sent().len(), 2, "t1 was never sent");
+        for id in ["t0", "t1"] {
+            assert_eq!(s.status(id).as_deref(), Some("rejected"), "{id}");
+        }
+        assert_eq!(s.status("t2").as_deref(), Some("matched"));
+        // Asking again after that still works.
+        release.send(()).unwrap();
+        assert_eq!(s.run_again(&["t0"]).1.matched, 1);
+        assert_eq!(s.status("t0").as_deref(), Some("matched"));
     }
 
     #[test]

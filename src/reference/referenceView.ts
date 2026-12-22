@@ -85,7 +85,7 @@ export function finishedMessage(summary: LookupSummary): string {
     stopped ? `Lookup stopped: ${stopped}` : "Lookup stopped.",
     matched + noMatch + failed > 0 && `Before that: ${counts}.`,
     values,
-    left > 0 && `${tracks(left)} left; look them up again to carry on.`,
+    left > 0 && `${tracks(left)} left.`,
   ]
     .filter(Boolean)
     .join(" ");
