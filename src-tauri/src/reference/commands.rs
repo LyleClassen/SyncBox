@@ -5,9 +5,10 @@ use std::sync::Arc;
 use tauri::{AppHandle, Manager, State};
 
 use super::ReferenceLookup;
+use super::accuracy::{self, AccuracyTrack, ReferenceAccuracy};
 use super::lookup::{ReferenceError, Rejected, Started, Status};
 use super::store::{self, MatchRow};
-use crate::analysis::commands::EnqueueTarget;
+use crate::analysis::commands::{EnqueueTarget, known_engines};
 use crate::library::Library;
 
 /// Event sent with a [`super::lookup::LookupEvent`] payload as a lookup runs.
@@ -89,4 +90,37 @@ pub async fn get_reference_matches(
     track_ids: Vec<String>,
 ) -> Result<Vec<MatchRow>, ReferenceError> {
     blocking(move || Ok(store::matches(&app.state::<Library>().conn(), &track_ids)?)).await
+}
+
+/// How often each Engine version agrees with the Reference BPM and key.
+#[tauri::command]
+pub async fn get_reference_accuracy(app: AppHandle) -> Result<ReferenceAccuracy, ReferenceError> {
+    blocking(move || {
+        let registry = known_engines();
+        Ok(accuracy::accuracy(
+            &app.state::<Library>().conn(),
+            &registry,
+        )?)
+    })
+    .await
+}
+
+/// The Tracks where this Engine version's `aspect` doesn't match the
+/// Reference Value.
+#[tauri::command]
+pub async fn get_reference_disagreements(
+    app: AppHandle,
+    engine: String,
+    version: String,
+    aspect: String,
+) -> Result<Vec<AccuracyTrack>, ReferenceError> {
+    blocking(move || {
+        Ok(accuracy::disagreements(
+            &app.state::<Library>().conn(),
+            &engine,
+            &version,
+            &aspect,
+        )?)
+    })
+    .await
 }

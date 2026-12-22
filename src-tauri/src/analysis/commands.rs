@@ -220,6 +220,18 @@ pub async fn analysis_snapshot(
     .unwrap_or(Err(LocalDbError::Interrupted))
 }
 
+/// The registered Engines, as the Stats and Accuracy tabs need them.
+pub fn known_engines() -> Vec<KnownEngine<'static>> {
+    engines()
+        .iter()
+        .map(|e| KnownEngine {
+            id: e.id(),
+            version: e.version(),
+            aspects: e.aspects(),
+        })
+        .collect()
+}
+
 /// How fast each Engine is at each Aspect, for the Processing tab's Stats.
 #[tauri::command]
 pub async fn analysis_stats(
@@ -227,14 +239,7 @@ pub async fn analysis_stats(
     scope: StatsScope,
 ) -> Result<AnalysisStats, LocalDbError> {
     tauri::async_runtime::spawn_blocking(move || {
-        let registry: Vec<KnownEngine> = engines()
-            .iter()
-            .map(|e| KnownEngine {
-                id: e.id(),
-                version: e.version(),
-                aspects: e.aspects(),
-            })
-            .collect();
+        let registry = known_engines();
         Ok(stats::analysis_stats(
             &app.state::<Library>().conn(),
             scope,

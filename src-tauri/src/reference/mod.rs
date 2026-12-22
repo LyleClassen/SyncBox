@@ -9,6 +9,7 @@
 //! [`ReferenceSource`] and [`ValueSource`] are the seams: tests use fake ones,
 //! and nothing else here knows about the services behind them.
 
+pub mod accuracy;
 pub mod acousticbrainz;
 pub mod acoustid;
 pub mod commands;

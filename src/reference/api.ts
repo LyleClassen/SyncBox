@@ -142,3 +142,63 @@ export const onReferenceLookup = (
   handler: (event: LookupEvent) => void,
 ): Promise<UnlistenFn> =>
   listen<LookupEvent>("reference-lookup", (e) => handler(e.payload));
+
+/** How an Engine's value compares with the Reference Value. */
+export type AccuracyOutcome = "match" | "halfOrDouble" | "related" | "different";
+
+/** What the Tracks the Accuracy tab covers have. */
+export interface AccuracyCoverage {
+  /** Answered lookups: matched, no match or rejected. Failures aren't. */
+  lookedUp: number;
+  matched: number;
+  /** Never compared: the user said the match is wrong. */
+  rejected: number;
+  /** Matched, with a Reference BPM. */
+  withBpm: number;
+  /** Matched, with a Reference key. */
+  withKey: number;
+}
+
+/** One Engine version's agreement for one Aspect. */
+export interface AccuracyGroup {
+  engine: string;
+  version: string;
+  isCurrent: boolean;
+  aspect: string;
+  /** Tracks compared: the sum of every outcome's count. */
+  compared: number;
+  /** Every outcome the Aspect can have, zeros included. */
+  outcomes: { outcome: AccuracyOutcome; count: number }[];
+}
+
+export interface ReferenceAccuracy {
+  coverage: AccuracyCoverage;
+  groups: AccuracyGroup[];
+}
+
+/** A Track where an Engine doesn't match the Reference Value. */
+export interface AccuracyTrack {
+  trackId: string;
+  title: string | null;
+  artist: string | null;
+  outcome: AccuracyOutcome;
+  /** A number for BPM, canonical text for key. */
+  engineValue: number | string | null;
+  referenceValue: number | string | null;
+}
+
+/** How often each Engine version agrees with the Reference BPM and key. */
+export const getReferenceAccuracy = () =>
+  invoke<ReferenceAccuracy>("get_reference_accuracy");
+
+/** The Tracks where an Engine version's Aspect doesn't match. */
+export const getReferenceDisagreements = (
+  engine: string,
+  version: string,
+  aspect: string,
+) =>
+  invoke<AccuracyTrack[]>("get_reference_disagreements", {
+    engine,
+    version,
+    aspect,
+  });
