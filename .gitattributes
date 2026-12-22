@@ -1,1 +1,2 @@
 src-tauri/tests/fixtures/**/*.f32 binary
+src-tauri/tests/fixtures/**/*.wav binary
