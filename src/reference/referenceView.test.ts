@@ -19,6 +19,8 @@ const match = (over: Partial<ReferenceMatch>): ReferenceMatch => ({
   valuesStatus: null,
   referenceBpm: null,
   referenceKey: null,
+  genresStatus: null,
+  referenceGenres: null,
   ...over,
 });
 
@@ -177,6 +179,9 @@ test("finishing counts each outcome, and says why it stopped", () => {
     withValues: 0,
     withoutValues: 0,
     valuesFailed: 0,
+    withGenres: 0,
+    withoutGenres: 0,
+    genresFailed: 0,
     left: 0,
     isCanceled: false,
     stopped: null,
@@ -205,6 +210,9 @@ test("finishing says what AcousticBrainz gave, and never counts its failures as 
     withValues: 2,
     withoutValues: 1,
     valuesFailed: 0,
+    withGenres: 0,
+    withoutGenres: 0,
+    genresFailed: 0,
     left: 0,
     isCanceled: false,
     stopped: null,
@@ -217,6 +225,9 @@ test("finishing says what AcousticBrainz gave, and never counts its failures as 
     withValues: 0,
     withoutValues: 0,
     valuesFailed: 3,
+    withGenres: 0,
+    withoutGenres: 0,
+    genresFailed: 0,
   });
   expect(down).toBe(
     "Lookup finished: 3 matched, 1 without a match. AcousticBrainz couldn't be reached for 3 Tracks; their values are tried again on the next lookup.",
@@ -224,5 +235,47 @@ test("finishing says what AcousticBrainz gave, and never counts its failures as 
   expect(down).not.toContain("failed");
   expect(finishedMessage({ ...counts, isCanceled: true, left: 2 })).toBe(
     "Lookup stopped. Before that: 3 matched, 1 without a match. AcousticBrainz: BPM or key for 2 Tracks, none published for 1 Track. 2 Tracks left; look them up again to carry on.",
+  );
+});
+
+test("finishing says what MusicBrainz gave, and never counts its failures as failed matches", () => {
+  const counts = {
+    matched: 3,
+    noMatch: 0,
+    failed: 0,
+    withValues: 0,
+    withoutValues: 0,
+    valuesFailed: 0,
+    withGenres: 2,
+    withoutGenres: 1,
+    genresFailed: 0,
+    left: 0,
+    isCanceled: false,
+    stopped: null,
+  };
+  expect(finishedMessage(counts)).toBe(
+    "Lookup finished: 3 matched, 0 without a match. MusicBrainz: genres for 2 Tracks, none for 1 Track.",
+  );
+  const down = finishedMessage({
+    ...counts,
+    withValues: 3,
+    withGenres: 0,
+    withoutGenres: 0,
+    genresFailed: 3,
+  });
+  expect(down).toBe(
+    "Lookup finished: 3 matched, 0 without a match. AcousticBrainz: BPM or key for 3 Tracks. MusicBrainz couldn't be reached for 3 Tracks; their genres are tried again on the next lookup.",
+  );
+  expect(down).not.toContain("failed");
+});
+
+test("a match's tooltip says when MusicBrainz couldn't be reached", () => {
+  expect(matchCell(match({ genresStatus: "none" })).tooltip).toBe(
+    "97% · Song – Artist",
+  );
+  expect(
+    matchCell(match({ valuesStatus: "none", genresStatus: "failed" })).tooltip,
+  ).toBe(
+    "97% · Song – Artist\nNo BPM or key published on AcousticBrainz.\nMusicBrainz couldn't be reached; its genres are tried again on the next lookup.",
   );
 });

@@ -1,0 +1,32 @@
+{
+  "id": "5779aa67-4ade-3884-ae87-cedc1e9dcf53",
+  "title": "Computer Games",
+  "primary-type": "Album",
+  "first-release-date": "2008-02-27",
+  "genres": [
+    {
+      "name": "deep house",
+      "count": 1,
+      "id": "7fa479e7-3d35-40d1-96f7-b619a5ca9d9f",
+      "disambiguation": ""
+    },
+    {
+      "name": "electronic",
+      "count": 1,
+      "id": "89255676-1f14-4dd8-bbad-fca839d6aff4",
+      "disambiguation": ""
+    },
+    {
+      "name": "house",
+      "count": 1,
+      "id": "a2782cb6-1cd0-477c-a61d-b3f8b42dd1b3",
+      "disambiguation": ""
+    },
+    {
+      "name": "tech house",
+      "count": 1,
+      "id": "1f9c4b4a-c43d-40bd-b806-357153641fd0",
+      "disambiguation": ""
+    }
+  ]
+}

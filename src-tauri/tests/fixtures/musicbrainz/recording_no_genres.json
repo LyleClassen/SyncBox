@@ -1,0 +1,21 @@
+{
+  "id": "0634c6b1-07e9-4a3d-98b9-39453e1cb674",
+  "title": "Overwerked Trs80 Mk2 Edit",
+  "length": 412000,
+  "first-release-date": "2008-02-27",
+  "genres": [],
+  "releases": [
+    {
+      "id": "4efddef6-1c94-4479-ac12-1210668b9beb",
+      "title": "Computer Games",
+      "status": "Official",
+      "date": "2008-02-27",
+      "release-group": {
+        "id": "5779aa67-4ade-3884-ae87-cedc1e9dcf53",
+        "title": "Computer Games",
+        "primary-type": "Album",
+        "genres": []
+      }
+    }
+  ]
+}

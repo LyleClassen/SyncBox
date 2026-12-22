@@ -92,6 +92,11 @@ export function ReferenceSettings({ status, onSaveUserKey }: Props) {
         whose data is CC0. It stopped taking submissions in 2022, so many
         recordings have none.
       </Text>
+      <Text type="supporting">
+        Genres come from{" "}
+        <Link onClick={open("https://musicbrainz.org/")}>MusicBrainz</Link>,
+        voted on by its users. They are licensed under CC BY-NC-SA 3.0.
+      </Text>
     </section>
   );
 }

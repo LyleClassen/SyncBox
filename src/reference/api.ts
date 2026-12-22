@@ -52,6 +52,12 @@ export interface LookupSummary {
   /** Matches whose values couldn't be fetched; tried again next lookup. The
    * match is kept, so these never count as failed. */
   valuesFailed: number;
+  /** Matches that got genres from MusicBrainz. */
+  withGenres: number;
+  /** Matches MusicBrainz has no genres for. */
+  withoutGenres: number;
+  /** Matches whose genres couldn't be fetched; tried again next lookup. */
+  genresFailed: number;
   /** Not looked up because the run ended early. */
   left: number;
   /** The user stopped it. */
@@ -84,6 +90,17 @@ export interface ReferenceMatch {
   referenceBpm: number | null;
   /** Canonical, as Analysis Results store keys. */
   referenceKey: string | null;
+  /** How fetching the matched recording's MusicBrainz genres last ended:
+   * "none" when it and its release group have none. Null if never fetched. */
+  genresStatus: "found" | "none" | "failed" | null;
+  /** Tagged on MusicBrainz, most votes first. */
+  referenceGenres: GenreVotes[] | null;
+}
+
+/** A genre and how many MusicBrainz users voted for it. */
+export interface GenreVotes {
+  label: string;
+  votes: number;
 }
 
 /** What rejecting matches did. */
