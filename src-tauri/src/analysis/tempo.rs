@@ -11,8 +11,10 @@
 //!    rectified again, then its mean removed.
 //! 5. The biased autocorrelation (not divided by the overlap), via an FFT.
 //! 6. Every tempo from [`MIN_BPM`] to [`MAX_BPM`] in 0.01 BPM steps scores
-//!    the sum of the autocorrelation at 1–4 beats (linearly interpolated);
-//!    the best wins, rounded to 0.01 BPM.
+//!    the sum of the autocorrelation at 1–4 beats (linearly interpolated).
+//!    The best only settles the octave (a tempo or its half or double).
+//! 7. Within ±2% of it, the unbiased autocorrelation summed over every beat
+//!    in the first half of the envelope sets the tempo, to 0.01 BPM.
 //!
 //! Like [`mel`], nothing here starts a thread.
 

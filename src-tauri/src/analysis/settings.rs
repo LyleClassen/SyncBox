@@ -254,7 +254,7 @@ mod tests {
     const ALL_ENGINES: [&str; 3] = ["oximedia", "syncbox", "essentia"];
 
     /// Every pair the registry supports, in canonical order.
-    const ALL_PAIRS: [(&str, Aspect); 8] = [
+    const ALL_PAIRS: [(&str, Aspect); 11] = [
         ("oximedia", Bpm),
         ("oximedia", Key),
         ("oximedia", Energy),
@@ -262,6 +262,9 @@ mod tests {
         ("oximedia", Dynamics),
         ("oximedia", Genre),
         ("syncbox", Bitrate),
+        ("essentia", Bpm),
+        ("essentia", Key),
+        ("essentia", Energy),
         ("essentia", Genre),
     ];
 
@@ -361,7 +364,10 @@ mod tests {
         );
         // Unreadable pairs fall back to every pair.
         write_setting(&conn, PAIRS_KEY, "{}").unwrap();
-        assert_eq!(AnalysisSettings::read(&conn, 8).unwrap().pairs.len(), 8);
+        assert_eq!(
+            AnalysisSettings::read(&conn, 8).unwrap().pairs.len(),
+            ALL_PAIRS.len()
+        );
     }
 
     #[test]
@@ -373,7 +379,12 @@ mod tests {
         // syncbox was off, so it gets no bitrate pair.
         let migrated = settings(
             &["oximedia", "essentia"],
-            &[("oximedia", Bpm), ("oximedia", Genre), ("essentia", Genre)],
+            &[
+                ("oximedia", Bpm),
+                ("oximedia", Genre),
+                ("essentia", Bpm),
+                ("essentia", Genre),
+            ],
             3,
         );
         assert_eq!(AnalysisSettings::read(&conn, 8).unwrap(), migrated);
