@@ -35,7 +35,8 @@ impl Outcome {
 #[serde(rename_all = "camelCase")]
 pub struct MatchRow {
     pub track_id: String,
-    /// `matched`, `noMatch` or `failed`.
+    /// `matched`, `noMatch`, `failed`, or `rejected`: matched, but the user
+    /// said the match is wrong. A rejected row keeps what was matched.
     pub status: String,
     pub score: Option<f64>,
     pub title: Option<String>,
@@ -63,8 +64,8 @@ pub enum Need {
     New(Fingerprint),
     /// The last lookup of this Fingerprint failed.
     Retry(Fingerprint),
-    /// This Fingerprint already has an answer.
-    Answered,
+    /// This Fingerprint already has an answer, maybe a rejected match.
+    Answered(Fingerprint),
     /// It has to be analysed first.
     NoFingerprint,
 }
@@ -82,13 +83,14 @@ pub fn need(conn: &Connection, track_id: &str) -> rusqlite::Result<Need> {
     Ok(match status.as_deref() {
         None => Need::New(f),
         Some("failed") => Need::Retry(f),
-        Some(_) => Need::Answered,
+        Some(_) => Need::Answered(f),
     })
 }
 
 /// Stores how looking up `fingerprint` ended. Nothing is stored for a Track a
-/// Sync has removed meanwhile, and a failure doesn't replace an earlier
-/// answer for the same Fingerprint.
+/// Sync has removed meanwhile. A match or no match replaces any earlier
+/// answer, a rejected match included; a failure doesn't replace an earlier
+/// answer for the same Fingerprint, so a rejected match stays rejected.
 pub fn save(
     conn: &Connection,
     track_id: &str,
@@ -131,6 +133,27 @@ pub fn save(
         ],
     )?;
     Ok(())
+}
+
+/// Marks these Tracks' matches as rejected, keeping what was matched. Only a
+/// `matched` row changes; returns which did. Touches nothing else.
+pub fn reject(conn: &Connection, track_ids: &[String]) -> rusqlite::Result<Vec<String>> {
+    // One transaction, as a commit per Track is slow for a big selection.
+    let tx = conn.unchecked_transaction()?;
+    let mut rejected = Vec::new();
+    {
+        let mut stmt = tx.prepare(
+            "UPDATE sb_reference_match SET status = 'rejected'
+             WHERE track_id = ?1 AND status = 'matched'",
+        )?;
+        for id in track_ids {
+            if stmt.execute([id])? > 0 {
+                rejected.push(id.clone());
+            }
+        }
+    }
+    tx.commit()?;
+    Ok(rejected)
 }
 
 /// The last lookup of each of these Tracks that has one, in request order.
@@ -256,7 +279,7 @@ pub(crate) mod tests {
         assert_eq!(need(), Need::Retry(f("f")));
         for answer in [Outcome::NoMatch, Outcome::Matched(a_match("Song"))] {
             save(&conn, "t1", "f", &answer, 2).unwrap();
-            assert_eq!(need(), Need::Answered);
+            assert_eq!(need(), Need::Answered(f("f")));
         }
         store_fingerprint(&conn, "t1", "other");
         assert_eq!(need(), Need::New(f("other")));
@@ -272,6 +295,53 @@ pub(crate) mod tests {
         // The file was replaced, so the old answer no longer applies.
         save(&conn, "t1", "other", &failed, 3).unwrap();
         assert_eq!(status(&conn, "t1").as_deref(), Some("failed"));
+    }
+
+    #[test]
+    fn only_a_match_can_be_rejected_and_it_keeps_what_was_matched() {
+        let conn = synced_db(&["t1", "t2", "t3", "t4"]);
+        save(&conn, "t1", "f", &Outcome::Matched(a_match("Song")), 1).unwrap();
+        save(&conn, "t2", "f", &Outcome::NoMatch, 1).unwrap();
+        save(&conn, "t3", "f", &Outcome::Failed("Busy".into()), 1).unwrap();
+        let ids: Vec<String> = ["t1", "t2", "t3", "t4"].map(String::from).into();
+        assert_eq!(reject(&conn, &ids).unwrap(), ["t1"]);
+        let rows = matches(&conn, &ids).unwrap();
+        assert_eq!(
+            rows.iter().map(|m| m.status.as_str()).collect::<Vec<_>>(),
+            ["rejected", "noMatch", "failed"]
+        );
+        assert_eq!(rows[0].title.as_deref(), Some("Song"));
+        assert_eq!(rows[0].score, Some(0.97));
+        // Rejecting again changes nothing.
+        assert!(reject(&conn, &ids).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_rejected_match_stays_until_a_new_answer_or_another_fingerprint() {
+        let conn = synced_db(&["t1"]);
+        let f = |s: &str| Fingerprint {
+            fingerprint: s.into(),
+            duration_sec: 200.0,
+        };
+        let reject_t1 = || assert_eq!(reject(&conn, &["t1".into()]).unwrap(), ["t1"]);
+        store_fingerprint(&conn, "t1", "f");
+        save(&conn, "t1", "f", &Outcome::Matched(a_match("Song")), 1).unwrap();
+        reject_t1();
+        assert_eq!(need(&conn, "t1").unwrap(), Need::Answered(f("f")));
+        // A failure keeps the rejection.
+        save(&conn, "t1", "f", &Outcome::Failed("Busy".into()), 2).unwrap();
+        assert_eq!(status(&conn, "t1").as_deref(), Some("rejected"));
+        // A new answer replaces it.
+        save(&conn, "t1", "f", &Outcome::NoMatch, 3).unwrap();
+        assert_eq!(status(&conn, "t1").as_deref(), Some("noMatch"));
+        save(&conn, "t1", "f", &Outcome::Matched(a_match("Song")), 4).unwrap();
+        reject_t1();
+        save(&conn, "t1", "f", &Outcome::Matched(a_match("Other")), 5).unwrap();
+        assert_eq!(status(&conn, "t1").as_deref(), Some("matched"));
+        // Another file: the rejection no longer applies.
+        reject_t1();
+        store_fingerprint(&conn, "t1", "other");
+        assert_eq!(need(&conn, "t1").unwrap(), Need::New(f("other")));
     }
 
     #[test]

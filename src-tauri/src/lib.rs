@@ -115,6 +115,7 @@ pub fn run() {
             refer::reference_confirm,
             refer::reference_look_up,
             refer::reference_stop,
+            refer::reference_reject,
             refer::get_reference_matches,
         ])
         .run(tauri::generate_context!())

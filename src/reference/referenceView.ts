@@ -6,6 +6,7 @@ import type {
   LookupSummary,
   ReferenceMatch,
   ReferenceStatus,
+  Rejected,
 } from "./api";
 
 const count = (n: number) => new Intl.NumberFormat("en").format(n);
@@ -20,12 +21,10 @@ export function lookupBlockedReason(
   return status.hasUserKey ? null : "Add your AcoustID user key in Settings.";
 }
 
-export function startedMessage({
-  queued,
-  withoutFingerprint,
-  already,
-  answered,
-}: LookupStarted): string {
+export function startedMessage(
+  { queued, withoutFingerprint, already, answered }: LookupStarted,
+  again = false,
+): string {
   const notes = [
     answered > 0 && `skipped ${tracks(answered)} already looked up`,
     withoutFingerprint > 0 &&
@@ -33,8 +32,20 @@ export function startedMessage({
     already > 0 && `${tracks(already)} already waiting`,
   ].filter(Boolean);
   const head =
-    queued > 0 ? `Looking up ${tracks(queued)}` : "Nothing to look up";
+    queued > 0
+      ? `Looking up ${tracks(queued)}${again ? " again" : ""}`
+      : "Nothing to look up";
   return [head, ...notes].join("; ");
+}
+
+export function rejectedMessage({ rejected, skipped }: Rejected): string {
+  const head =
+    rejected > 0
+      ? `Rejected ${rejected === 1 ? "1 match" : `${count(rejected)} matches`}`
+      : "Nothing to reject";
+  return [head, skipped > 0 && `skipped ${tracks(skipped)} without a match`]
+    .filter(Boolean)
+    .join("; ");
 }
 
 export function finishedMessage({
@@ -56,7 +67,7 @@ export function finishedMessage({
   return [
     stopped ? `Lookup stopped: ${stopped}` : "Lookup stopped.",
     matched + noMatch + failed > 0 && `Before that: ${counts}.`,
-    left > 0 && `${tracks(left)} left; look them up again to carry on.`,
+    left > 0 && `${tracks(left)} left.`,
   ]
     .filter(Boolean)
     .join(" ");
@@ -87,12 +98,15 @@ export interface MatchCell {
   tooltip: string | null;
 }
 
+const recordingName = (match: ReferenceMatch) =>
+  [match.title ?? "Untitled recording", match.artist]
+    .filter(Boolean)
+    .join(" – ");
+
 export function matchCell(match: ReferenceMatch | undefined): MatchCell {
   switch (match?.status) {
     case "matched": {
-      const name = [match.title ?? "Untitled recording", match.artist]
-        .filter(Boolean)
-        .join(" – ");
+      const name = recordingName(match);
       // The score first, so a long name can't push it out of sight.
       const text =
         match.score == null
@@ -100,11 +114,20 @@ export function matchCell(match: ReferenceMatch | undefined): MatchCell {
           : `${Math.round(match.score * 100)}% · ${name}`;
       return { text, name, rank: 0, tooltip: text };
     }
+    case "rejected": {
+      const name = recordingName(match);
+      return {
+        text: `Rejected · ${name}`,
+        name,
+        rank: 1,
+        tooltip: `Rejected: ${name}`,
+      };
+    }
     case "noMatch":
-      return { text: "No match", name: "", rank: 1, tooltip: null };
+      return { text: "No match", name: "", rank: 2, tooltip: null };
     case "failed":
-      return { text: "Failed", name: "", rank: 2, tooltip: match.error };
+      return { text: "Failed", name: "", rank: 3, tooltip: match.error };
     default:
-      return { text: "Not looked up", name: "", rank: 3, tooltip: null };
+      return { text: "Not looked up", name: "", rank: 4, tooltip: null };
   }
 }

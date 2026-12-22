@@ -135,8 +135,8 @@ CREATE TABLE IF NOT EXISTS sb_analysis_phase_timing (
 CREATE INDEX IF NOT EXISTS sb_analysis_phase_timing_run ON sb_analysis_phase_timing (run_id);
 CREATE TABLE IF NOT EXISTS sb_reference_match (
     track_id     TEXT PRIMARY KEY,  -- Rekordbox Track id (ADR-0003)
-    status       TEXT NOT NULL,     -- matched | noMatch | failed
-    acoustid     TEXT,              -- matched only, down to artist
+    status       TEXT NOT NULL,     -- matched | noMatch | failed | rejected
+    acoustid     TEXT,              -- matched or rejected only, down to artist
     score        REAL,              -- 0-1
     recording_id TEXT,              -- MusicBrainz recording
     title        TEXT,

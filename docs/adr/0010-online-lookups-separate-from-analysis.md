@@ -19,4 +19,5 @@ Both are sent as headers, so they stay out of URLs. AcoustID's own error message
 - A refused key ends the whole run, and no Track is marked as failed for it.
 - There is no stored queue of lookups. Each answer is stored as it arrives, and starting again skips the Tracks that have one, so stopping or closing SyncBox loses nothing. A run never starts by itself after a restart, because the user starts every lookup.
 - A busy service or a lost connection makes the run wait 5 seconds, then twice as long each time, up to 160. After that the Track is marked as failed. If the next Track fails too, the run ends and leaves the rest as they were. Tracks that failed before go last, so they can't hold up the others.
+- An answer, a rejected Match included, is only replaced when the user looks the Track up again or its Fingerprint changes. A failure never replaces an answer, even when looking up again.
 - Lookups are only as available as AcoustID, whose free service is for non-commercial use.

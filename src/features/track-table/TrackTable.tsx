@@ -269,8 +269,11 @@ interface Props {
   onAnalysePlaylist?: () => void;
   /** Why Analyse is unavailable (nothing enabled in Settings), if it is. */
   analyseDisabledReason?: string | null;
-  /** Find out which recordings these Tracks are. */
-  onLookUp: (trackIds: string[]) => void;
+  /** Find out which recordings these Tracks are; with `again`, replace the
+   * answers they have. */
+  onLookUp: (trackIds: string[], again: boolean) => void;
+  /** Mark these Tracks' matches as wrong. */
+  onReject: (trackIds: string[]) => void;
   /** Why Tracks can't be looked up, if they can't. */
   lookUpDisabledReason?: string | null;
   /** Changes when another list is shown; clears the selection. */
@@ -291,6 +294,7 @@ export function TrackTable({
   onAnalysePlaylist,
   analyseDisabledReason,
   onLookUp,
+  onReject,
   lookUpDisabledReason,
   listKey,
   optionalColumns,
@@ -328,6 +332,12 @@ export function TrackTable({
 
   const sorted = useMemo(() => sortRows(rows, sort), [rows, sort]);
   const rowIds = useMemo(() => sorted.map((r) => r.id), [sorted]);
+  const matchedIds = useMemo(
+    () =>
+      new Set(rows.filter((r) => r.matchStatus === "matched").map((r) => r.id)),
+    [rows],
+  );
+  const menuMatches = menuIds.filter((id) => matchedIds.has(id)).length;
   const selection = useRowSelection(rowIds, listKey);
   const {
     onRowClick,
@@ -427,7 +437,29 @@ export function TrackTable({
               }
               isDisabled={!!lookUpDisabledReason}
               description={lookUpDisabledReason ?? "Identify it with AcoustID"}
-              onClick={() => onLookUp(menuIds)}
+              onClick={() => onLookUp(menuIds, false)}
+            />
+            <ContextMenuItem
+              label={
+                menuIds.length > 1
+                  ? `Look up ${menuIds.length} recordings again`
+                  : "Look up again"
+              }
+              isDisabled={!!lookUpDisabledReason}
+              description={lookUpDisabledReason ?? "Replace the stored answer"}
+              onClick={() => onLookUp(menuIds, true)}
+            />
+            <ContextMenuItem
+              label={
+                menuMatches > 1
+                  ? `Reject ${menuMatches} matches`
+                  : "Reject match"
+              }
+              isDisabled={menuMatches === 0}
+              description={
+                menuMatches === 0 ? "No match to reject" : "The match is wrong"
+              }
+              onClick={() => onReject(menuIds)}
             />
             {onAnalysePlaylist && (
               <>

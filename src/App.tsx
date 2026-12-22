@@ -128,6 +128,10 @@ export default function App() {
         ),
       [lookupToast],
     ),
+    onRejected: useCallback(
+      (body: string) => lookupToast("info", body),
+      [lookupToast],
+    ),
     onError: useCallback(
       (body: string) => lookupToast("error", body),
       [lookupToast],
@@ -209,7 +213,8 @@ export default function App() {
   );
   const { lookUp } = reference;
   const lookUpTracks = useCallback(
-    (trackIds: string[]) => lookUp({ kind: "tracks", trackIds }),
+    (trackIds: string[], again: boolean) =>
+      lookUp({ kind: "tracks", trackIds }, again),
     [lookUp],
   );
   const analysePlaylist = useCallback(
@@ -414,6 +419,7 @@ export default function App() {
           }
           analyseDisabledReason={analysisSettings.blockedReason}
           onLookUp={lookUpTracks}
+          onReject={reference.reject}
           lookUpDisabledReason={reference.blockedReason}
           listKey={selectedId}
           optionalColumns={optionalColumns.visible}
