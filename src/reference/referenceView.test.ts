@@ -16,6 +16,9 @@ const match = (over: Partial<ReferenceMatch>): ReferenceMatch => ({
   title: "Song",
   artist: "Artist",
   error: null,
+  valuesStatus: null,
+  referenceBpm: null,
+  referenceKey: null,
   ...over,
 });
 
@@ -67,6 +70,22 @@ describe("matchCell", () => {
     expect(cells[1].tooltip).toBe("Rejected: Song – Artist");
     expect(cells[1].name).toBe("Song – Artist");
     expect(cells[3].tooltip).toBe("Busy");
+  });
+
+  test("a match's tooltip says when AcousticBrainz had nothing or couldn't be reached", () => {
+    expect(matchCell(match({ valuesStatus: "found" })).tooltip).toBe(
+      "97% · Song – Artist",
+    );
+    expect(matchCell(match({ valuesStatus: "none" })).tooltip).toBe(
+      "97% · Song – Artist\nNo BPM or key published on AcousticBrainz.",
+    );
+    expect(matchCell(match({ valuesStatus: "failed" })).tooltip).toContain(
+      "tried again on the next lookup",
+    );
+    // The text itself stays the same.
+    expect(matchCell(match({ valuesStatus: "none" })).text).toBe(
+      "97% · Song – Artist",
+    );
   });
 });
 
@@ -155,6 +174,9 @@ test("finishing counts each outcome, and says why it stopped", () => {
     matched: 3,
     noMatch: 1,
     failed: 0,
+    withValues: 0,
+    withoutValues: 0,
+    valuesFailed: 0,
     left: 0,
     isCanceled: false,
     stopped: null,
@@ -172,5 +194,35 @@ test("finishing counts each outcome, and says why it stopped", () => {
   );
   expect(finishedMessage({ ...counts, isCanceled: true, left: 5 })).toBe(
     "Lookup stopped. Before that: 3 matched, 1 without a match. 5 Tracks left; look them up again to carry on.",
+  );
+});
+
+test("finishing says what AcousticBrainz gave, and never counts its failures as failed matches", () => {
+  const counts = {
+    matched: 3,
+    noMatch: 1,
+    failed: 0,
+    withValues: 2,
+    withoutValues: 1,
+    valuesFailed: 0,
+    left: 0,
+    isCanceled: false,
+    stopped: null,
+  };
+  expect(finishedMessage(counts)).toBe(
+    "Lookup finished: 3 matched, 1 without a match. AcousticBrainz: BPM or key for 2 Tracks, none published for 1 Track.",
+  );
+  const down = finishedMessage({
+    ...counts,
+    withValues: 0,
+    withoutValues: 0,
+    valuesFailed: 3,
+  });
+  expect(down).toBe(
+    "Lookup finished: 3 matched, 1 without a match. AcousticBrainz couldn't be reached for 3 Tracks; their values are tried again on the next lookup.",
+  );
+  expect(down).not.toContain("failed");
+  expect(finishedMessage({ ...counts, isCanceled: true, left: 2 })).toBe(
+    "Lookup stopped. Before that: 3 matched, 1 without a match. AcousticBrainz: BPM or key for 2 Tracks, none published for 1 Track. 2 Tracks left; look them up again to carry on.",
   );
 });

@@ -86,6 +86,12 @@ export function ReferenceSettings({ status, onSaveUserKey }: Props) {
         <Link onClick={open("https://acoustid.org/")}>AcoustID</Link>, a free
         service for non-commercial use. Its data is licensed under CC BY-SA 3.0.
       </Text>
+      <Text type="supporting">
+        BPM and key are published values from{" "}
+        <Link onClick={open("https://acousticbrainz.org/")}>AcousticBrainz</Link>,
+        whose data is CC0. It stopped taking submissions in 2022, so many
+        recordings have none.
+      </Text>
     </section>
   );
 }

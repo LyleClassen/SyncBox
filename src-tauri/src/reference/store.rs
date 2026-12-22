@@ -1,10 +1,12 @@
 //! What Reference Lookup keeps in the Local DB: each Track's match, the
-//! user's AcoustID key, and whether they agreed to lookups.
+//! Reference Values published for it, the user's AcoustID key, and whether
+//! they agreed to lookups.
 
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 
-use super::Match;
+use super::acousticbrainz::SOURCE;
+use super::{Match, ReferenceValues};
 use crate::analysis::Aspect;
 use crate::analysis::fingerprint::Fingerprint;
 use crate::library::local_db::{read_setting, write_setting};
@@ -43,6 +45,13 @@ pub struct MatchRow {
     pub artist: Option<String>,
     /// Why it failed.
     pub error: Option<String>,
+    /// How fetching the matched recording's Reference Values last ended:
+    /// `found`, `none` (nothing published) or `failed`. None when never
+    /// fetched.
+    pub values_status: Option<String>,
+    pub reference_bpm: Option<f64>,
+    /// Canonical, as Analysis Results store keys.
+    pub reference_key: Option<String>,
 }
 
 /// A Track's stored Fingerprint, if it has a readable one.
@@ -66,6 +75,14 @@ pub enum Need {
     Retry(Fingerprint),
     /// This Fingerprint already has an answer, maybe a rejected match.
     Answered(Fingerprint),
+    /// Matched, but the recording's Reference Values were never fetched, or
+    /// fetching them failed. Needs no new AcoustID request.
+    Values {
+        fingerprint: Fingerprint,
+        recording_id: String,
+        /// The last fetch failed.
+        failed_before: bool,
+    },
     /// It has to be analysed first.
     NoFingerprint,
 }
@@ -74,15 +91,33 @@ pub fn need(conn: &Connection, track_id: &str) -> rusqlite::Result<Need> {
     let Some(f) = fingerprint(conn, track_id)? else {
         return Ok(Need::NoFingerprint);
     };
-    let status: Option<String> = conn
+    let row: Option<(String, Option<String>)> = conn
         .prepare_cached(
-            "SELECT status FROM sb_reference_match WHERE track_id = ?1 AND fingerprint = ?2",
+            "SELECT status, recording_id FROM sb_reference_match
+             WHERE track_id = ?1 AND fingerprint = ?2",
         )?
-        .query_row([track_id, &f.fingerprint], |r| r.get(0))
+        .query_row([track_id, &f.fingerprint], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
-    Ok(match status.as_deref() {
+    Ok(match row {
         None => Need::New(f),
-        Some("failed") => Need::Retry(f),
+        Some((status, _)) if status == "failed" => Need::Retry(f),
+        Some((status, Some(recording_id))) if status == "matched" => {
+            let fetched: Option<String> = conn
+                .prepare_cached(
+                    "SELECT status FROM sb_reference_fetch
+                     WHERE track_id = ?1 AND source = ?2 AND recording_id = ?3",
+                )?
+                .query_row([track_id, SOURCE, &recording_id], |r| r.get(0))
+                .optional()?;
+            match fetched.as_deref() {
+                None | Some("failed") => Need::Values {
+                    fingerprint: f,
+                    recording_id,
+                    failed_before: fetched.is_some(),
+                },
+                Some(_) => Need::Answered(f),
+            }
+        }
         Some(_) => Need::Answered(f),
     })
 }
@@ -91,6 +126,8 @@ pub fn need(conn: &Connection, track_id: &str) -> rusqlite::Result<Need> {
 /// Sync has removed meanwhile. A match or no match replaces any earlier
 /// answer, a rejected match included; a failure doesn't replace an earlier
 /// answer for the same Fingerprint, so a rejected match stays rejected.
+/// When the answer is replaced, the Reference Values of any other recording
+/// go with it; a failure that keeps the answer keeps its values too.
 pub fn save(
     conn: &Connection,
     track_id: &str,
@@ -106,7 +143,8 @@ pub fn save(
         Outcome::Failed(e) => Some(e),
         _ => None,
     };
-    conn.execute(
+    let tx = conn.unchecked_transaction()?;
+    let changed = tx.execute(
         "INSERT INTO sb_reference_match
              (track_id, status, acoustid, score, recording_id, title, artist, error,
               fingerprint, looked_up_at)
@@ -132,7 +170,88 @@ pub fn save(
             now_ms,
         ],
     )?;
-    Ok(())
+    // Only when the row really changed: a kept answer keeps its values.
+    if changed > 0 {
+        let recording_id = found.map(|m| &m.recording_id);
+        for table in ["sb_reference_value", "sb_reference_fetch"] {
+            tx.execute(
+                &format!("DELETE FROM {table} WHERE track_id = ?1 AND recording_id IS NOT ?2"),
+                params![track_id, recording_id],
+            )?;
+        }
+    }
+    tx.commit()
+}
+
+/// Stores how fetching `recording_id`'s Reference Values ended; `Ok(None)`
+/// means nothing is published. An answer replaces the Track's earlier values;
+/// a failure keeps them. Nothing is stored for a Track a Sync has removed, or
+/// one matched to another recording meanwhile.
+pub fn save_values(
+    conn: &Connection,
+    track_id: &str,
+    recording_id: &str,
+    result: &Result<Option<ReferenceValues>, String>,
+    now_ms: i64,
+) -> rusqlite::Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    let current: bool = tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sb_reference_match m JOIN rb_track t ON t.id = m.track_id
+                        WHERE m.track_id = ?1 AND m.recording_id = ?2)",
+        [track_id, recording_id],
+        |r| r.get(0),
+    )?;
+    if !current {
+        return Ok(());
+    }
+    let (status, error) = match result {
+        Ok(Some(_)) => ("found", None),
+        Ok(None) => ("none", None),
+        Err(e) => ("failed", Some(e)),
+    };
+    tx.execute(
+        "INSERT OR REPLACE INTO sb_reference_fetch
+             (track_id, source, recording_id, status, error, fetched_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![track_id, SOURCE, recording_id, status, error, now_ms],
+    )?;
+    if let Ok(values) = result {
+        tx.execute(
+            "DELETE FROM sb_reference_value WHERE track_id = ?1 AND source = ?2",
+            [track_id, SOURCE],
+        )?;
+        if let Some(v) = values {
+            let mut insert = tx.prepare(
+                "INSERT INTO sb_reference_value
+                     (track_id, source, aspect, value, recording_id, submissions, fetched_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            let submissions = i64::try_from(v.submissions).unwrap_or(i64::MAX);
+            if let Some(bpm) = v.bpm {
+                insert.execute(params![
+                    track_id,
+                    SOURCE,
+                    Aspect::Bpm.as_str(),
+                    bpm,
+                    recording_id,
+                    submissions,
+                    now_ms
+                ])?;
+            }
+            if let Some(key) = &v.key {
+                insert.execute(params![
+                    track_id,
+                    SOURCE,
+                    Aspect::Key.as_str(),
+                    key,
+                    recording_id,
+                    submissions,
+                    now_ms
+                ])?;
+            }
+        }
+    }
+    tx.commit()
 }
 
 /// Marks these Tracks' matches as rejected, keeping what was matched. Only a
@@ -151,14 +270,25 @@ pub fn reject(conn: &Connection, track_ids: &[String]) -> rusqlite::Result<usize
 
 /// The last lookup of each of these Tracks that has one, in request order.
 pub fn matches(conn: &Connection, track_ids: &[String]) -> rusqlite::Result<Vec<MatchRow>> {
+    // Only what was fetched for the recording matched now.
     let mut stmt = conn.prepare(
-        "SELECT track_id, status, score, title, artist, error
-         FROM sb_reference_match WHERE track_id = ?1",
+        "SELECT m.track_id, m.status, m.score, m.title, m.artist, m.error, f.status,
+                (SELECT value FROM sb_reference_value v
+                 WHERE v.track_id = m.track_id AND v.source = ?2 AND v.aspect = ?3
+                   AND v.recording_id = m.recording_id),
+                (SELECT value FROM sb_reference_value v
+                 WHERE v.track_id = m.track_id AND v.source = ?2 AND v.aspect = ?4
+                   AND v.recording_id = m.recording_id)
+         FROM sb_reference_match m
+         LEFT JOIN sb_reference_fetch f
+             ON f.track_id = m.track_id AND f.source = ?2 AND f.recording_id = m.recording_id
+         WHERE m.track_id = ?1",
     )?;
     let mut out = Vec::new();
     for id in track_ids {
+        let query = params![id, SOURCE, Aspect::Bpm.as_str(), Aspect::Key.as_str()];
         out.extend(
-            stmt.query_row([id], |r| {
+            stmt.query_row(query, |r| {
                 Ok(MatchRow {
                     track_id: r.get(0)?,
                     status: r.get(1)?,
@@ -166,6 +296,9 @@ pub fn matches(conn: &Connection, track_ids: &[String]) -> rusqlite::Result<Vec<
                     title: r.get(3)?,
                     artist: r.get(4)?,
                     error: r.get(5)?,
+                    values_status: r.get(6)?,
+                    reference_bpm: r.get(7)?,
+                    reference_key: r.get(8)?,
                 })
             })
             .optional()?,
@@ -251,6 +384,9 @@ pub(crate) mod tests {
                 title: Some("Song".into()),
                 artist: Some("Artist".into()),
                 error: None,
+                values_status: None,
+                reference_bpm: None,
+                reference_key: None,
             }]
         );
         save(&conn, "t1", "f", &Outcome::NoMatch, 3).unwrap();
@@ -270,10 +406,11 @@ pub(crate) mod tests {
         assert_eq!(need(), Need::New(f("f")));
         save(&conn, "t1", "f", &Outcome::Failed("Busy".into()), 1).unwrap();
         assert_eq!(need(), Need::Retry(f("f")));
-        for answer in [Outcome::NoMatch, Outcome::Matched(a_match("Song"))] {
-            save(&conn, "t1", "f", &answer, 2).unwrap();
-            assert_eq!(need(), Need::Answered(f("f")));
-        }
+        save(&conn, "t1", "f", &Outcome::NoMatch, 2).unwrap();
+        assert_eq!(need(), Need::Answered(f("f")));
+        save(&conn, "t1", "f", &Outcome::Matched(a_match("Song")), 2).unwrap();
+        save_values(&conn, "t1", "r", &Ok(None), 2).unwrap();
+        assert_eq!(need(), Need::Answered(f("f")));
         store_fingerprint(&conn, "t1", "other");
         assert_eq!(need(), Need::New(f("other")));
     }
@@ -348,6 +485,165 @@ pub(crate) mod tests {
         // A lookup that ends after its Track is gone stores nothing.
         save(&conn, "t2", "f", &Outcome::NoMatch, 1).unwrap();
         assert!(status(&conn, "t2").is_none());
+    }
+
+    pub(crate) fn published(bpm: f64, key: &str) -> Result<Option<ReferenceValues>, String> {
+        Ok(Some(ReferenceValues {
+            bpm: Some(bpm),
+            key: Some(key.into()),
+            submissions: 3,
+        }))
+    }
+
+    fn match_to(recording_id: &str) -> Outcome {
+        Outcome::Matched(Match {
+            recording_id: recording_id.into(),
+            ..a_match("Song")
+        })
+    }
+
+    fn values_of(
+        conn: &Connection,
+        track_id: &str,
+    ) -> (Option<String>, Option<f64>, Option<String>) {
+        let row = matches(conn, &[track_id.into()]).unwrap().pop().unwrap();
+        (row.values_status, row.reference_bpm, row.reference_key)
+    }
+
+    fn value_rows(conn: &Connection, track_id: &str) -> i64 {
+        conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM sb_reference_value WHERE track_id = ?1)
+                  + (SELECT COUNT(*) FROM sb_reference_fetch WHERE track_id = ?1)",
+            [track_id],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_match_needs_its_values_until_they_are_fetched() {
+        let conn = synced_db(&["t1"]);
+        let f = Fingerprint {
+            fingerprint: "f".into(),
+            duration_sec: 200.0,
+        };
+        let values = |failed_before| Need::Values {
+            fingerprint: f.clone(),
+            recording_id: "r".into(),
+            failed_before,
+        };
+        store_fingerprint(&conn, "t1", "f");
+        // Matched before Reference Values existed: no fetch row.
+        save(&conn, "t1", "f", &match_to("r"), 1).unwrap();
+        assert_eq!(need(&conn, "t1").unwrap(), values(false));
+        save_values(&conn, "t1", "r", &Err("Down".into()), 2).unwrap();
+        assert_eq!(need(&conn, "t1").unwrap(), values(true));
+        save_values(&conn, "t1", "r", &published(128.0, "Am"), 3).unwrap();
+        assert_eq!(need(&conn, "t1").unwrap(), Need::Answered(f.clone()));
+        save_values(&conn, "t1", "r", &Ok(None), 3).unwrap();
+        assert_eq!(need(&conn, "t1").unwrap(), Need::Answered(f.clone()));
+        // A fetch for another recording doesn't count.
+        save(&conn, "t1", "f", &match_to("r2"), 4).unwrap();
+        assert_eq!(
+            need(&conn, "t1").unwrap(),
+            Need::Values {
+                fingerprint: f.clone(),
+                recording_id: "r2".into(),
+                failed_before: false,
+            }
+        );
+        // A rejected match needs nothing.
+        reject(&conn, &["t1".into()]).unwrap();
+        assert_eq!(need(&conn, "t1").unwrap(), Need::Answered(f));
+    }
+
+    #[test]
+    fn values_are_stored_and_replaced() {
+        let conn = synced_db(&["t1"]);
+        save(&conn, "t1", "f", &match_to("r"), 1).unwrap();
+        assert_eq!(values_of(&conn, "t1"), (None, None, None));
+        save_values(&conn, "t1", "r", &published(128.5, "F#m"), 2).unwrap();
+        assert_eq!(
+            values_of(&conn, "t1"),
+            (Some("found".into()), Some(128.5), Some("F#m".into()))
+        );
+        // A failure keeps the values.
+        save_values(&conn, "t1", "r", &Err("Down".into()), 3).unwrap();
+        assert_eq!(
+            values_of(&conn, "t1"),
+            (Some("failed".into()), Some(128.5), Some("F#m".into()))
+        );
+        // Only a BPM published now: the old key goes.
+        let bpm_only = Ok(Some(ReferenceValues {
+            bpm: Some(90.0),
+            key: None,
+            submissions: 1,
+        }));
+        save_values(&conn, "t1", "r", &bpm_only, 4).unwrap();
+        assert_eq!(
+            values_of(&conn, "t1"),
+            (Some("found".into()), Some(90.0), None)
+        );
+        save_values(&conn, "t1", "r", &Ok(None), 5).unwrap();
+        assert_eq!(values_of(&conn, "t1"), (Some("none".into()), None, None));
+    }
+
+    #[test]
+    fn a_new_answer_with_another_recording_clears_the_values_and_a_failure_keeps_them() {
+        let conn = synced_db(&["t1"]);
+        save(&conn, "t1", "f", &match_to("r"), 1).unwrap();
+        save_values(&conn, "t1", "r", &published(128.0, "Am"), 2).unwrap();
+        // A failed lookup of the same Fingerprint keeps the answer and its values.
+        save(&conn, "t1", "f", &Outcome::Failed("Busy".into()), 3).unwrap();
+        assert_eq!(values_of(&conn, "t1").1, Some(128.0));
+        // The same recording again keeps them too.
+        save(&conn, "t1", "f", &match_to("r"), 4).unwrap();
+        assert_eq!(value_rows(&conn, "t1"), 3);
+        // Another recording: they were published for the old one.
+        save(&conn, "t1", "f", &match_to("r2"), 5).unwrap();
+        assert_eq!(value_rows(&conn, "t1"), 0);
+        save_values(&conn, "t1", "r2", &published(100.0, "C"), 6).unwrap();
+        save(&conn, "t1", "f", &Outcome::NoMatch, 7).unwrap();
+        assert_eq!(value_rows(&conn, "t1"), 0);
+    }
+
+    #[test]
+    fn values_for_a_removed_track_or_another_recording_are_not_stored() {
+        let mut conn = synced_db(&["t1", "t2"]);
+        save(&conn, "t1", "f", &match_to("r"), 1).unwrap();
+        save(&conn, "t2", "f", &match_to("r"), 1).unwrap();
+        // Matched to another recording while the fetch was on its way.
+        save_values(&conn, "t1", "old", &published(128.0, "Am"), 2).unwrap();
+        assert_eq!(value_rows(&conn, "t1"), 0);
+        // Never matched.
+        save_values(&conn, "t3", "r", &published(128.0, "Am"), 2).unwrap();
+        assert_eq!(value_rows(&conn, "t3"), 0);
+        resync(&mut conn, &["t1"]);
+        save_values(&conn, "t2", "r", &published(128.0, "Am"), 2).unwrap();
+        assert_eq!(value_rows(&conn, "t2"), 0);
+    }
+
+    #[test]
+    fn a_sync_drops_only_removed_tracks_values() {
+        let mut conn = synced_db(&["t1", "t2"]);
+        for id in ["t1", "t2"] {
+            save(&conn, id, "f", &match_to("r"), 1).unwrap();
+            save_values(&conn, id, "r", &published(128.0, "Am"), 2).unwrap();
+        }
+        resync(&mut conn, &["t1"]);
+        assert_eq!(value_rows(&conn, "t1"), 3);
+        assert_eq!(value_rows(&conn, "t2"), 0);
+    }
+
+    #[test]
+    fn values_are_never_analysis_results() {
+        let conn = synced_db(&["t1"]);
+        save(&conn, "t1", "f", &match_to("r"), 1).unwrap();
+        save_values(&conn, "t1", "r", &published(128.0, "Am"), 2).unwrap();
+        let results: i64 = conn
+            .query_row("SELECT COUNT(*) FROM sb_analysis_result", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(results, 0);
     }
 
     #[test]

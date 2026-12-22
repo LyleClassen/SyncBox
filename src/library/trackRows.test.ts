@@ -350,6 +350,9 @@ describe("the match column", () => {
     title: "Song",
     artist: null,
     error: null,
+    valuesStatus: null,
+    referenceBpm: null,
+    referenceKey: null,
     ...over,
   });
   const rows = toTableRows(
@@ -398,6 +401,91 @@ describe("the match column", () => {
       "none",
       "failed",
       "never",
+    ]);
+  });
+});
+
+describe("the AcousticBrainz columns", () => {
+  const match = (
+    trackId: string,
+    over: Partial<ReferenceMatch>,
+  ): ReferenceMatch => ({
+    trackId,
+    status: "matched",
+    score: 0.9,
+    title: "Song",
+    artist: null,
+    error: null,
+    valuesStatus: "found",
+    referenceBpm: null,
+    referenceKey: null,
+    ...over,
+  });
+  const rows = toTableRows(
+    ["fast", "never", "rejected", "slow", "none", "keyOnly"].map((id) =>
+      track({ id, bpm: 120, key: "Am" }),
+    ),
+    {},
+    {},
+    {
+      fast: match("fast", { referenceBpm: 174.25, referenceKey: "F#m" }),
+      rejected: match("rejected", {
+        status: "rejected",
+        referenceBpm: 100,
+        referenceKey: "C",
+      }),
+      slow: match("slow", { referenceBpm: 90, referenceKey: "C" }),
+      none: match("none", { valuesStatus: "none" }),
+      keyOnly: match("keyOnly", { referenceKey: "Am" }),
+    },
+  );
+
+  test("show published values like the Rekordbox ones, and nothing for a rejected match", () => {
+    expect(rows.map((r) => r.acousticbrainzBpm)).toEqual([
+      "174.25",
+      "",
+      "",
+      "90",
+      "",
+      "",
+    ]);
+    expect(rows.map((r) => r.acousticbrainzKey)).toEqual([
+      "11A",
+      "",
+      "",
+      "8B",
+      "",
+      "8A",
+    ]);
+  });
+
+  test("are kept apart from Rekordbox's own values", () => {
+    expect(rows[0].bpm).toBe("120");
+    expect(rows[0].key).toBe("8A");
+  });
+
+  test("sort by value, empty ones last", () => {
+    const bpm = sortRows(rows, [
+      { sortKey: "acousticbrainzBpm", direction: "ascending" },
+    ]);
+    expect(bpm.map((r) => r.id)).toEqual([
+      "slow",
+      "fast",
+      "never",
+      "rejected",
+      "none",
+      "keyOnly",
+    ]);
+    const key = sortRows(rows, [
+      { sortKey: "acousticbrainzKey", direction: "ascending" },
+    ]);
+    expect(key.map((r) => r.id)).toEqual([
+      "keyOnly",
+      "slow",
+      "fast",
+      "never",
+      "rejected",
+      "none",
     ]);
   });
 });
