@@ -1,0 +1,64 @@
+{
+  "id": "a7861b79-53d0-4ab8-8bbd-564840a4208c",
+  "title": "Bar a Thym",
+  "length": 444624,
+  "first-release-date": "2005-05-16",
+  "genres": [
+    {
+      "name": "deep house",
+      "count": 1,
+      "id": "7fa479e7-3d35-40d1-96f7-b619a5ca9d9f",
+      "disambiguation": ""
+    },
+    {
+      "name": "electronic",
+      "count": 2,
+      "id": "89255676-1f14-4dd8-bbad-fca839d6aff4",
+      "disambiguation": ""
+    },
+    {
+      "name": "house",
+      "count": 2,
+      "id": "a2782cb6-1cd0-477c-a61d-b3f8b42dd1b3",
+      "disambiguation": ""
+    }
+  ],
+  "releases": [
+    {
+      "id": "e45a247d-fcb4-48c9-8916-3f691863c33e",
+      "title": "Bar a Thym / Sunshine & Twilight",
+      "status": "Official",
+      "date": "2005-05-16",
+      "release-group": {
+        "id": "f8e3c825-c809-3aa4-8241-298d4dc4fecf",
+        "title": "Bar a Thym",
+        "primary-type": "Single",
+        "genres": []
+      }
+    },
+    {
+      "id": "94e4cd94-538c-485b-ad0f-147843704cb6",
+      "title": "Bar a Thym / Sunshine & Twilight",
+      "status": "Official",
+      "date": "2005-05-16",
+      "release-group": {
+        "id": "f8e3c825-c809-3aa4-8241-298d4dc4fecf",
+        "title": "Bar a Thym",
+        "primary-type": "Single",
+        "genres": []
+      }
+    },
+    {
+      "id": "cec5bad7-edbe-49ff-8342-b31a1aed069d",
+      "title": "Bar a Thym",
+      "status": "Promotion",
+      "date": "2005-11-03",
+      "release-group": {
+        "id": "f8e3c825-c809-3aa4-8241-298d4dc4fecf",
+        "title": "Bar a Thym",
+        "primary-type": "Single",
+        "genres": []
+      }
+    }
+  ]
+}

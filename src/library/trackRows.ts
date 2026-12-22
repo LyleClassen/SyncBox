@@ -109,12 +109,17 @@ export const MATCH_COLUMN = {
 } as const;
 
 /**
- * Reference Values AcousticBrainz publishes for the matched recording.
- * Published by others, not the truth, and not Analysis Results.
+ * Reference Values AcousticBrainz and MusicBrainz publish for the matched
+ * recording. Published by others, not the truth, and not Analysis Results.
  */
 export const REFERENCE_COLUMNS = [
   { id: "acousticbrainzBpm", aspect: "bpm", header: "BPM · AcousticBrainz" },
   { id: "acousticbrainzKey", aspect: "key", header: "Key · AcousticBrainz" },
+  {
+    id: "musicbrainzGenre",
+    aspect: "genre",
+    header: "Genre · MusicBrainz",
+  },
 ] as const;
 
 export type ReferenceColumnId = (typeof REFERENCE_COLUMNS)[number]["id"];
@@ -166,10 +171,10 @@ export interface TrackTableRow
   /** How the last lookup ended, or null if never looked up. */
   matchStatus: ReferenceMatch["status"] | null;
   /** The top label as shown, for sorting ranked (genre) columns. */
-  sortLabels: Partial<Record<AnalysisColumnId, string>>;
+  sortLabels: Partial<Record<AnalysisColumnId | ReferenceColumnId, string>>;
   /**
    * Raw values, for sorting. Analysed keys sort in Camelot order; a ranked
-   * column holds its top label's confidence.
+   * column holds its top label's confidence (or, from MusicBrainz, votes).
    */
   sortValues: Record<AnalysisColumnId | ReferenceColumnId, number | null> & {
     position: number;
@@ -303,16 +308,31 @@ function analysed(
 function referenceCells(match: ReferenceMatch | undefined): {
   cells: ReferenceCells;
   sorts: Record<ReferenceColumnId, number | null>;
+  sortLabels: Partial<Record<ReferenceColumnId, string>>;
 } {
   const matched = match?.status === "matched" ? match : undefined;
   const cells = {} as ReferenceCells;
   const sorts = {} as Record<ReferenceColumnId, number | null>;
+  const sortLabels: Partial<Record<ReferenceColumnId, string>> = {};
   for (const c of REFERENCE_COLUMNS) {
+    if (c.aspect === "genre") {
+      // Votes aren't a confidence, so no percentages; the top label's votes
+      // break ties when sorting.
+      const genres = matched?.referenceGenres ?? [];
+      const [cell, , label] = analysed(
+        c.aspect,
+        genres.map((g) => ({ label: g.label, confidence: Number.NaN })),
+      );
+      cells[c.id] = cell;
+      sorts[c.id] = genres[0]?.votes ?? null;
+      if (label) sortLabels[c.id] = label;
+      continue;
+    }
     const value =
       c.aspect === "bpm" ? matched?.referenceBpm : matched?.referenceKey;
     [cells[c.id], sorts[c.id]] = analysed(c.aspect, value ?? undefined);
   }
-  return { cells, sorts };
+  return { cells, sorts, sortLabels };
 }
 
 export function toTableRows(
@@ -359,7 +379,7 @@ export function toTableRows(
       matchStatus: matches[t.id]?.status ?? null,
       ...cells,
       ...reference.cells,
-      sortLabels,
+      sortLabels: { ...sortLabels, ...reference.sortLabels },
       sortValues: {
         ...sorts,
         ...reference.sorts,
@@ -425,11 +445,15 @@ const NUMERIC_KEYS = new Set<string>([
   ...ANALYSIS_COLUMNS.filter((c) => !TEXT_ASPECTS.has(c.aspect)).map(
     (c) => c.id,
   ),
-  ...REFERENCE_COLUMNS.map((c) => c.id),
+  ...REFERENCE_COLUMNS.filter((c) => !TEXT_ASPECTS.has(c.aspect)).map(
+    (c) => c.id,
+  ),
 ]);
 
 const RANKED_KEYS = new Set<string>(
-  ANALYSIS_COLUMNS.filter((c) => TEXT_ASPECTS.has(c.aspect)).map((c) => c.id),
+  [...ANALYSIS_COLUMNS, ...REFERENCE_COLUMNS]
+    .filter((c) => TEXT_ASPECTS.has(c.aspect))
+    .map((c) => c.id),
 );
 
 /** Numbers; empty values sort last in ascending order. */
@@ -457,7 +481,7 @@ function compare(a: TrackTableRow, b: TrackTableRow, key: SortKey): number {
   }
   if (RANKED_KEYS.has(key)) {
     // The top label, then its confidence.
-    const k = key as AnalysisColumnId;
+    const k = key as AnalysisColumnId | ReferenceColumnId;
     return (
       compareText(a.sortLabels[k], b.sortLabels[k]) ||
       compareNumbers(a.sortValues[k], b.sortValues[k])

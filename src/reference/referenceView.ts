@@ -66,6 +66,24 @@ function valuesMessage({
   return [head, down].filter(Boolean).join(" ") || null;
 }
 
+/** What MusicBrainz gave for the matches, or null if nothing was fetched. */
+function genresMessage({
+  withGenres,
+  withoutGenres,
+  genresFailed,
+}: LookupSummary): string | null {
+  const notes = [
+    withGenres > 0 && `genres for ${tracks(withGenres)}`,
+    withoutGenres > 0 && `none for ${tracks(withoutGenres)}`,
+  ].filter(Boolean);
+  const head = notes.length > 0 ? `MusicBrainz: ${notes.join(", ")}.` : "";
+  const down =
+    genresFailed > 0
+      ? `MusicBrainz couldn't be reached for ${tracks(genresFailed)}; their genres are tried again on the next lookup.`
+      : "";
+  return [head, down].filter(Boolean).join(" ") || null;
+}
+
 export function finishedMessage(summary: LookupSummary): string {
   const { matched, noMatch, failed, left, isCanceled, stopped } = summary;
   const counts = [
@@ -75,7 +93,10 @@ export function finishedMessage(summary: LookupSummary): string {
   ]
     .filter(Boolean)
     .join(", ");
-  const values = valuesMessage(summary);
+  const values =
+    [valuesMessage(summary), genresMessage(summary)]
+      .filter(Boolean)
+      .join(" ") || null;
   if (!stopped && !isCanceled) {
     return values
       ? `Lookup finished: ${counts}. ${values}`
@@ -128,6 +149,12 @@ const VALUES_NOTES: Record<string, string> = {
     "AcousticBrainz couldn't be reached; its BPM and key are tried again on the next lookup.",
 };
 
+/** What a match's tooltip adds about its genres. */
+const GENRES_NOTES: Record<string, string> = {
+  failed:
+    "MusicBrainz couldn't be reached; its genres are tried again on the next lookup.",
+};
+
 export function matchCell(match: ReferenceMatch | undefined): MatchCell {
   switch (match?.status) {
     case "matched": {
@@ -137,12 +164,15 @@ export function matchCell(match: ReferenceMatch | undefined): MatchCell {
         match.score == null
           ? name
           : `${Math.round(match.score * 100)}% · ${name}`;
-      const note = VALUES_NOTES[match.valuesStatus ?? ""];
+      const notes = [
+        VALUES_NOTES[match.valuesStatus ?? ""],
+        GENRES_NOTES[match.genresStatus ?? ""],
+      ].filter(Boolean);
       return {
         text,
         name,
         rank: 0,
-        tooltip: note ? `${text}\n${note}` : text,
+        tooltip: [text, ...notes].join("\n"),
       };
     }
     case "rejected": {

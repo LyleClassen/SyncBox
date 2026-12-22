@@ -19,7 +19,8 @@ use reference::acousticbrainz::AcousticBrainz;
 use reference::acoustid::{self, AcoustId};
 use reference::commands::{self as refer, REFERENCE_LOOKUP_EVENT};
 use reference::lookup::Backoff;
-use reference::{ReferenceLookup, ReferenceSource};
+use reference::musicbrainz::MusicBrainz;
+use reference::{ReferenceLookup, ReferenceSource, ValueSource};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
@@ -68,7 +69,10 @@ pub fn run() {
             app.manage(ReferenceLookup::new(
                 library.shared_db(),
                 acoustid::app_key().map(|k| Box::new(AcoustId::new(k)) as Box<dyn ReferenceSource>),
-                Some(Box::new(AcousticBrainz::new())),
+                vec![
+                    Box::new(AcousticBrainz::new()) as Box<dyn ValueSource>,
+                    Box::new(MusicBrainz::new()),
+                ],
                 Backoff::default(),
                 move |event| {
                     let _ = handle.emit(REFERENCE_LOOKUP_EVENT, event);

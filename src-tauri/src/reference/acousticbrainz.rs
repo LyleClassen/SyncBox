@@ -2,6 +2,10 @@
 //! a MusicBrainz recording id in, the BPM and key its submissions published
 //! out. AcousticBrainz stopped taking submissions in 2022, so many newer
 //! recordings have none. Its data is CC0.
+//!
+//! AcousticBrainz also publishes its genre classifiers' guesses. They aren't
+//! read: when checked, they gave contradictory answers for the same
+//! recording. Genres come from MusicBrainz instead (ADR-0012).
 
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
@@ -72,6 +76,10 @@ impl AcousticBrainz {
 }
 
 impl ValueSource for AcousticBrainz {
+    fn source(&self) -> &'static str {
+        SOURCE
+    }
+
     fn values(&self, recording_id: &str) -> Result<Option<ReferenceValues>, LookupError> {
         // An id that isn't one would be refused anyway; this keeps the URL clean.
         if recording_id.is_empty()
@@ -270,6 +278,7 @@ fn summarise(submissions: &[Submission]) -> Option<ReferenceValues> {
         bpm,
         key,
         submissions: submissions.len(),
+        genre: None,
     })
 }
 
@@ -299,6 +308,7 @@ mod tests {
                 bpm: Some(128.39201355),
                 key: Some("Fm".into()),
                 submissions: 5,
+                genre: None,
             })
         );
     }
@@ -312,6 +322,7 @@ mod tests {
                 // Spelt with a flat, stored with a sharp.
                 key: Some("A#".into()),
                 submissions: 2,
+                genre: None,
             })
         );
         assert_eq!(
@@ -320,6 +331,7 @@ mod tests {
                 bpm: Some(174.0),
                 key: None,
                 submissions: 2,
+                genre: None,
             })
         );
     }

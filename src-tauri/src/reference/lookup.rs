@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 
 use super::store::{self, Need, Outcome};
-use super::{LookupError, Query, ReferenceSource, ReferenceValues, ValueSource};
+use super::{LookupError, Query, ReferenceSource, ReferenceValues, ValueSource, musicbrainz};
 use crate::analysis::queue::SharedDb;
 
 /// Tracks checked before letting others use the Local DB.
@@ -108,12 +108,32 @@ pub struct Summary {
     /// AcousticBrainz was down; tried again next run. Never counted as
     /// failed: the match is kept.
     pub values_failed: usize,
+    /// Matches that got genres from MusicBrainz.
+    pub with_genres: usize,
+    /// Matches MusicBrainz has no genres for.
+    pub without_genres: usize,
+    /// Matches whose genres couldn't be fetched, or weren't asked for because
+    /// MusicBrainz was down; tried again next run. Never counted as failed:
+    /// the match is kept.
+    pub genres_failed: usize,
     /// Not looked up because the run ended early.
     pub left: usize,
     /// The user stopped it.
     pub is_canceled: bool,
     /// The problem that ended it early.
     pub stopped: Option<String>,
+}
+
+impl Summary {
+    /// Counts a match whose values this source didn't give, whether it was
+    /// asked or skipped because it is down.
+    fn count_failed(&mut self, source: &str) {
+        if source == musicbrainz::SOURCE {
+            self.genres_failed += 1;
+        } else {
+            self.values_failed += 1;
+        }
+    }
 }
 
 /// Sent to the UI as a run goes on.
@@ -192,8 +212,9 @@ pub struct ReferenceLookup {
     db: SharedDb,
     /// `None` in a build without an application key.
     source: Option<Box<dyn ReferenceSource>>,
-    /// Where a match's Reference Values come from; `None` fetches none.
-    values: Option<Box<dyn ValueSource>>,
+    /// Where a match's Reference Values come from, asked in this order.
+    /// Empty fetches none.
+    values: Vec<Box<dyn ValueSource>>,
     backoff: Backoff,
     state: Mutex<State>,
     /// Wakes a run that is waiting to try again.
@@ -214,9 +235,9 @@ enum Ended<T> {
 struct RunState {
     /// The last Track's lookup used up its retries.
     gave_up: bool,
-    /// A values fetch used up its retries, so the rest of the run skips
-    /// AcousticBrainz and leaves the values for the next run.
-    values_down: bool,
+    /// Value sources whose fetch used up its retries, so the rest of the run
+    /// skips them and leaves their values for the next run.
+    values_down: HashSet<&'static str>,
 }
 
 /// A poisoned lock is safe to reuse: no update leaves the data half changed.
@@ -228,7 +249,7 @@ impl ReferenceLookup {
     pub fn new(
         db: SharedDb,
         source: Option<Box<dyn ReferenceSource>>,
-        values: Option<Box<dyn ValueSource>>,
+        values: Vec<Box<dyn ValueSource>>,
         backoff: Backoff,
         on_event: impl Fn(LookupEvent) + Send + Sync + 'static,
     ) -> Arc<Self> {
@@ -241,6 +262,11 @@ impl ReferenceLookup {
             stop: Condvar::new(),
             on_event: Box::new(on_event),
         })
+    }
+
+    /// The names of the value sources, as their fetches are stored.
+    fn value_sources(&self) -> Vec<&'static str> {
+        self.values.iter().map(|v| v.source()).collect()
     }
 
     pub fn status(&self) -> rusqlite::Result<Status> {
@@ -339,15 +365,16 @@ impl ReferenceLookup {
         let mut found = Vec::new();
         // Last, so Tracks that always fail can't keep a run from the others.
         let mut failed_before_ids = Vec::new();
+        let sources = self.value_sources();
         for chunk in ids.chunks(CHECK_CHUNK) {
             let conn = lock(&self.db);
             for id in chunk {
-                match store::need(&conn, id)? {
+                match store::need(&conn, id, &sources)? {
                     Need::New(_) => found.push((*id).clone()),
                     Need::Retry(_) => failed_before_ids.push((*id).clone()),
                     Need::Answered(_) | Need::Values { .. } if again => found.push((*id).clone()),
-                    // Matched before; only its Reference Values are missing.
-                    Need::Values { failed_before, .. } if self.values.is_some() => {
+                    // Matched before; only some Reference Values are missing.
+                    Need::Values { failed_before, .. } if !self.values.is_empty() => {
                         if failed_before {
                             failed_before_ids.push((*id).clone());
                         } else {
@@ -468,21 +495,28 @@ impl ReferenceLookup {
             e
         };
         // Read now, as analysis or a Sync may have changed it since the start.
-        let need = store::need(&lock(&self.db), track_id)
+        let need = store::need(&lock(&self.db), track_id, &self.value_sources())
             .map_err(db_error)
             .map_err(not_done)?;
         let fingerprint = match need {
             Need::New(f) | Need::Retry(f) => f,
             Need::Answered(f) | Need::Values { fingerprint: f, .. } if again => f,
-            Need::Values { recording_id, .. } if self.values.is_some() => {
-                if run.values_down {
+            // Only the sources that haven't answered are asked; AcoustID isn't.
+            Need::Values {
+                recording_id,
+                missing,
+                ..
+            } if !self.values.is_empty() => {
+                if missing.iter().all(|s| run.values_down.contains(s)) {
                     let mut state = lock(&self.state);
-                    state.summary.values_failed += 1;
+                    for source in missing {
+                        state.summary.count_failed(source);
+                    }
                     state.done += 1;
                     return Ok(());
                 }
                 let fetched = self
-                    .fetch_values(track_id, &recording_id, run)
+                    .fetch_values(track_id, &recording_id, Some(&missing), run)
                     .map_err(not_done)?;
                 let mut state = lock(&self.state);
                 if fetched {
@@ -557,15 +591,9 @@ impl ReferenceLookup {
             }
         }
         // The match is stored, so a values problem never undoes it.
-        if let Outcome::Matched(m) = &outcome
-            && self.values.is_some()
-        {
+        if let Outcome::Matched(m) = &outcome {
             // Values not fetched now are tried again on the next run.
-            if run.values_down {
-                lock(&self.state).summary.values_failed += 1;
-            } else {
-                self.fetch_values(track_id, &m.recording_id, run)?;
-            }
+            self.fetch_values(track_id, &m.recording_id, None, run)?;
         }
         let mut state = lock(&self.state);
         state.done += 1;
@@ -579,34 +607,57 @@ impl ReferenceLookup {
         }
     }
 
-    /// Fetches and stores a matched recording's Reference Values. Returns
-    /// `false` if the user stopped the run first, leaving them for the next
-    /// one. An `Err` means the Local DB could not be used.
+    /// Fetches and stores a matched recording's Reference Values from each
+    /// source, or only those in `only`, skipping any down in this run. Each
+    /// source is stored on its own, so one failing keeps the others. Returns
+    /// `false` if the user stopped the run first, leaving the rest for the
+    /// next one. An `Err` means the Local DB could not be used.
     fn fetch_values(
         &self,
         track_id: &str,
         recording_id: &str,
+        only: Option<&[&'static str]>,
         run: &mut RunState,
     ) -> Result<bool, String> {
-        let Some(values) = &self.values else {
-            return Ok(true);
-        };
-        let answer = match self.ask(false, || Ok(values.values(recording_id)))? {
-            Ended::Answer(answer) => answer,
-            Ended::Stopped => return Ok(false),
-        };
-        if matches!(answer, Err(LookupError::Retryable(_))) {
-            log::info!("AcousticBrainz is skipped for the rest of this run");
-            run.values_down = true;
-        }
-        let result: Result<Option<ReferenceValues>, String> = answer.map_err(|e| e.to_string());
-        store::save_values(&lock(&self.db), track_id, recording_id, &result, now_ms())
+        for values in &self.values {
+            let source = values.source();
+            if only.is_some_and(|o| !o.contains(&source)) {
+                continue;
+            }
+            if run.values_down.contains(source) {
+                lock(&self.state).summary.count_failed(source);
+                continue;
+            }
+            let answer = match self.ask(false, || Ok(values.values(recording_id)))? {
+                Ended::Answer(answer) => answer,
+                Ended::Stopped => return Ok(false),
+            };
+            if matches!(answer, Err(LookupError::Retryable(_))) {
+                log::info!("{source} is skipped for the rest of this run");
+                run.values_down.insert(source);
+            }
+            let result: Result<Option<ReferenceValues>, String> = answer.map_err(|e| e.to_string());
+            store::save_values(
+                &lock(&self.db),
+                track_id,
+                source,
+                recording_id,
+                &result,
+                now_ms(),
+            )
             .map_err(|e| ReferenceError::LocalDb(e).to_string())?;
-        let mut state = lock(&self.state);
-        match result {
-            Ok(Some(_)) => state.summary.with_values += 1,
-            Ok(None) => state.summary.without_values += 1,
-            Err(_) => state.summary.values_failed += 1,
+            let mut state = lock(&self.state);
+            let s = &mut state.summary;
+            let (with, without) = if source == musicbrainz::SOURCE {
+                (&mut s.with_genres, &mut s.without_genres)
+            } else {
+                (&mut s.with_values, &mut s.without_values)
+            };
+            match result {
+                Ok(Some(_)) => *with += 1,
+                Ok(None) => *without += 1,
+                Err(_) => s.count_failed(source),
+            }
         }
         Ok(true)
     }
@@ -723,6 +774,10 @@ mod tests {
     }
 
     impl ValueSource for FakeValues {
+        fn source(&self) -> &'static str {
+            super::super::acousticbrainz::SOURCE
+        }
+
         fn values(&self, recording_id: &str) -> Result<Option<ReferenceValues>, LookupError> {
             lock(&self.asked).push(recording_id.into());
             if *lock(&self.down) {
@@ -733,6 +788,7 @@ mod tests {
                     bpm: Some(128.0),
                     key: Some("Am".into()),
                     submissions: 3,
+                    genre: None,
                 })),
                 "bare" => Ok(None),
                 "gone" => Err(LookupError::Retryable("AcousticBrainz is down".into())),
@@ -749,7 +805,44 @@ mod tests {
         forgets: Arc<Mutex<bool>>,
         asked: Arc<Mutex<Vec<String>>>,
         values_down: Arc<Mutex<bool>>,
+        /// What MusicBrainz was asked for, when the setup has it.
+        genres_asked: Arc<Mutex<Vec<String>>>,
+        genres_down: Arc<Mutex<bool>>,
         events: Receiver<LookupEvent>,
+    }
+
+    /// Answers genres by recording id, as MusicBrainz would.
+    #[derive(Default)]
+    struct FakeGenres {
+        asked: Arc<Mutex<Vec<String>>>,
+        /// When set, every request fails as if MusicBrainz were down.
+        down: Arc<Mutex<bool>>,
+    }
+
+    impl ValueSource for FakeGenres {
+        fn source(&self) -> &'static str {
+            musicbrainz::SOURCE
+        }
+
+        fn values(&self, recording_id: &str) -> Result<Option<ReferenceValues>, LookupError> {
+            lock(&self.asked).push(recording_id.into());
+            if *lock(&self.down) {
+                return Err(LookupError::Retryable("MusicBrainz is down".into()));
+            }
+            match recording_id {
+                "r" | "gone" => Ok(Some(ReferenceValues {
+                    bpm: None,
+                    key: None,
+                    submissions: 3,
+                    genre: Some(vec![super::super::GenreVotes {
+                        label: "house".into(),
+                        votes: 3,
+                    }]),
+                })),
+                "bare" => Ok(None),
+                other => panic!("unexpected recording {other}"),
+            }
+        }
     }
 
     const FAST: Backoff = Backoff {
@@ -773,6 +866,21 @@ mod tests {
 
     /// As after a restart: a new lookup over a Local DB that may hold answers.
     fn over(db: SharedDb, backoff: Backoff, gate: Option<Receiver<()>>) -> Setup {
+        over_with(db, backoff, gate, false)
+    }
+
+    /// As [`setup`], with MusicBrainz genres too.
+    fn setup_with_genres(tracks: &[(&str, Option<&str>)]) -> Setup {
+        over_with(setup(tracks).db, FAST, None, true)
+    }
+
+    /// With `genres`, MusicBrainz is asked after AcousticBrainz.
+    fn over_with(
+        db: SharedDb,
+        backoff: Backoff,
+        gate: Option<Receiver<()>>,
+        genres: bool,
+    ) -> Setup {
         let fake = Fake {
             gate: gate.map(Mutex::new),
             ..Fake::default()
@@ -780,12 +888,18 @@ mod tests {
         let (sent, busy, forgets) = (fake.sent.clone(), fake.busy.clone(), fake.forgets.clone());
         let values = FakeValues::default();
         let (asked, values_down) = (values.asked.clone(), values.down.clone());
+        let fake_genres = FakeGenres::default();
+        let (genres_asked, genres_down) = (fake_genres.asked.clone(), fake_genres.down.clone());
+        let mut sources: Vec<Box<dyn ValueSource>> = vec![Box::new(values)];
+        if genres {
+            sources.push(Box::new(fake_genres));
+        }
         let (tx, events) = channel();
         let tx = Mutex::new(tx);
         let lookup = ReferenceLookup::new(
             db.clone(),
             Some(Box::new(fake)),
-            Some(Box::new(values)),
+            sources,
             backoff,
             move |e| {
                 let _ = lock(&tx).send(e);
@@ -799,6 +913,8 @@ mod tests {
             forgets,
             asked,
             values_down,
+            genres_asked,
+            genres_down,
             events,
         }
     }
@@ -911,6 +1027,27 @@ mod tests {
         fn asked(&self) -> Vec<String> {
             lock(&self.asked).clone()
         }
+
+        fn genres_asked(&self) -> Vec<String> {
+            lock(&self.genres_asked).clone()
+        }
+
+        /// The Track's genres status and labels, as the UI gets them.
+        fn genres(&self, id: &str) -> (Option<String>, Option<Vec<String>>) {
+            let row = store::matches(&lock(&self.db), &[id.into()])
+                .unwrap()
+                .pop()
+                .unwrap();
+            (
+                row.genres_status,
+                row.reference_genres
+                    .map(|g| g.into_iter().map(|g| g.label).collect()),
+            )
+        }
+    }
+
+    fn house() -> (Option<String>, Option<Vec<String>>) {
+        (Some("found".into()), Some(vec!["house".into()]))
     }
 
     fn found() -> (Option<String>, Option<f64>, Option<String>) {
@@ -997,7 +1134,7 @@ mod tests {
     #[test]
     fn a_build_without_an_application_key_says_so() {
         let db: SharedDb = Arc::new(Mutex::new(synced_db(&["t1"])));
-        let lookup = ReferenceLookup::new(db, None, None, FAST, |_| {});
+        let lookup = ReferenceLookup::new(db, None, Vec::new(), FAST, |_| {});
         let reason = lookup.status().unwrap().unavailable_reason.unwrap();
         assert!(reason.contains("application key"), "{reason}");
         assert!(matches!(
@@ -1464,6 +1601,126 @@ mod tests {
         s.reject(&["t1"]);
         assert_eq!(s.start(&["t1"]).answered, 1);
         assert!(s.asked().is_empty());
+    }
+
+    #[test]
+    fn a_match_gets_its_genres_in_the_same_run() {
+        let s = setup_with_genres(&[
+            ("t1", Some("known")),
+            ("t2", Some("bare")),
+            ("t3", Some("unknown")),
+        ]);
+        let (_, summary, tracks) = s.run(&["t1", "t2", "t3"]);
+        assert_eq!(
+            summary,
+            Summary {
+                matched: 2,
+                no_match: 1,
+                with_values: 1,
+                without_values: 1,
+                with_genres: 1,
+                without_genres: 1,
+                ..Summary::default()
+            }
+        );
+        assert_eq!(tracks, ["t1", "t2", "t3"]);
+        assert_eq!(s.values("t1"), found());
+        assert_eq!(s.genres("t1"), house());
+        assert_eq!(s.genres("t2"), (Some("none".into()), None));
+        assert_eq!(s.genres_asked(), ["r", "bare"]);
+        let started = s.start(&["t1", "t2", "t3"]);
+        assert_eq!((started.queued, started.answered), (0, 3));
+    }
+
+    #[test]
+    fn a_track_matched_before_gets_only_its_genres_without_asking_acoustid() {
+        let s = setup(&[("t1", Some("known"))]);
+        // Matched, with BPM and key, before genres existed.
+        s.run(&["t1"]);
+        assert_eq!(s.sent().len(), 1);
+        let s = over_with(s.db, FAST, None, true);
+        let (started, summary, tracks) = s.run(&["t1"]);
+        assert_eq!(started.queued, 1);
+        assert!(s.sent().is_empty(), "no AcoustID request");
+        assert!(s.asked().is_empty(), "no AcousticBrainz request");
+        assert_eq!(
+            summary,
+            Summary {
+                with_genres: 1,
+                ..Summary::default()
+            }
+        );
+        assert_eq!(tracks, ["t1"]);
+        assert_eq!(s.genres("t1"), house());
+        assert_eq!(s.values("t1"), found());
+    }
+
+    #[test]
+    fn musicbrainz_down_keeps_the_match_and_values_and_the_next_run_asks_only_it() {
+        let s = setup_with_genres(&[("t1", Some("known")), ("t2", Some("known"))]);
+        *lock(&s.genres_down) = true;
+        let (_, summary, tracks) = s.run(&["t1", "t2"]);
+        assert_eq!(
+            (
+                summary.matched,
+                summary.failed,
+                summary.with_values,
+                summary.genres_failed,
+                summary.stopped.clone()
+            ),
+            (2, 0, 2, 2, None)
+        );
+        assert_eq!(tracks, ["t1", "t2"]);
+        // Tried with its retries for t1, then skipped for the rest of the run.
+        assert_eq!(s.genres_asked().len(), 4);
+        assert_eq!(s.status("t1").as_deref(), Some("matched"));
+        assert_eq!(s.values("t1"), found());
+        assert_eq!(s.genres("t1"), (Some("failed".into()), None));
+        assert_eq!(s.genres("t2"), (None, None));
+        *lock(&s.genres_down) = false;
+        lock(&s.asked).clear();
+        let (started, summary, _) = s.run(&["t1", "t2"]);
+        assert_eq!(started.queued, 2);
+        assert_eq!((summary.matched, summary.with_genres), (0, 2));
+        assert_eq!(s.sent().len(), 2, "AcoustID was asked once for each");
+        assert!(s.asked().is_empty(), "AcousticBrainz wasn't asked again");
+        assert_eq!(s.genres("t1"), house());
+    }
+
+    #[test]
+    fn acousticbrainz_down_does_not_stop_musicbrainz() {
+        let s = setup_with_genres(&[("t1", Some("known")), ("t2", Some("known"))]);
+        *lock(&s.values_down) = true;
+        let (_, summary, _) = s.run(&["t1", "t2"]);
+        assert_eq!(
+            (summary.matched, summary.values_failed, summary.with_genres),
+            (2, 2, 2)
+        );
+        assert_eq!(s.genres("t1"), house());
+        assert_eq!(s.genres("t2"), house());
+        assert_eq!(s.values("t1"), (Some("failed".into()), None, None));
+        // A Track that needs only AcousticBrainz, while it is down, is counted.
+        let (started, summary, _) = s.run(&["t1", "t2"]);
+        assert_eq!(started.queued, 2);
+        assert_eq!((summary.values_failed, summary.left), (2, 0));
+        assert_eq!(summary.genres_failed, 0);
+        assert!(s.genres_asked().len() == 2, "genres weren't asked again");
+    }
+
+    #[test]
+    fn a_rejected_match_fetches_no_genres() {
+        let s = setup_with_genres(&[("t1", Some("known"))]);
+        store::save(
+            &lock(&s.db),
+            "t1",
+            "known",
+            &Outcome::Matched(a_match("Song")),
+            1,
+        )
+        .unwrap();
+        s.reject(&["t1"]);
+        assert_eq!(s.start(&["t1"]).answered, 1);
+        assert!(s.genres_asked().is_empty());
     }
 
     #[test]

@@ -353,6 +353,8 @@ describe("the match column", () => {
     valuesStatus: null,
     referenceBpm: null,
     referenceKey: null,
+    genresStatus: null,
+    referenceGenres: null,
     ...over,
   });
   const rows = toTableRows(
@@ -419,6 +421,8 @@ describe("the AcousticBrainz columns", () => {
     valuesStatus: "found",
     referenceBpm: null,
     referenceKey: null,
+    genresStatus: null,
+    referenceGenres: null,
     ...over,
   });
   const rows = toTableRows(
@@ -483,6 +487,77 @@ describe("the AcousticBrainz columns", () => {
       "keyOnly",
       "slow",
       "fast",
+      "never",
+      "rejected",
+      "none",
+    ]);
+  });
+});
+
+describe("the MusicBrainz genre column", () => {
+  const match = (
+    trackId: string,
+    over: Partial<ReferenceMatch>,
+  ): ReferenceMatch => ({
+    trackId,
+    status: "matched",
+    score: 0.9,
+    title: "Song",
+    artist: null,
+    error: null,
+    valuesStatus: "none",
+    referenceBpm: null,
+    referenceKey: null,
+    genresStatus: "found",
+    referenceGenres: null,
+    ...over,
+  });
+  const rows = toTableRows(
+    ["techno", "never", "rejected", "house", "none", "houseFew"].map((id) =>
+      track({ id }),
+    ),
+    {},
+    {},
+    {
+      techno: match("techno", {
+        referenceGenres: [{ label: "techno", votes: 2 }],
+      }),
+      rejected: match("rejected", {
+        status: "rejected",
+        referenceGenres: [{ label: "ambient", votes: 9 }],
+      }),
+      house: match("house", {
+        referenceGenres: [
+          { label: "house", votes: 3 },
+          { label: "deep house", votes: 1 },
+        ],
+      }),
+      none: match("none", { genresStatus: "none" }),
+      houseFew: match("houseFew", {
+        referenceGenres: [{ label: "House", votes: 1 }],
+      }),
+    },
+  );
+
+  test("shows genres most votes first, like Engine genres but without percentages", () => {
+    expect(rows.map((r) => r.musicbrainzGenre)).toEqual([
+      "techno",
+      "",
+      "",
+      "house, deep house",
+      "",
+      "House",
+    ]);
+  });
+
+  test("sorts by the top genre, then its votes, empty ones last", () => {
+    const sorted = sortRows(rows, [
+      { sortKey: "musicbrainzGenre", direction: "ascending" },
+    ]);
+    expect(sorted.map((r) => r.id)).toEqual([
+      "houseFew",
+      "house",
+      "techno",
       "never",
       "rejected",
       "none",

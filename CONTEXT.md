@@ -115,7 +115,7 @@ The recording a Reference Lookup found for a Track: its title and artist as publ
 _Avoid_: Hit, result (that's an Analysis Result)
 
 **Reference Value**:
-A value of one Aspect, such as BPM or key, that a public database publishes for a Track's matched recording: for AcousticBrainz, the median BPM and the most common key of up to five submissions. Published by others, not the truth, and not an Analysis Result, so it never counts in the Stats tab or for an Engine. A rejected Match's Reference Values aren't shown. Many recordings have none.
+A value of one Aspect, such as BPM, key or genre, that a public database publishes for a Track's matched recording: for AcousticBrainz, the median BPM and the most common key of up to five submissions. Published by others, not the truth, and not an Analysis Result, so it never counts in the Stats tab or for an Engine. A rejected Match's Reference Values aren't shown. Many recordings have none. For MusicBrainz, the genre is its users' genres for the recording, most votes first, or else for its release group.
 _Avoid_: Ground truth, expected value, correct BPM
 
 **Rejected**:
