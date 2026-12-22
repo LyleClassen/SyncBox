@@ -61,10 +61,10 @@ pub fn serve(input: &mut impl BufRead, out: &mut impl Write) -> Result<(), Proto
         Err(e) => return reply_error(out, &format!("Bad request: {e}")),
     };
     let mut engines: Vec<&dyn Engine> = Vec::with_capacity(job.engines.len());
-    for id in &job.engines {
-        match engine(id) {
+    for ea in &job.engines {
+        match engine(&ea.engine) {
             Some(e) => engines.push(e),
-            None => return reply_error(out, &format!("Unknown Engine: {id}")),
+            None => return reply_error(out, &format!("Unknown Engine: {}", ea.engine)),
         }
     }
     let start = Instant::now();
@@ -321,6 +321,7 @@ mod tests {
 
     use super::*;
     use crate::analysis::Aspect;
+    use crate::analysis::worker::EngineAspects;
     use crate::playback::test_audio::{wav, write_temp};
 
     fn replies(request: &[u8]) -> Vec<WorkerMessage> {
@@ -345,8 +346,13 @@ mod tests {
             item_id: 1,
             track_id: "t1".into(),
             path,
-            engines: engines.iter().map(|e| (*e).into()).collect(),
-            aspects: Aspect::ALL.to_vec(),
+            engines: engines
+                .iter()
+                .map(|e| EngineAspects {
+                    engine: (*e).into(),
+                    aspects: Aspect::ALL.to_vec(),
+                })
+                .collect(),
             model_dir: None,
         }
     }

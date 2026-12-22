@@ -65,7 +65,7 @@ mod tests {
     use super::*;
     use crate::analysis::engine::AspectResult;
     use crate::analysis::worker::Job;
-    use crate::analysis::worker::{AspectSplit, EngineRun};
+    use crate::analysis::worker::{AspectSplit, EngineAspects, EngineRun};
     use crate::analysis::{Aspect, AspectValue, RankedLabel};
 
     fn round_trip<T>(msg: &T) -> T
@@ -88,8 +88,10 @@ mod tests {
             item_id: 7,
             track_id: "t1".into(),
             path: "E:\\Music\\Ünïcødé\ntrack.flac".into(),
-            engines: vec!["oximedia".into()],
-            aspects: vec![Aspect::Bpm, Aspect::Key],
+            engines: vec![EngineAspects {
+                engine: "oximedia".into(),
+                aspects: vec![Aspect::Bpm, Aspect::Key],
+            }],
             model_dir: Some("C:\\Program Files\\SyncBox\\models".into()),
         };
         assert_eq!(round_trip(&job), job);

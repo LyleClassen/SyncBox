@@ -23,6 +23,7 @@ use serde::Serialize;
 
 use super::snapshot::{PlaylistKind, Snapshot};
 use super::sync::{Phase, Progress};
+use crate::analysis::worker::EngineAspects;
 use crate::analysis::{Aspect, AspectValue};
 
 const SCHEMA: &str = r#"
@@ -87,6 +88,7 @@ CREATE TABLE IF NOT EXISTS sb_analysis_queue (
     phase_aspects TEXT,            -- JSON list of the Aspects it is computing, while analysing
     engines     TEXT,              -- JSON list of Engine ids, from Settings when queued; NULL = every Engine
     aspects     TEXT,              -- JSON list of Aspects, likewise; NULL = every Aspect
+    engine_aspects TEXT,           -- JSON [{engine, aspects}], from Settings when queued; NULL = read engines/aspects
     error       TEXT,
     queued_at   INTEGER NOT NULL,  -- ms since UNIX epoch
     started_at  INTEGER,
@@ -172,6 +174,7 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
     add_column(conn, "sb_analysis_queue", "engines", "TEXT")?;
     add_column(conn, "sb_analysis_queue", "aspects", "TEXT")?;
     add_column(conn, "sb_analysis_queue", "position", "INTEGER")?;
+    add_column(conn, "sb_analysis_queue", "engine_aspects", "TEXT")?;
     // Older history rows keep NULL: they were saved before run ids.
     add_column(conn, "sb_analysis_history", "run_id", "INTEGER")?;
     add_column(conn, "sb_analysis_history", "audio_sec", "REAL")?;
@@ -691,9 +694,13 @@ pub struct WantedEngine {
 ///
 /// Without `force`, each (Engine, Aspect) pair already stored for the Track
 /// at the Engine's current version is left out of its item: the item runs
-/// only the Engines with something left to do, for the Aspects still
-/// missing. A Track with nothing left is counted as skipped. With `force`,
+/// only the Engines with something left to do, each only for the Aspects
+/// that Engine still lacks (another Engine may still compute the same
+/// Aspect). A Track with nothing left is counted as skipped. With `force`,
 /// stored results are ignored.
+///
+/// Each item stores its plan in `engine_aspects`, and also the merged
+/// `engines` and `aspects` lists an older SyncBox reads.
 pub fn enqueue_analysis(
     conn: &mut Connection,
     track_ids: &[String],
@@ -743,8 +750,9 @@ pub fn enqueue_analysis(
         }
         let mut position = next_position(&tx)?;
         let mut insert = tx.prepare(
-            "INSERT INTO sb_analysis_queue (track_id, status, queued_at, engines, aspects, position)
-             VALUES (?1, 'pending', ?2, ?3, ?4, ?5)",
+            "INSERT INTO sb_analysis_queue
+                 (track_id, status, queued_at, engines, aspects, position, engine_aspects)
+             VALUES (?1, 'pending', ?2, ?3, ?4, ?5, ?6)",
         )?;
         let none = HashSet::new();
         // A Track may be listed twice (a Playlist can hold it twice).
@@ -758,33 +766,38 @@ pub fn enqueue_analysis(
                 continue;
             }
             let have = stored.get(id).unwrap_or(&none);
-            let mut engines = Vec::new();
-            let mut aspects = Vec::new();
-            for e in wanted {
-                let missing = e
-                    .aspects
-                    .iter()
-                    .filter(|a| !have.contains(&(e.id.clone(), a.as_str().to_owned())));
-                let before = aspects.len();
-                aspects.extend(missing.copied());
-                if aspects.len() > before {
-                    engines.push(e.id.as_str());
-                }
-            }
-            if engines.is_empty() {
+            let plan: Vec<EngineAspects> = wanted
+                .iter()
+                .filter_map(|e| {
+                    let aspects: Vec<Aspect> = Aspect::ALL
+                        .into_iter()
+                        .filter(|a| e.aspects.contains(a))
+                        .filter(|a| !have.contains(&(e.id.clone(), a.as_str().to_owned())))
+                        .collect();
+                    (!aspects.is_empty()).then(|| EngineAspects {
+                        engine: e.id.clone(),
+                        aspects,
+                    })
+                })
+                .collect();
+            if plan.is_empty() {
                 counts.skipped += 1;
                 continue;
             }
+            // The old shape, for an older SyncBox: the Engines, and every
+            // Aspect any of them computes.
+            let engines: Vec<&str> = plan.iter().map(|p| p.engine.as_str()).collect();
             let aspects: Vec<Aspect> = Aspect::ALL
                 .into_iter()
-                .filter(|a| aspects.contains(a))
+                .filter(|a| plan.iter().any(|p| p.aspects.contains(a)))
                 .collect();
             insert.execute(params![
                 id,
                 now,
                 to_json(&engines),
                 to_json(&aspects),
-                position
+                position,
+                to_json(&plan)
             ])?;
             position += 1;
             counts.queued += 1;
@@ -818,8 +831,13 @@ pub struct ClaimedItem {
     pub track_id: String,
     /// The raw Rekordbox file path.
     pub file_path: Option<String>,
-    /// The Engines and Aspects it was queued with. `None` for an item queued
-    /// before they were stored, which runs every Engine for every Aspect.
+    /// Each Engine it was queued with and the Aspects to run with it. `None`
+    /// for an item queued by an older SyncBox (or an unreadable value): then
+    /// `engines` and `aspects` say what to run.
+    pub engine_aspects: Option<Vec<EngineAspects>>,
+    /// The old shape, read only when `engine_aspects` is `None`: the Engines
+    /// and Aspects it was queued with. `None` for an item queued before they
+    /// were stored, which runs every Engine for every Aspect.
     pub engines: Option<Vec<String>>,
     pub aspects: Option<Vec<Aspect>>,
 }
@@ -843,7 +861,8 @@ pub fn claim_next_analysis(
     let tx = conn.transaction()?;
     let item = tx
         .query_row(
-            "SELECT q.id, q.track_id, t.file_path, q.engines, q.aspects FROM sb_analysis_queue q
+            "SELECT q.id, q.track_id, t.file_path, q.engines, q.aspects, q.engine_aspects
+             FROM sb_analysis_queue q
              LEFT JOIN rb_track t ON t.id = q.track_id
              WHERE q.status = 'pending' ORDER BY q.position, q.id LIMIT 1",
             [],
@@ -854,6 +873,7 @@ pub fn claim_next_analysis(
                     file_path: r.get(2)?,
                     engines: from_json(r.get(3)?),
                     aspects: from_json(r.get(4)?),
+                    engine_aspects: from_json(r.get(5)?),
                 })
             },
         )
@@ -2095,10 +2115,75 @@ mod tests {
         )
         .unwrap();
         let first = claim_next_analysis(&mut conn, 2).unwrap().unwrap();
+        assert_eq!(
+            first.engine_aspects,
+            Some(vec![plan("fake", &[Aspect::Key])])
+        );
         assert_eq!(first.engines, Some(ids(&["fake"])));
         assert_eq!(first.aspects, Some(vec![Aspect::Key]));
         let old = claim_next_analysis(&mut conn, 2).unwrap().unwrap();
-        assert_eq!((old.engines, old.aspects), (None, None));
+        assert_eq!(
+            (old.engine_aspects, old.engines, old.aspects),
+            (None, None, None)
+        );
+    }
+
+    fn plan(engine: &str, aspects: &[Aspect]) -> EngineAspects {
+        EngineAspects {
+            engine: engine.into(),
+            aspects: aspects.to_vec(),
+        }
+    }
+
+    #[test]
+    fn enqueue_leaves_out_a_stored_aspect_for_that_engine_only() {
+        let mut conn = db();
+        sync(&mut conn, &snapshot(&["t1"]));
+        conn.execute_batch(
+            "INSERT INTO sb_analysis_result (track_id, engine, aspect, value, engine_version, analysed_at)
+                 VALUES ('t1', 'a', 'bpm', 120.0, 'v1', 1);",
+        )
+        .unwrap();
+        let wanted = [
+            wanted("a", &[Aspect::Bpm, Aspect::Key]),
+            wanted("b", &[Aspect::Bpm, Aspect::Genre]),
+        ];
+        enqueue_analysis(&mut conn, &ids(&["t1"]), &wanted, false, 1).unwrap();
+        let item = claim_next_analysis(&mut conn, 2).unwrap().unwrap();
+        assert_eq!(
+            item.engine_aspects,
+            Some(vec![
+                plan("a", &[Aspect::Key]),
+                plan("b", &[Aspect::Bpm, Aspect::Genre]),
+            ])
+        );
+        // The old shape merges them.
+        assert_eq!(item.engines, Some(ids(&["a", "b"])));
+        assert_eq!(
+            item.aspects,
+            Some(vec![Aspect::Bpm, Aspect::Key, Aspect::Genre])
+        );
+    }
+
+    #[test]
+    fn enqueue_leaves_out_an_engine_with_every_aspect_stored() {
+        let mut conn = db();
+        sync(&mut conn, &snapshot(&["t1"]));
+        conn.execute_batch(
+            "INSERT INTO sb_analysis_result (track_id, engine, aspect, value, engine_version, analysed_at)
+                 VALUES ('t1', 'a', 'bpm', 120.0, 'v1', 1),
+                        ('t1', 'a', 'key', 'Am', 'v1', 1);",
+        )
+        .unwrap();
+        let wanted = [
+            wanted("a", &[Aspect::Bpm, Aspect::Key]),
+            wanted("b", &[Aspect::Bpm]),
+        ];
+        enqueue_analysis(&mut conn, &ids(&["t1"]), &wanted, false, 1).unwrap();
+        let item = claim_next_analysis(&mut conn, 2).unwrap().unwrap();
+        assert_eq!(item.engine_aspects, Some(vec![plan("b", &[Aspect::Bpm])]));
+        assert_eq!(item.engines, Some(ids(&["b"])));
+        assert_eq!(item.aspects, Some(vec![Aspect::Bpm]));
     }
 
     #[test]
