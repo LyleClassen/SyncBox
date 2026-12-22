@@ -104,15 +104,17 @@ pub struct Summary {
     pub with_values: usize,
     /// Matches AcousticBrainz publishes nothing for.
     pub without_values: usize,
-    /// Matches whose values couldn't be fetched; tried again next run. Never
-    /// counted as failed: the match is kept.
+    /// Matches whose values couldn't be fetched, or weren't asked for because
+    /// AcousticBrainz was down; tried again next run. Never counted as
+    /// failed: the match is kept.
     pub values_failed: usize,
     /// Matches that got genres from MusicBrainz.
     pub with_genres: usize,
     /// Matches MusicBrainz has no genres for.
     pub without_genres: usize,
-    /// Matches whose genres couldn't be fetched; tried again next run. Never
-    /// counted as failed: the match is kept.
+    /// Matches whose genres couldn't be fetched, or weren't asked for because
+    /// MusicBrainz was down; tried again next run. Never counted as failed:
+    /// the match is kept.
     pub genres_failed: usize,
     /// Not looked up because the run ended early.
     pub left: usize,
@@ -120,6 +122,18 @@ pub struct Summary {
     pub is_canceled: bool,
     /// The problem that ended it early.
     pub stopped: Option<String>,
+}
+
+impl Summary {
+    /// Counts a match whose values this source didn't give, whether it was
+    /// asked or skipped because it is down.
+    fn count_failed(&mut self, source: &str) {
+        if source == musicbrainz::SOURCE {
+            self.genres_failed += 1;
+        } else {
+            self.values_failed += 1;
+        }
+    }
 }
 
 /// Sent to the UI as a run goes on.
@@ -494,7 +508,11 @@ impl ReferenceLookup {
                 ..
             } if !self.values.is_empty() => {
                 if missing.iter().all(|s| run.values_down.contains(s)) {
-                    lock(&self.state).summary.left += 1;
+                    let mut state = lock(&self.state);
+                    for source in missing {
+                        state.summary.count_failed(source);
+                    }
+                    state.done += 1;
                     return Ok(());
                 }
                 let fetched = self
@@ -603,7 +621,11 @@ impl ReferenceLookup {
     ) -> Result<bool, String> {
         for values in &self.values {
             let source = values.source();
-            if run.values_down.contains(source) || only.is_some_and(|o| !o.contains(&source)) {
+            if only.is_some_and(|o| !o.contains(&source)) {
+                continue;
+            }
+            if run.values_down.contains(source) {
+                lock(&self.state).summary.count_failed(source);
                 continue;
             }
             let answer = match self.ask(false, || Ok(values.values(recording_id)))? {
@@ -626,23 +648,15 @@ impl ReferenceLookup {
             .map_err(|e| ReferenceError::LocalDb(e).to_string())?;
             let mut state = lock(&self.state);
             let s = &mut state.summary;
-            let (with, without, failed) = if source == musicbrainz::SOURCE {
-                (
-                    &mut s.with_genres,
-                    &mut s.without_genres,
-                    &mut s.genres_failed,
-                )
+            let (with, without) = if source == musicbrainz::SOURCE {
+                (&mut s.with_genres, &mut s.without_genres)
             } else {
-                (
-                    &mut s.with_values,
-                    &mut s.without_values,
-                    &mut s.values_failed,
-                )
+                (&mut s.with_values, &mut s.without_values)
             };
             match result {
                 Ok(Some(_)) => *with += 1,
                 Ok(None) => *without += 1,
-                Err(_) => *failed += 1,
+                Err(_) => s.count_failed(source),
             }
         }
         Ok(true)
@@ -1537,8 +1551,8 @@ mod tests {
             Summary {
                 matched: 2,
                 no_match: 1,
-                values_failed: 1,
-                left: 1,
+                // t2 and t3 were skipped, and count too.
+                values_failed: 3,
                 ..Summary::default()
             }
         );
@@ -1654,7 +1668,7 @@ mod tests {
                 summary.genres_failed,
                 summary.stopped.clone()
             ),
-            (2, 0, 2, 1, None)
+            (2, 0, 2, 2, None)
         );
         assert_eq!(tracks, ["t1", "t2"]);
         // Tried with its retries for t1, then skipped for the rest of the run.
@@ -1680,15 +1694,16 @@ mod tests {
         let (_, summary, _) = s.run(&["t1", "t2"]);
         assert_eq!(
             (summary.matched, summary.values_failed, summary.with_genres),
-            (2, 1, 2)
+            (2, 2, 2)
         );
         assert_eq!(s.genres("t1"), house());
         assert_eq!(s.genres("t2"), house());
         assert_eq!(s.values("t1"), (Some("failed".into()), None, None));
-        // A Track that needs only AcousticBrainz, while it is down, is left.
+        // A Track that needs only AcousticBrainz, while it is down, is counted.
         let (started, summary, _) = s.run(&["t1", "t2"]);
         assert_eq!(started.queued, 2);
-        assert_eq!((summary.values_failed, summary.left), (1, 1));
+        assert_eq!((summary.values_failed, summary.left), (2, 0));
+        assert_eq!(summary.genres_failed, 0);
         assert!(s.genres_asked().len() == 2, "genres weren't asked again");
     }
 
