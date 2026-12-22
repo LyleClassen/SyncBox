@@ -7,10 +7,11 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use syncbox_lib::analysis::effnet::{model_dir, model_missing};
+use syncbox_lib::analysis::fingerprint::Fingerprint;
 use syncbox_lib::analysis::queue::WorkerSpawner;
 use syncbox_lib::analysis::subprocess::{FAULT_ENV, ProcessSpawner};
 use syncbox_lib::analysis::worker::{EngineAspects, Job, Outcome};
-use syncbox_lib::analysis::{Aspect, Phase};
+use syncbox_lib::analysis::{Aspect, AspectValue, Phase};
 
 const TIMEOUT: Duration = Duration::from_secs(60);
 
@@ -100,6 +101,32 @@ fn oximedia(step: &[Aspect]) -> Phase {
 fn analysing() -> Phase {
     use Aspect::*;
     oximedia(&[Bpm, Key, Energy, Loudness, Dynamics, Genre])
+}
+
+#[test]
+fn a_worker_fingerprints_a_file() {
+    let job = Job {
+        engines: vec![plan("syncbox", &Aspect::ALL)],
+        ..job(20, long_tone_wav("fingerprint.wav", 5))
+    };
+    let (phases, rx) = start(&spawner(), job);
+    let outcome = rx.recv_timeout(TIMEOUT).unwrap();
+    let Outcome::Ran { runs, .. } = &outcome else {
+        panic!("{outcome:?}")
+    };
+    let results = runs[0].result.as_ref().unwrap();
+    let aspects: Vec<_> = results.iter().map(|r| r.aspect).collect();
+    assert_eq!(aspects, [Aspect::Bitrate, Aspect::Fingerprint]);
+    let AspectValue::Text(json) = &results[1].value else {
+        panic!("{results:?}")
+    };
+    let stored: Fingerprint = serde_json::from_str(json).unwrap();
+    assert!(!stored.fingerprint.is_empty());
+    assert!((stored.duration_sec - 5.0).abs() < 0.01, "{stored:?}");
+    // Each Aspect is timed on its own, for the Stats tab.
+    let splits: Vec<&[Aspect]> = runs[0].splits.iter().map(|s| &s.aspects[..]).collect();
+    assert_eq!(splits, [&[Aspect::Bitrate], &[Aspect::Fingerprint]]);
+    assert_eq!(phases.lock().unwrap()[0], Phase::Decoding);
 }
 
 #[test]

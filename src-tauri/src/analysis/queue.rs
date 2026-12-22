@@ -1785,6 +1785,30 @@ mod tests {
     }
 
     #[test]
+    fn a_track_missing_only_its_fingerprint_is_queued_for_syncbox_alone() {
+        let spawner = FakeSpawner::holding();
+        let s = setup(&["t1"], spawner.clone());
+        s.with_pairs(
+            &["oximedia", "syncbox"],
+            &[
+                ("oximedia", Aspect::Bpm),
+                ("oximedia", Aspect::Key),
+                ("syncbox", Aspect::Fingerprint),
+            ],
+        );
+        store_result(&s, "t1", "bpm", OXIMEDIA);
+        store_result(&s, "t1", "key", OXIMEDIA);
+        s.queue.enqueue(&ids(&["t1"]), false).unwrap();
+        assert_eq!(
+            job_aspects(&spawner),
+            [(
+                "t1".into(),
+                vec![plan_entry("syncbox", &[Aspect::Fingerprint])]
+            )]
+        );
+    }
+
+    #[test]
     fn only_enabled_aspects_count_when_skipping() {
         let spawner = FakeSpawner::holding();
         let s = setup(&["t1"], spawner.clone());

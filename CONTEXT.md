@@ -59,7 +59,7 @@ One thing the user chooses to compute for each Track, such as BPM or key. It nam
 _Avoid_: Feature, metric
 
 **Engine**:
-One implementation that computes Aspects, usually one crate behind an adapter. It has a stable id, a version (the crate version plus the adapter's own) and the Aspects it supports. `oximedia` is the first. The built-in `syncbox` Engine computes what SyncBox can work out itself, such as the bitrate. The `essentia` Engine computes genre as a ranked top five of Discogs' 400 styles, using MTG's Discogs-EffNet model behind Essentia's mel front-end reimplemented in Rust, and BPM, key and energy with its own Rust code, independent of `oximedia`'s. An Engine can be unavailable on a machine, such as `essentia` when its model is missing: it can't be turned on and Analyse skips it. The whole Engine is unavailable then, even BPM, key and energy, which don't use the model. Settings turn each Engine on or off, and each (Engine, Aspect) pair on or off: a pair is computed only when both are on, and turning a pair off keeps its stored Analysis Results.
+One implementation that computes Aspects, usually one crate behind an adapter. It has a stable id, a version (the crate version plus the adapter's own) and the Aspects it supports. `oximedia` is the first. The built-in `syncbox` Engine computes what SyncBox can work out itself: the bitrate and the Fingerprint. The `essentia` Engine computes genre as a ranked top five of Discogs' 400 styles, using MTG's Discogs-EffNet model behind Essentia's mel front-end reimplemented in Rust, and BPM, key and energy with its own Rust code, independent of `oximedia`'s. An Engine can be unavailable on a machine, such as `essentia` when its model is missing: it can't be turned on and Analyse skips it. The whole Engine is unavailable then, even BPM, key and energy, which don't use the model. Settings turn each Engine on or off, and each (Engine, Aspect) pair on or off: a pair is computed only when both are on, and turning a pair off keeps its stored Analysis Results.
 _Avoid_: Backend, provider, analyser
 
 **Analysis Queue**:
@@ -85,6 +85,10 @@ _Avoid_: Concurrency, threads, workers
 **Analysis Result**:
 One Engine's current value of one Aspect for one Track: a number, a text value, or for genre a ranked list of up to five labels, each with a confidence, highest first. Its confidence is the Engine's confidence in the value, or in the top label for a ranked list, where the Engine gives one. A new run replaces it.
 _Avoid_: Analysis, score, output
+
+**Fingerprint**:
+A compact summary of how a Track sounds, made from its first two minutes, for recognising the same recording whatever its file format or tags. An Aspect of the `syncbox` Engine, stored with the Track's decoded length and never shown. It uses the Chromaprint standard, so AcoustID can look it up (ADR-0009). Not a hash of the file: two files of one recording get closely matching Fingerprints, not equal ones.
+_Avoid_: Hash, checksum, signature, audio ID
 
 **Analysis History**:
 An append-only log with one row for each Engine run on a Track (or one row for a run that failed before any Engine ran), holding its timings and outcome. Every row of one run shares a run id, and holds the decoded audio length (none when the run didn't decode). A run's Phase Timings hang off it. Used to compare Engines on speed.

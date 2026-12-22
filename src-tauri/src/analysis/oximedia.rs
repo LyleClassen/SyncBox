@@ -187,7 +187,7 @@ impl Engine for Oximedia {
                     let db = f64::from(DynamicsAnalyzer::new().dynamic_range_db(pcm));
                     push(aspect, AspectValue::Number(db), None);
                 }
-                Aspect::Bitrate | Aspect::Danceability => {}
+                Aspect::Bitrate | Aspect::Danceability | Aspect::Fingerprint => {}
             }
         }
         Ok(out)

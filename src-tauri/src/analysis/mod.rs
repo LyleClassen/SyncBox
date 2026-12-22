@@ -9,6 +9,7 @@ pub mod effnet;
 pub mod engine;
 pub mod essentia;
 pub mod events;
+pub mod fingerprint;
 pub mod key;
 pub mod mel;
 pub mod oximedia;
@@ -45,11 +46,15 @@ pub enum Aspect {
     Danceability,
     /// Up to five ranked labels, highest confidence first.
     Genre,
+    /// How the Track sounds, for recognising it: JSON text (see
+    /// [`fingerprint::Fingerprint`]). Never shown, and left out of the
+    /// results the track table loads.
+    Fingerprint,
 }
 
 impl Aspect {
     /// Every Aspect, in display order.
-    pub const ALL: [Aspect; 8] = [
+    pub const ALL: [Aspect; 9] = [
         Aspect::Bpm,
         Aspect::Key,
         Aspect::Bitrate,
@@ -58,6 +63,7 @@ impl Aspect {
         Aspect::Dynamics,
         Aspect::Danceability,
         Aspect::Genre,
+        Aspect::Fingerprint,
     ];
 
     pub fn as_str(self) -> &'static str {
@@ -70,6 +76,7 @@ impl Aspect {
             Self::Dynamics => "dynamics",
             Self::Danceability => "danceability",
             Self::Genre => "genre",
+            Self::Fingerprint => "fingerprint",
         }
     }
 

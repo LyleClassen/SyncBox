@@ -108,8 +108,14 @@ mod tests {
         );
         assert!(e.version().starts_with("0.2.1+"));
         let s = engine("syncbox").expect("syncbox is registered");
-        assert_eq!(s.aspects(), &[Aspect::Bitrate]);
+        assert_eq!(s.aspects(), &[Aspect::Bitrate, Aspect::Fingerprint]);
+        assert_eq!(
+            s.version(),
+            concat!(env!("CARGO_PKG_VERSION"), "+sb2-chromaprint0.3.0")
+        );
         assert!(!s.needs_pcm(&[Aspect::Bitrate]));
+        assert!(s.needs_pcm(&[Aspect::Fingerprint]));
+        assert!(s.needs_pcm(&[Aspect::Bitrate, Aspect::Fingerprint]));
         let g = engine("essentia").expect("essentia is registered");
         assert_eq!(
             g.aspects(),

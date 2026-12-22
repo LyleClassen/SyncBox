@@ -19,6 +19,9 @@ pub const LEGACY_ENGINES_KEY: &str = "analysis.engines";
 /// Before per-Engine Aspects: the Aspects turned on for every Engine. Only
 /// read, to migrate.
 pub const LEGACY_ASPECTS_KEY: &str = "analysis.aspects";
+/// The [`ADDED_PAIRS`] these Settings already know about. Stored with every
+/// change, so a pair the user turned off isn't turned on again.
+pub const ADDED_PAIRS_KEY: &str = "analysis.pairs_added";
 pub const PARALLELISM_KEY: &str = "analysis.parallelism";
 /// Whether the Analysis Queue is paused. Not a Setting the user picks, but
 /// kept here so a restart can come back paused.
@@ -26,6 +29,11 @@ pub const PAUSED_KEY: &str = "analysis.paused";
 
 /// Parallelism until the user picks one (no more than the cores).
 pub const DEFAULT_PARALLELISM: usize = 2;
+
+/// Pairs added to an Engine that already had stored Settings. Settings list
+/// only the pairs that are on, so without this a new pair would look like one
+/// the user had turned off. Each is on until Settings that know it are stored.
+const ADDED_PAIRS: [(&str, Aspect); 1] = [("syncbox", Aspect::Fingerprint)];
 
 /// How many CPU cores this machine has: the most Parallelism allowed.
 pub fn cores() -> usize {
@@ -107,7 +115,8 @@ impl AnalysisSettings {
     /// default. Settings stored before per-Engine Aspects (neither new key
     /// set) are migrated: every Aspect that was on is on for every Engine
     /// that was on and supports it. The migration isn't written back; the
-    /// next change stores it.
+    /// next change stores it. Either way, a pair in [`ADDED_PAIRS`] that the
+    /// stored Settings are too old to know is on.
     pub fn read(conn: &Connection, cores: usize) -> rusqlite::Result<Self> {
         let defaults = Self::defaults(cores);
         let json = |key| -> rusqlite::Result<Option<serde_json::Value>> {
@@ -119,6 +128,16 @@ impl AnalysisSettings {
             .and_then(|v| v.as_u64())
             .map_or(defaults.parallelism, |n| n as usize);
 
+        let known: Vec<AspectPair> = json(ADDED_PAIRS_KEY)?
+            .map(lenient_pairs)
+            .unwrap_or_default();
+        let added = || {
+            ADDED_PAIRS
+                .iter()
+                .map(|(e, a)| AspectPair::new(e, *a))
+                .filter(|p| !known.contains(p))
+        };
+
         let migrated = read_setting(conn, ENGINES_ON_KEY)?.is_some()
             || read_setting(conn, PAIRS_KEY)?.is_some();
         if migrated {
@@ -129,8 +148,8 @@ impl AnalysisSettings {
                 // A pair this SyncBox can't read (an Aspect stored by a newer
                 // one, say) is left out, rather than losing the whole list.
                 pairs: json(PAIRS_KEY)?
-                    .and_then(|v| serde_json::from_value::<Vec<serde_json::Value>>(v).ok())
-                    .map(|v| v.iter().filter_map(lenient_pair).collect())
+                    .filter(serde_json::Value::is_array)
+                    .map(|v| lenient_pairs(v).into_iter().chain(added()).collect())
                     .unwrap_or(defaults.pairs),
                 parallelism,
             }
@@ -154,6 +173,7 @@ impl AnalysisSettings {
                     .filter(|a| e.aspects().contains(a))
                     .map(|a| AspectPair::new(e.id(), *a))
             })
+            .chain(added())
             .collect();
         Ok(Self {
             engines: old_engines,
@@ -168,6 +188,8 @@ impl AnalysisSettings {
         let tx = conn.unchecked_transaction()?;
         write_setting(&tx, ENGINES_ON_KEY, &to_json(&self.engines))?;
         write_setting(&tx, PAIRS_KEY, &to_json(&self.pairs))?;
+        let known = ADDED_PAIRS.map(|(e, a)| AspectPair::new(e, a));
+        write_setting(&tx, ADDED_PAIRS_KEY, &to_json(&known))?;
         write_setting(&tx, PARALLELISM_KEY, &to_json(&self.parallelism))?;
         tx.commit()
     }
@@ -200,6 +222,13 @@ impl AnalysisSettings {
         }
         None
     }
+}
+
+/// The pairs of a stored list that this SyncBox can read.
+fn lenient_pairs(v: serde_json::Value) -> Vec<AspectPair> {
+    v.as_array()
+        .map(|list| list.iter().filter_map(lenient_pair).collect())
+        .unwrap_or_default()
 }
 
 /// A stored pair, or `None` if this SyncBox can't read it.
@@ -254,7 +283,7 @@ mod tests {
     const ALL_ENGINES: [&str; 3] = ["oximedia", "syncbox", "essentia"];
 
     /// Every pair the registry supports, in canonical order.
-    const ALL_PAIRS: [(&str, Aspect); 11] = [
+    const ALL_PAIRS: [(&str, Aspect); 12] = [
         ("oximedia", Bpm),
         ("oximedia", Key),
         ("oximedia", Energy),
@@ -262,6 +291,7 @@ mod tests {
         ("oximedia", Dynamics),
         ("oximedia", Genre),
         ("syncbox", Bitrate),
+        ("syncbox", Fingerprint),
         ("essentia", Bpm),
         ("essentia", Key),
         ("essentia", Energy),
@@ -291,6 +321,49 @@ mod tests {
         let none = settings(&[], &[], 1);
         none.write(&conn).unwrap();
         assert_eq!(AnalysisSettings::read(&conn, 8).unwrap(), none);
+    }
+
+    /// Stores pairs as a SyncBox from before Fingerprints did.
+    fn store_old(conn: &Connection, engines: &str, pairs: &str) {
+        write_setting(conn, ENGINES_ON_KEY, engines).unwrap();
+        write_setting(conn, PAIRS_KEY, pairs).unwrap();
+    }
+
+    #[test]
+    fn settings_from_before_fingerprints_gain_the_pair_once() {
+        let conn = synced_db(&[]);
+        store_old(
+            &conn,
+            r#"["oximedia","syncbox"]"#,
+            r#"[{"engine":"oximedia","aspect":"key"}]"#,
+        );
+        // On without the user doing anything, and nothing else changes.
+        let mut s = AnalysisSettings::read(&conn, 8).unwrap();
+        assert_eq!(
+            s,
+            settings(
+                &["oximedia", "syncbox"],
+                &[("oximedia", Key), ("syncbox", Fingerprint)],
+                2
+            )
+        );
+        // Turned off, it stays off.
+        s.pairs.retain(|p| p.aspect != Fingerprint);
+        s.write(&conn).unwrap();
+        assert_eq!(AnalysisSettings::read(&conn, 8).unwrap(), s);
+    }
+
+    #[test]
+    fn an_engine_that_was_off_stays_off_when_it_gains_a_pair() {
+        let conn = synced_db(&[]);
+        store_old(
+            &conn,
+            r#"["oximedia"]"#,
+            r#"[{"engine":"oximedia","aspect":"key"}]"#,
+        );
+        let s = AnalysisSettings::read(&conn, 8).unwrap();
+        assert!(!s.engine_on("syncbox"));
+        assert!(s.active_pairs().all(|p| p.engine == "oximedia"));
     }
 
     #[test]
@@ -360,7 +433,11 @@ mod tests {
         write_setting(&conn, PARALLELISM_KEY, r#""three""#).unwrap();
         assert_eq!(
             AnalysisSettings::read(&conn, 8).unwrap(),
-            settings(&ALL_ENGINES, &[("oximedia", Key)], 2)
+            settings(
+                &ALL_ENGINES,
+                &[("oximedia", Key), ("syncbox", Fingerprint)],
+                2
+            )
         );
         // Unreadable pairs fall back to every pair.
         write_setting(&conn, PAIRS_KEY, "{}").unwrap();
@@ -376,12 +453,14 @@ mod tests {
         write_setting(&conn, LEGACY_ENGINES_KEY, r#"["oximedia","essentia"]"#).unwrap();
         write_setting(&conn, LEGACY_ASPECTS_KEY, r#"["genre","bpm","bitrate"]"#).unwrap();
         write_setting(&conn, PARALLELISM_KEY, "3").unwrap();
-        // syncbox was off, so it gets no bitrate pair.
+        // syncbox was off, so it gets no bitrate pair; its Fingerprint pair is
+        // new, and waits for the Engine to be turned on.
         let migrated = settings(
             &["oximedia", "essentia"],
             &[
                 ("oximedia", Bpm),
                 ("oximedia", Genre),
+                ("syncbox", Fingerprint),
                 ("essentia", Bpm),
                 ("essentia", Genre),
             ],
@@ -401,14 +480,26 @@ mod tests {
         write_setting(&conn, LEGACY_ASPECTS_KEY, r#"["valence","bitrate","key"]"#).unwrap();
         assert_eq!(
             AnalysisSettings::read(&conn, 8).unwrap(),
-            settings(&["syncbox"], &[("syncbox", Bitrate)], 2)
+            settings(
+                &["syncbox"],
+                &[("syncbox", Bitrate), ("syncbox", Fingerprint)],
+                2
+            )
         );
         // Only the old Aspects stored: every Engine was on.
         let conn = synced_db(&[]);
         write_setting(&conn, LEGACY_ASPECTS_KEY, r#"["genre"]"#).unwrap();
         assert_eq!(
             AnalysisSettings::read(&conn, 8).unwrap(),
-            settings(&ALL_ENGINES, &[("oximedia", Genre), ("essentia", Genre)], 2)
+            settings(
+                &ALL_ENGINES,
+                &[
+                    ("oximedia", Genre),
+                    ("syncbox", Fingerprint),
+                    ("essentia", Genre)
+                ],
+                2
+            )
         );
     }
 
@@ -426,7 +517,11 @@ mod tests {
         // The Engines key is missing, so it falls back to its default.
         assert_eq!(
             AnalysisSettings::read(&conn, 8).unwrap(),
-            settings(&ALL_ENGINES, &[("oximedia", Bpm)], 2)
+            settings(
+                &ALL_ENGINES,
+                &[("oximedia", Bpm), ("syncbox", Fingerprint)],
+                2
+            )
         );
     }
 
