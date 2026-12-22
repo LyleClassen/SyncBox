@@ -9,8 +9,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 
 use super::store::{self, Need, Outcome};
-use super::{LookupError, Match, Query, ReferenceSource};
-use crate::analysis::fingerprint::Fingerprint;
+use super::{LookupError, Query, ReferenceSource, ReferenceValues, ValueSource};
 use crate::analysis::queue::SharedDb;
 
 /// Tracks checked before letting others use the Local DB.
@@ -101,6 +100,14 @@ pub struct Summary {
     pub matched: usize,
     pub no_match: usize,
     pub failed: usize,
+    /// Matches that got a BPM or key from AcousticBrainz.
+    pub with_values: usize,
+    /// Matches AcousticBrainz publishes nothing for.
+    pub without_values: usize,
+    /// Matches whose values couldn't be fetched, or weren't asked for because
+    /// AcousticBrainz was down; tried again next run. Never counted as
+    /// failed: the match is kept.
+    pub values_failed: usize,
     /// Not looked up because the run ended early.
     pub left: usize,
     /// The user stopped it.
@@ -185,6 +192,8 @@ pub struct ReferenceLookup {
     db: SharedDb,
     /// `None` in a build without an application key.
     source: Option<Box<dyn ReferenceSource>>,
+    /// Where a match's Reference Values come from; `None` fetches none.
+    values: Option<Box<dyn ValueSource>>,
     backoff: Backoff,
     state: Mutex<State>,
     /// Wakes a run that is waiting to try again.
@@ -193,11 +202,21 @@ pub struct ReferenceLookup {
     on_event: Box<dyn Fn(LookupEvent) + Send + Sync>,
 }
 
-/// How looking one Track up ended.
-enum Ended {
-    Answer(Result<Option<Match>, LookupError>),
+/// How asking a service ended.
+enum Ended<T> {
+    Answer(Result<T, LookupError>),
     /// The user stopped the run while this Track was waiting for a retry.
     Stopped,
+}
+
+/// What a run remembers from one Track to the next.
+#[derive(Default)]
+struct RunState {
+    /// The last Track's lookup used up its retries.
+    gave_up: bool,
+    /// A values fetch used up its retries, so the rest of the run skips
+    /// AcousticBrainz and leaves the values for the next run.
+    values_down: bool,
 }
 
 /// A poisoned lock is safe to reuse: no update leaves the data half changed.
@@ -209,12 +228,14 @@ impl ReferenceLookup {
     pub fn new(
         db: SharedDb,
         source: Option<Box<dyn ReferenceSource>>,
+        values: Option<Box<dyn ValueSource>>,
         backoff: Backoff,
         on_event: impl Fn(LookupEvent) + Send + Sync + 'static,
     ) -> Arc<Self> {
         Arc::new(Self {
             db,
             source,
+            values,
             backoff,
             state: Mutex::default(),
             stop: Condvar::new(),
@@ -317,20 +338,28 @@ impl ReferenceLookup {
         let ids: Vec<&String> = track_ids.iter().filter(|id| seen.insert(*id)).collect();
         let mut found = Vec::new();
         // Last, so Tracks that always fail can't keep a run from the others.
-        let mut failed_before = Vec::new();
+        let mut failed_before_ids = Vec::new();
         for chunk in ids.chunks(CHECK_CHUNK) {
             let conn = lock(&self.db);
             for id in chunk {
                 match store::need(&conn, id)? {
                     Need::New(_) => found.push((*id).clone()),
-                    Need::Retry(_) => failed_before.push((*id).clone()),
-                    Need::Answered(_) if again => found.push((*id).clone()),
-                    Need::Answered(_) => started.answered += 1,
+                    Need::Retry(_) => failed_before_ids.push((*id).clone()),
+                    Need::Answered(_) | Need::Values { .. } if again => found.push((*id).clone()),
+                    // Matched before; only its Reference Values are missing.
+                    Need::Values { failed_before, .. } if self.values.is_some() => {
+                        if failed_before {
+                            failed_before_ids.push((*id).clone());
+                        } else {
+                            found.push((*id).clone());
+                        }
+                    }
+                    Need::Answered(_) | Need::Values { .. } => started.answered += 1,
                     Need::NoFingerprint => started.without_fingerprint += 1,
                 }
             }
         }
-        found.append(&mut failed_before);
+        found.append(&mut failed_before_ids);
 
         let mut state = lock(&self.state);
         let waiting: HashSet<String> = state
@@ -391,8 +420,7 @@ impl ReferenceLookup {
     }
 
     fn run(&self) {
-        // Whether the last Track used up its retries.
-        let mut gave_up = false;
+        let mut run = RunState::default();
         loop {
             let (track_id, again) = {
                 let mut state = lock(&self.state);
@@ -416,7 +444,7 @@ impl ReferenceLookup {
                     }
                 }
             };
-            let ended = self.look_up(&track_id, again, &mut gave_up);
+            let ended = self.look_up(&track_id, again, &mut run);
             let mut state = lock(&self.state);
             state.current = None;
             if let Err(e) = ended {
@@ -429,9 +457,11 @@ impl ReferenceLookup {
         }
     }
 
-    /// Looks one Track up and stores how it ended. With `again`, it is looked
-    /// up even if it has an answer. An `Err` ends the run.
-    fn look_up(&self, track_id: &str, again: bool, gave_up: &mut bool) -> Result<(), String> {
+    /// Looks one Track up and stores how it ended, then fetches a match's
+    /// Reference Values. A Track matched before only has its values fetched.
+    /// With `again`, it is looked up even if it has an answer. An `Err` ends
+    /// the run.
+    fn look_up(&self, track_id: &str, again: bool, run: &mut RunState) -> Result<(), String> {
         let db_error = |e: rusqlite::Error| ReferenceError::LocalDb(e).to_string();
         let not_done = |e: String| {
             lock(&self.state).summary.left += 1;
@@ -443,21 +473,59 @@ impl ReferenceLookup {
             .map_err(not_done)?;
         let fingerprint = match need {
             Need::New(f) | Need::Retry(f) => f,
-            Need::Answered(f) if again => f,
-            Need::Answered(_) | Need::NoFingerprint => {
+            Need::Answered(f) | Need::Values { fingerprint: f, .. } if again => f,
+            Need::Values { recording_id, .. } if self.values.is_some() => {
+                if run.values_down {
+                    let mut state = lock(&self.state);
+                    state.summary.values_failed += 1;
+                    state.done += 1;
+                    return Ok(());
+                }
+                let fetched = self
+                    .fetch_values(track_id, &recording_id, run)
+                    .map_err(not_done)?;
+                let mut state = lock(&self.state);
+                if fetched {
+                    state.done += 1;
+                    (self.on_event)(LookupEvent::Track {
+                        track_id: track_id.into(),
+                    });
+                } else {
+                    state.summary.left += 1;
+                }
+                return Ok(());
+            }
+            Need::Answered(_) | Need::Values { .. } | Need::NoFingerprint => {
                 lock(&self.state).done += 1;
                 return Ok(());
             }
         };
-        let answer = match self.ask(&fingerprint, *gave_up).map_err(not_done)? {
+        let source = self
+            .source
+            .as_ref()
+            .ok_or_else(|| ReferenceError::NoAppKey.to_string())
+            .map_err(not_done)?;
+        let asked = self.ask(run.gave_up, || {
+            // Read each time, as the user may change it during a run.
+            let user_key = store::user_key(&lock(&self.db))
+                .map_err(|e| ReferenceError::LocalDb(e).to_string())?
+                .ok_or_else(|| ReferenceError::NoUserKey.to_string())?;
+            // No lock is held during the request.
+            Ok(source.look_up(&Query {
+                fingerprint: &fingerprint.fingerprint,
+                duration_sec: fingerprint.duration_sec,
+                user_key: &user_key,
+            }))
+        });
+        let answer = match asked.map_err(not_done)? {
             Ended::Answer(answer) => answer,
             Ended::Stopped => {
                 lock(&self.state).summary.left += 1;
                 return Ok(());
             }
         };
-        let had_given_up = *gave_up;
-        *gave_up = matches!(answer, Err(LookupError::Retryable(_)));
+        let had_given_up = run.gave_up;
+        run.gave_up = matches!(answer, Err(LookupError::Retryable(_)));
         let outcome = match answer {
             Ok(Some(m)) => Outcome::Matched(m),
             Ok(None) => Outcome::NoMatch,
@@ -480,42 +548,79 @@ impl ReferenceLookup {
             )
         };
         saved.map_err(db_error).map_err(not_done)?;
+        {
+            let mut state = lock(&self.state);
+            match &outcome {
+                Outcome::Matched(_) => state.summary.matched += 1,
+                Outcome::NoMatch => state.summary.no_match += 1,
+                Outcome::Failed(_) => state.summary.failed += 1,
+            }
+        }
+        // The match is stored, so a values problem never undoes it.
+        if let Outcome::Matched(m) = &outcome
+            && self.values.is_some()
+        {
+            // Values not fetched now are tried again on the next run.
+            if run.values_down {
+                lock(&self.state).summary.values_failed += 1;
+            } else {
+                self.fetch_values(track_id, &m.recording_id, run)?;
+            }
+        }
         let mut state = lock(&self.state);
         state.done += 1;
-        match outcome {
-            Outcome::Matched(_) => state.summary.matched += 1,
-            Outcome::NoMatch => state.summary.no_match += 1,
-            Outcome::Failed(_) => state.summary.failed += 1,
-        }
         (self.on_event)(LookupEvent::Track {
             track_id: track_id.into(),
         });
         match outcome {
             // Two Tracks in a row: it's the service or the connection.
-            Outcome::Failed(e) if had_given_up && *gave_up => Err(e),
+            Outcome::Failed(e) if had_given_up && run.gave_up => Err(e),
             _ => Ok(()),
         }
     }
 
-    /// Asks the source, waiting longer and longer between tries. With `once`,
+    /// Fetches and stores a matched recording's Reference Values. Returns
+    /// `false` if the user stopped the run first, leaving them for the next
+    /// one. An `Err` means the Local DB could not be used.
+    fn fetch_values(
+        &self,
+        track_id: &str,
+        recording_id: &str,
+        run: &mut RunState,
+    ) -> Result<bool, String> {
+        let Some(values) = &self.values else {
+            return Ok(true);
+        };
+        let answer = match self.ask(false, || Ok(values.values(recording_id)))? {
+            Ended::Answer(answer) => answer,
+            Ended::Stopped => return Ok(false),
+        };
+        if matches!(answer, Err(LookupError::Retryable(_))) {
+            log::info!("AcousticBrainz is skipped for the rest of this run");
+            run.values_down = true;
+        }
+        let result: Result<Option<ReferenceValues>, String> = answer.map_err(|e| e.to_string());
+        store::save_values(&lock(&self.db), track_id, recording_id, &result, now_ms())
+            .map_err(|e| ReferenceError::LocalDb(e).to_string())?;
+        let mut state = lock(&self.state);
+        match result {
+            Ok(Some(_)) => state.summary.with_values += 1,
+            Ok(None) => state.summary.without_values += 1,
+            Err(_) => state.summary.values_failed += 1,
+        }
+        Ok(true)
+    }
+
+    /// Asks a service, waiting longer and longer between tries. With `once`,
     /// tries only once. An `Err` means nothing could be asked.
-    fn ask(&self, fingerprint: &Fingerprint, once: bool) -> Result<Ended, String> {
-        let source = self
-            .source
-            .as_ref()
-            .ok_or_else(|| ReferenceError::NoAppKey.to_string())?;
+    fn ask<T>(
+        &self,
+        once: bool,
+        mut request: impl FnMut() -> Result<Result<T, LookupError>, String>,
+    ) -> Result<Ended<T>, String> {
         let mut failures = 0;
         loop {
-            // Read each time, as the user may change it during a run.
-            let user_key = store::user_key(&lock(&self.db))
-                .map_err(|e| ReferenceError::LocalDb(e).to_string())?
-                .ok_or_else(|| ReferenceError::NoUserKey.to_string())?;
-            // No lock is held during the request.
-            let answer = source.look_up(&Query {
-                fingerprint: &fingerprint.fingerprint,
-                duration_sec: fingerprint.duration_sec,
-                user_key: &user_key,
-            });
+            let answer = request()?;
             let Err(LookupError::Retryable(reason)) = &answer else {
                 return Ok(Ended::Answer(answer));
             };
@@ -559,6 +664,7 @@ fn now_ms() -> i64 {
 mod tests {
     use std::sync::mpsc::{Receiver, Sender, channel};
 
+    use super::super::Match;
     use super::super::store::tests::{a_match, status, store_fingerprint};
     use super::*;
     use crate::library::local_db::test_support::synced_db;
@@ -594,11 +700,43 @@ mod tests {
             }
             match q.fingerprint {
                 "known" => Ok(Some(a_match("Song"))),
+                // Matched to recordings with other Reference Values.
+                "bare" | "gone" => Ok(Some(Match {
+                    recording_id: q.fingerprint.into(),
+                    ..a_match("Song")
+                })),
                 "unknown" => Ok(None),
                 "offline" => Err(LookupError::Retryable("No connection".into())),
                 "unreadable" => Err(LookupError::Permanent("Unreadable".into())),
                 "refused" => Err(LookupError::KeyRefused("Key refused".into())),
                 other => panic!("unexpected {other}"),
+            }
+        }
+    }
+
+    /// Answers by recording id, and records what it was asked for.
+    #[derive(Default)]
+    struct FakeValues {
+        asked: Arc<Mutex<Vec<String>>>,
+        /// When set, every request fails as if AcousticBrainz were down.
+        down: Arc<Mutex<bool>>,
+    }
+
+    impl ValueSource for FakeValues {
+        fn values(&self, recording_id: &str) -> Result<Option<ReferenceValues>, LookupError> {
+            lock(&self.asked).push(recording_id.into());
+            if *lock(&self.down) {
+                return Err(LookupError::Retryable("AcousticBrainz is down".into()));
+            }
+            match recording_id {
+                "r" => Ok(Some(ReferenceValues {
+                    bpm: Some(128.0),
+                    key: Some("Am".into()),
+                    submissions: 3,
+                })),
+                "bare" => Ok(None),
+                "gone" => Err(LookupError::Retryable("AcousticBrainz is down".into())),
+                other => panic!("unexpected recording {other}"),
             }
         }
     }
@@ -609,6 +747,8 @@ mod tests {
         sent: Sent,
         busy: Arc<Mutex<u32>>,
         forgets: Arc<Mutex<bool>>,
+        asked: Arc<Mutex<Vec<String>>>,
+        values_down: Arc<Mutex<bool>>,
         events: Receiver<LookupEvent>,
     }
 
@@ -638,17 +778,27 @@ mod tests {
             ..Fake::default()
         };
         let (sent, busy, forgets) = (fake.sent.clone(), fake.busy.clone(), fake.forgets.clone());
+        let values = FakeValues::default();
+        let (asked, values_down) = (values.asked.clone(), values.down.clone());
         let (tx, events) = channel();
         let tx = Mutex::new(tx);
-        let lookup = ReferenceLookup::new(db.clone(), Some(Box::new(fake)), backoff, move |e| {
-            let _ = lock(&tx).send(e);
-        });
+        let lookup = ReferenceLookup::new(
+            db.clone(),
+            Some(Box::new(fake)),
+            Some(Box::new(values)),
+            backoff,
+            move |e| {
+                let _ = lock(&tx).send(e);
+            },
+        );
         Setup {
             lookup,
             db,
             sent,
             busy,
             forgets,
+            asked,
+            values_down,
             events,
         }
     }
@@ -748,6 +898,23 @@ mod tests {
         fn status(&self, id: &str) -> Option<String> {
             status(&lock(&self.db), id)
         }
+
+        /// The Track's values status, BPM and key, as the UI gets them.
+        fn values(&self, id: &str) -> (Option<String>, Option<f64>, Option<String>) {
+            let row = store::matches(&lock(&self.db), &[id.into()])
+                .unwrap()
+                .pop()
+                .unwrap();
+            (row.values_status, row.reference_bpm, row.reference_key)
+        }
+
+        fn asked(&self) -> Vec<String> {
+            lock(&self.asked).clone()
+        }
+    }
+
+    fn found() -> (Option<String>, Option<f64>, Option<String>) {
+        (Some("found".into()), Some(128.0), Some("Am".into()))
     }
 
     #[test]
@@ -774,6 +941,7 @@ mod tests {
                 matched: 1,
                 no_match: 1,
                 failed: 1,
+                with_values: 1,
                 ..Summary::default()
             }
         );
@@ -829,7 +997,7 @@ mod tests {
     #[test]
     fn a_build_without_an_application_key_says_so() {
         let db: SharedDb = Arc::new(Mutex::new(synced_db(&["t1"])));
-        let lookup = ReferenceLookup::new(db, None, FAST, |_| {});
+        let lookup = ReferenceLookup::new(db, None, None, FAST, |_| {});
         let reason = lookup.status().unwrap().unavailable_reason.unwrap();
         assert!(reason.contains("application key"), "{reason}");
         assert!(matches!(
@@ -878,6 +1046,7 @@ mod tests {
             summary,
             Summary {
                 matched: 2,
+                with_values: 2,
                 left: 2,
                 is_canceled: true,
                 ..Summary::default()
@@ -1140,6 +1309,161 @@ mod tests {
         s.reject(&["t1", "t2"]);
         s.run_again(&["t1", "t2"]);
         assert_eq!(s.analysis_results(), before);
+        // Reference Values are stored apart from them.
+        assert_eq!(s.values("t1"), found());
+    }
+
+    #[test]
+    fn a_match_gets_its_values_in_the_same_run() {
+        let s = setup(&[
+            ("t1", Some("known")),
+            ("t2", Some("bare")),
+            ("t3", Some("unknown")),
+        ]);
+        let (_, summary, tracks) = s.run(&["t1", "t2", "t3"]);
+        assert_eq!(
+            summary,
+            Summary {
+                matched: 2,
+                no_match: 1,
+                with_values: 1,
+                without_values: 1,
+                ..Summary::default()
+            }
+        );
+        // One event per Track, after its last write.
+        assert_eq!(tracks, ["t1", "t2", "t3"]);
+        assert_eq!(s.values("t1"), found());
+        // Nothing published is said so, and is still a match.
+        assert_eq!(s.values("t2"), (Some("none".into()), None, None));
+        assert_eq!(s.status("t2").as_deref(), Some("matched"));
+        // No match: nothing to fetch.
+        assert_eq!(s.asked(), ["r", "bare"]);
+        // Done: the next run sends nothing.
+        let started = s.start(&["t1", "t2", "t3"]);
+        assert_eq!((started.queued, started.answered), (0, 3));
+    }
+
+    #[test]
+    fn a_track_matched_before_gets_its_values_without_asking_acoustid() {
+        let s = setup(&[("t1", Some("known")), ("t2", Some("known"))]);
+        for id in ["t1", "t2"] {
+            store::save(
+                &lock(&s.db),
+                id,
+                "known",
+                &Outcome::Matched(a_match("Song")),
+                1,
+            )
+            .unwrap();
+        }
+        let (started, summary, tracks) = s.run(&["t1", "t2"]);
+        assert_eq!(started.queued, 2);
+        assert!(s.sent().is_empty(), "no AcoustID request");
+        assert_eq!((summary.matched, summary.with_values), (0, 2));
+        assert_eq!(tracks, ["t1", "t2"]);
+        assert_eq!(s.values("t2"), found());
+    }
+
+    #[test]
+    fn acousticbrainz_down_keeps_the_match_and_the_next_run_fetches_only_values() {
+        let s = setup(&[("t1", Some("known"))]);
+        *lock(&s.values_down) = true;
+        let (_, summary, tracks) = s.run(&["t1"]);
+        assert_eq!(
+            (
+                summary.matched,
+                summary.failed,
+                summary.values_failed,
+                summary.stopped
+            ),
+            (1, 0, 1, None)
+        );
+        assert_eq!(tracks, ["t1"]);
+        assert_eq!(s.status("t1").as_deref(), Some("matched"));
+        assert_eq!(s.values("t1"), (Some("failed".into()), None, None));
+        assert_eq!(s.asked().len(), 4, "tried with its retries");
+        *lock(&s.values_down) = false;
+        let (started, summary, _) = s.run(&["t1"]);
+        assert_eq!(started.queued, 1);
+        assert_eq!((summary.matched, summary.with_values), (0, 1));
+        assert_eq!(s.sent().len(), 1, "AcoustID was asked only once");
+        assert_eq!(s.values("t1"), found());
+    }
+
+    #[test]
+    fn once_acousticbrainz_is_down_later_tracks_still_match_without_waiting_for_it() {
+        let s = setup(&[
+            ("t1", Some("gone")),
+            ("t2", Some("known")),
+            ("t3", Some("known")),
+            ("t4", Some("unknown")),
+        ]);
+        // t3 was matched before, so it needs only its values.
+        store::save(
+            &lock(&s.db),
+            "t3",
+            "known",
+            &Outcome::Matched(a_match("Song")),
+            1,
+        )
+        .unwrap();
+        let (_, summary, tracks) = s.run(&["t1", "t2", "t3", "t4"]);
+        assert_eq!(
+            summary,
+            Summary {
+                matched: 2,
+                no_match: 1,
+                // t2 and t3 were skipped, and count too.
+                values_failed: 3,
+                ..Summary::default()
+            }
+        );
+        assert_eq!(tracks, ["t1", "t2", "t4"]);
+        assert_eq!(s.asked(), ["gone"; 4], "only t1's fetch and its retries");
+        // t2 got no fetch row, so the next run tries it.
+        assert_eq!(s.values("t2"), (None, None, None));
+        let (started, summary, _) = s.run(&["t1", "t2", "t3", "t4"]);
+        // t1 failed before, so it goes last.
+        assert_eq!((started.queued, started.answered), (3, 1));
+        assert_eq!((summary.with_values, summary.values_failed), (2, 1));
+        assert_eq!(s.sent().len(), 3, "no new AcoustID request");
+    }
+
+    #[test]
+    fn stopping_cuts_a_values_wait_short_and_keeps_the_match() {
+        let s = setup(&[("t1", Some("gone"))]);
+        let long = Backoff {
+            first: Duration::from_secs(600),
+            waits: 1,
+        };
+        let s = over(s.db, long, None);
+        s.start(&["t1"]);
+        let waiting = s.progress(|p| p.waiting.is_some());
+        assert_eq!(waiting.waiting.unwrap().reason, "AcousticBrainz is down");
+        s.lookup.stop();
+        let (summary, tracks) = s.finish();
+        assert_eq!((summary.matched, summary.values_failed), (1, 0));
+        assert_eq!(tracks, ["t1"]);
+        assert_eq!(s.status("t1").as_deref(), Some("matched"));
+        // Not fetched, so the next run tries again.
+        assert_eq!(s.values("t1"), (None, None, None));
+    }
+
+    #[test]
+    fn a_rejected_match_never_fetches_values() {
+        let s = setup(&[("t1", Some("known"))]);
+        store::save(
+            &lock(&s.db),
+            "t1",
+            "known",
+            &Outcome::Matched(a_match("Song")),
+            1,
+        )
+        .unwrap();
+        s.reject(&["t1"]);
+        assert_eq!(s.start(&["t1"]).answered, 1);
+        assert!(s.asked().is_empty());
     }
 
     #[test]

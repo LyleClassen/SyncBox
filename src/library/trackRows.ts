@@ -108,8 +108,23 @@ export const MATCH_COLUMN = {
   header: "Match · AcoustID",
 } as const;
 
+/**
+ * Reference Values AcousticBrainz publishes for the matched recording.
+ * Published by others, not the truth, and not Analysis Results.
+ */
+export const REFERENCE_COLUMNS = [
+  { id: "acousticbrainzBpm", aspect: "bpm", header: "BPM · AcousticBrainz" },
+  { id: "acousticbrainzKey", aspect: "key", header: "Key · AcousticBrainz" },
+] as const;
+
+export type ReferenceColumnId = (typeof REFERENCE_COLUMNS)[number]["id"];
+
 /** Every column that is hidden until the user turns it on. */
-export const OPTIONAL_COLUMNS = [...ANALYSIS_COLUMNS, MATCH_COLUMN] as const;
+export const OPTIONAL_COLUMNS = [
+  ...ANALYSIS_COLUMNS,
+  ...REFERENCE_COLUMNS,
+  MATCH_COLUMN,
+] as const;
 export type OptionalColumnId = (typeof OPTIONAL_COLUMNS)[number]["id"];
 
 /**
@@ -118,7 +133,13 @@ export type OptionalColumnId = (typeof OPTIONAL_COLUMNS)[number]["id"];
  */
 type AnalysisCells = Record<AnalysisColumnId, string>;
 
-export interface TrackTableRow extends Record<string, unknown>, AnalysisCells {
+/** Reference Values by column, formatted the same way; "" without one. */
+type ReferenceCells = Record<ReferenceColumnId, string>;
+
+export interface TrackTableRow
+  extends Record<string, unknown>,
+    AnalysisCells,
+    ReferenceCells {
   id: string;
   /** Position in the current list (playlist order), 1-based, as text. */
   position: string;
@@ -150,7 +171,7 @@ export interface TrackTableRow extends Record<string, unknown>, AnalysisCells {
    * Raw values, for sorting. Analysed keys sort in Camelot order; a ranked
    * column holds its top label's confidence.
    */
-  sortValues: Record<AnalysisColumnId, number | null> & {
+  sortValues: Record<AnalysisColumnId | ReferenceColumnId, number | null> & {
     position: number;
     bpm: number | null;
     length: number | null;
@@ -275,6 +296,25 @@ function analysed(
   }
 }
 
+/**
+ * A Track's Reference Values as shown and sorted. Empty unless the Track is
+ * matched now: a rejected match's values aren't shown.
+ */
+function referenceCells(match: ReferenceMatch | undefined): {
+  cells: ReferenceCells;
+  sorts: Record<ReferenceColumnId, number | null>;
+} {
+  const matched = match?.status === "matched" ? match : undefined;
+  const cells = {} as ReferenceCells;
+  const sorts = {} as Record<ReferenceColumnId, number | null>;
+  for (const c of REFERENCE_COLUMNS) {
+    const value =
+      c.aspect === "bpm" ? matched?.referenceBpm : matched?.referenceKey;
+    [cells[c.id], sorts[c.id]] = analysed(c.aspect, value ?? undefined);
+  }
+  return { cells, sorts };
+}
+
 export function toTableRows(
   tracks: Track[],
   reasons: UnplayableReasons = {},
@@ -298,6 +338,7 @@ export function toTableRows(
       sorts[c.id] = sort;
       if (label) sortLabels[c.id] = label;
     }
+    const reference = referenceCells(matches[t.id]);
     return {
       id: t.id,
       position: String(i + 1),
@@ -317,9 +358,11 @@ export function toTableRows(
       matchTooltip: match.tooltip,
       matchStatus: matches[t.id]?.status ?? null,
       ...cells,
+      ...reference.cells,
       sortLabels,
       sortValues: {
         ...sorts,
+        ...reference.sorts,
         position: i + 1,
         bpm: t.bpm,
         length: t.length,
@@ -382,6 +425,7 @@ const NUMERIC_KEYS = new Set<string>([
   ...ANALYSIS_COLUMNS.filter((c) => !TEXT_ASPECTS.has(c.aspect)).map(
     (c) => c.id,
   ),
+  ...REFERENCE_COLUMNS.map((c) => c.id),
 ]);
 
 const RANKED_KEYS = new Set<string>(

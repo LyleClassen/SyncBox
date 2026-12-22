@@ -48,14 +48,26 @@ export function rejectedMessage({ rejected, skipped }: Rejected): string {
     .join("; ");
 }
 
-export function finishedMessage({
-  matched,
-  noMatch,
-  failed,
-  left,
-  isCanceled,
-  stopped,
-}: LookupSummary): string {
+/** What AcousticBrainz gave for the matches, or null if nothing was fetched. */
+function valuesMessage({
+  withValues,
+  withoutValues,
+  valuesFailed,
+}: LookupSummary): string | null {
+  const notes = [
+    withValues > 0 && `BPM or key for ${tracks(withValues)}`,
+    withoutValues > 0 && `none published for ${tracks(withoutValues)}`,
+  ].filter(Boolean);
+  const head = notes.length > 0 ? `AcousticBrainz: ${notes.join(", ")}.` : "";
+  const down =
+    valuesFailed > 0
+      ? `AcousticBrainz couldn't be reached for ${tracks(valuesFailed)}; their values are tried again on the next lookup.`
+      : "";
+  return [head, down].filter(Boolean).join(" ") || null;
+}
+
+export function finishedMessage(summary: LookupSummary): string {
+  const { matched, noMatch, failed, left, isCanceled, stopped } = summary;
   const counts = [
     `${count(matched)} matched`,
     `${count(noMatch)} without a match`,
@@ -63,10 +75,16 @@ export function finishedMessage({
   ]
     .filter(Boolean)
     .join(", ");
-  if (!stopped && !isCanceled) return `Lookup finished: ${counts}`;
+  const values = valuesMessage(summary);
+  if (!stopped && !isCanceled) {
+    return values
+      ? `Lookup finished: ${counts}. ${values}`
+      : `Lookup finished: ${counts}`;
+  }
   return [
     stopped ? `Lookup stopped: ${stopped}` : "Lookup stopped.",
     matched + noMatch + failed > 0 && `Before that: ${counts}.`,
+    values,
     left > 0 && `${tracks(left)} left.`,
   ]
     .filter(Boolean)
@@ -103,6 +121,13 @@ const recordingName = (match: ReferenceMatch) =>
     .filter(Boolean)
     .join(" – ");
 
+/** What a match's tooltip adds about its Reference Values. */
+const VALUES_NOTES: Record<string, string> = {
+  none: "No BPM or key published on AcousticBrainz.",
+  failed:
+    "AcousticBrainz couldn't be reached; its BPM and key are tried again on the next lookup.",
+};
+
 export function matchCell(match: ReferenceMatch | undefined): MatchCell {
   switch (match?.status) {
     case "matched": {
@@ -112,7 +137,13 @@ export function matchCell(match: ReferenceMatch | undefined): MatchCell {
         match.score == null
           ? name
           : `${Math.round(match.score * 100)}% · ${name}`;
-      return { text, name, rank: 0, tooltip: text };
+      const note = VALUES_NOTES[match.valuesStatus ?? ""];
+      return {
+        text,
+        name,
+        rank: 0,
+        tooltip: note ? `${text}\n${note}` : text,
+      };
     }
     case "rejected": {
       const name = recordingName(match);

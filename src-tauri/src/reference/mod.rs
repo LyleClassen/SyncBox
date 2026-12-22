@@ -2,9 +2,13 @@
 //! Fingerprint. Started only by the user, and separate from analysis, which
 //! never needs the network (ADR-0010).
 //!
-//! [`ReferenceSource`] is the seam: tests use a fake one, and nothing else
-//! here knows about the services behind it.
+//! A matched recording's Reference Values (BPM and key) are then fetched from
+//! AcousticBrainz, by its MusicBrainz id only.
+//!
+//! [`ReferenceSource`] and [`ValueSource`] are the seams: tests use fake ones,
+//! and nothing else here knows about the services behind them.
 
+pub mod acousticbrainz;
 pub mod acoustid;
 pub mod commands;
 pub mod lookup;
@@ -54,4 +58,22 @@ pub trait ReferenceSource: Send + Sync {
     /// The recording this Fingerprint belongs to, or `None` when the source
     /// answered but knows no recording that fits.
     fn look_up(&self, query: &Query) -> Result<Option<Match>, LookupError>;
+}
+
+/// Reference Values a source publishes for one recording, worked out from its
+/// submissions. Published by others, so not the truth.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReferenceValues {
+    pub bpm: Option<f64>,
+    /// Canonical, as Analysis Results store keys (`Am`, `F#`).
+    pub key: Option<String>,
+    /// How many submissions they were worked out from.
+    pub submissions: usize,
+}
+
+/// Where Reference Values come from. Tests use a fake one (ADR-0010).
+pub trait ValueSource: Send + Sync {
+    /// Published values for a MusicBrainz recording, or `None` when nothing
+    /// is published for it.
+    fn values(&self, recording_id: &str) -> Result<Option<ReferenceValues>, LookupError>;
 }

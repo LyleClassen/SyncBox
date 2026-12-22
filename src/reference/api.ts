@@ -45,6 +45,14 @@ export interface LookupSummary {
   matched: number;
   noMatch: number;
   failed: number;
+  /** Matches that got a BPM or key from AcousticBrainz. */
+  withValues: number;
+  /** Matches AcousticBrainz publishes nothing for. */
+  withoutValues: number;
+  /** Matches whose values couldn't be fetched, or weren't asked for because
+   * AcousticBrainz was down; tried again next lookup. The match is kept, so
+   * these never count as failed. */
+  valuesFailed: number;
   /** Not looked up because the run ended early. */
   left: number;
   /** The user stopped it. */
@@ -69,6 +77,14 @@ export interface ReferenceMatch {
   artist: string | null;
   /** Why it failed. */
   error: string | null;
+  /** How fetching the matched recording's Reference Values last ended:
+   * "none" when AcousticBrainz publishes nothing for it. Null if never
+   * fetched. */
+  valuesStatus: "found" | "none" | "failed" | null;
+  /** Published by AcousticBrainz, not the truth. */
+  referenceBpm: number | null;
+  /** Canonical, as Analysis Results store keys. */
+  referenceKey: string | null;
 }
 
 /** What rejecting matches did. */

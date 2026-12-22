@@ -20,6 +20,7 @@ import {
   isNumericAspect,
   MATCH_COLUMN,
   type OptionalColumnId,
+  REFERENCE_COLUMNS,
   type SortEntry,
   sortRows,
   type TrackTableRow,
@@ -89,10 +90,20 @@ function effectiveColumns(
       sortable: true,
     }),
   );
+  const reference = REFERENCE_COLUMNS.filter((c) => visible.has(c.id)).map(
+    (c): TableColumn<TrackTableRow> => ({
+      key: c.id,
+      header: c.header,
+      width: pixel(136),
+      align: isNumericAspect(c.aspect) ? "end" : undefined,
+      sortable: true,
+    }),
+  );
   const afterKey = BASE_COLUMNS.findIndex((c) => c.key === "key") + 1;
   return [
     ...BASE_COLUMNS.slice(0, afterKey),
     ...analysis,
+    ...reference,
     ...(visible.has(MATCH_COLUMN.id)
       ? [
           {

@@ -48,3 +48,5 @@ SyncBox bundles [Discogs-EffNet](https://essentia.upf.edu/models.html#discogs-ef
 ## Third-party services
 
 Reference Lookup identifies recordings with [AcoustID](https://acoustid.org/), which is free for non-commercial use. Its data is licensed under [CC BY-SA 3.0](https://creativecommons.org/licenses/by-sa/3.0/). See [ADR-0010](docs/adr/0010-online-lookups-separate-from-analysis.md).
+
+BPM and key are published values from [AcousticBrainz](https://acousticbrainz.org/), whose data is [CC0](https://creativecommons.org/publicdomain/zero/1.0/). It stopped taking submissions in 2022, so many recordings have none. They are shown next to SyncBox's own Analysis Results, never mixed into them. See [ADR-0011](docs/adr/0011-reference-values-table.md).

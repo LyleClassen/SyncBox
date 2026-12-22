@@ -14,6 +14,9 @@
 //!   `run_id`). [`analysis_history_for_stats`] and [`analysis_phase_timings`]
 //!   load them whole for the Stats tab (`analysis::stats`).
 //!   `sb_reference_match` holds each Track's last Reference Lookup.
+//!   `sb_reference_value` holds the Reference Values published for a matched
+//!   recording (narrow and untyped like Analysis Results, but never mixed with
+//!   them, ADR-0011), and `sb_reference_fetch` how fetching them last ended.
 //! - `sb_settings` holds Settings as key/value pairs. It has no `track_id`,
 //!   so a Sync leaves it alone.
 
@@ -144,6 +147,25 @@ CREATE TABLE IF NOT EXISTS sb_reference_match (
     error        TEXT,              -- failed only
     fingerprint  TEXT NOT NULL,     -- the Fingerprint that was looked up
     looked_up_at INTEGER NOT NULL   -- ms since UNIX epoch
+);
+CREATE TABLE IF NOT EXISTS sb_reference_value (
+    track_id     TEXT NOT NULL,     -- Rekordbox Track id (ADR-0003)
+    source       TEXT NOT NULL,     -- 'acousticbrainz'
+    aspect       TEXT NOT NULL,     -- 'bpm' | 'key'
+    value,                          -- untyped (ADR-0004): REAL bpm, canonical TEXT key
+    recording_id TEXT NOT NULL,     -- the MusicBrainz recording it was published for
+    submissions  INTEGER NOT NULL,  -- how many submissions it was worked out from
+    fetched_at   INTEGER NOT NULL,  -- ms since UNIX epoch
+    PRIMARY KEY (track_id, source, aspect)
+);
+CREATE TABLE IF NOT EXISTS sb_reference_fetch (
+    track_id     TEXT NOT NULL,     -- Rekordbox Track id (ADR-0003)
+    source       TEXT NOT NULL,     -- 'acousticbrainz'
+    recording_id TEXT NOT NULL,     -- the recording it was fetched for
+    status       TEXT NOT NULL,     -- found | none | failed
+    error        TEXT,              -- failed only
+    fetched_at   INTEGER NOT NULL,  -- ms since UNIX epoch
+    PRIMARY KEY (track_id, source)
 );
 CREATE TABLE IF NOT EXISTS sb_settings (
     key   TEXT PRIMARY KEY,       -- no track_id, so a Sync leaves it alone
@@ -1734,7 +1756,9 @@ mod tests {
                 "sb_analysis_result",
                 "sb_beat_grid",
                 "sb_peaks",
-                "sb_reference_match"
+                "sb_reference_fetch",
+                "sb_reference_match",
+                "sb_reference_value"
             ]
         );
     }
