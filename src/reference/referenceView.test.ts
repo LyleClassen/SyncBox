@@ -171,6 +171,6 @@ test("finishing counts each outcome, and says why it stopped", () => {
     `Lookup stopped: ${stopped}`,
   );
   expect(finishedMessage({ ...counts, isCanceled: true, left: 5 })).toBe(
-    "Lookup stopped. Before that: 3 matched, 1 without a match. 5 Tracks left; look them up again to carry on.",
+    "Lookup stopped. Before that: 3 matched, 1 without a match. 5 Tracks left.",
   );
 });

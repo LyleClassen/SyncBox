@@ -115,7 +115,7 @@ The recording a Reference Lookup found for a Track: its title and artist as publ
 _Avoid_: Hit, result (that's an Analysis Result)
 
 **Rejected**:
-A Match the user said is wrong. It stays shown, marked as rejected, and never counts for or against an Engine. Lookups skip the Track until its Fingerprint changes; looking it up again is the only way to replace a rejected Match, and rejecting never changes an Analysis Result.
+A Match the user said is wrong. It stays shown, marked as rejected, and never counts for or against an Engine. Lookups skip the Track until its Fingerprint changes; looking it up again is the only way to replace a rejected Match. Rejecting a Track that is waiting to be looked up again cancels that, and rejecting never changes an Analysis Result.
 _Avoid_: Dismissed, ignored, hidden, deleted
 
 **User Key**:

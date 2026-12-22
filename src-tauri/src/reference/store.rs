@@ -136,16 +136,23 @@ pub fn save(
 }
 
 /// Marks these Tracks' matches as rejected, keeping what was matched. Only a
-/// `matched` row changes; returns how many did. Touches nothing else.
-pub fn reject(conn: &Connection, track_ids: &[String]) -> rusqlite::Result<usize> {
-    let mut stmt = conn.prepare(
-        "UPDATE sb_reference_match SET status = 'rejected'
-         WHERE track_id = ?1 AND status = 'matched'",
-    )?;
-    let mut rejected = 0;
-    for id in track_ids {
-        rejected += stmt.execute([id])?;
+/// `matched` row changes; returns which did. Touches nothing else.
+pub fn reject(conn: &Connection, track_ids: &[String]) -> rusqlite::Result<Vec<String>> {
+    // One transaction, as a commit per Track is slow for a big selection.
+    let tx = conn.unchecked_transaction()?;
+    let mut rejected = Vec::new();
+    {
+        let mut stmt = tx.prepare(
+            "UPDATE sb_reference_match SET status = 'rejected'
+             WHERE track_id = ?1 AND status = 'matched'",
+        )?;
+        for id in track_ids {
+            if stmt.execute([id])? > 0 {
+                rejected.push(id.clone());
+            }
+        }
     }
+    tx.commit()?;
     Ok(rejected)
 }
 
@@ -297,7 +304,7 @@ pub(crate) mod tests {
         save(&conn, "t2", "f", &Outcome::NoMatch, 1).unwrap();
         save(&conn, "t3", "f", &Outcome::Failed("Busy".into()), 1).unwrap();
         let ids: Vec<String> = ["t1", "t2", "t3", "t4"].map(String::from).into();
-        assert_eq!(reject(&conn, &ids).unwrap(), 1);
+        assert_eq!(reject(&conn, &ids).unwrap(), ["t1"]);
         let rows = matches(&conn, &ids).unwrap();
         assert_eq!(
             rows.iter().map(|m| m.status.as_str()).collect::<Vec<_>>(),
@@ -306,7 +313,7 @@ pub(crate) mod tests {
         assert_eq!(rows[0].title.as_deref(), Some("Song"));
         assert_eq!(rows[0].score, Some(0.97));
         // Rejecting again changes nothing.
-        assert_eq!(reject(&conn, &ids).unwrap(), 0);
+        assert!(reject(&conn, &ids).unwrap().is_empty());
     }
 
     #[test]
@@ -316,7 +323,7 @@ pub(crate) mod tests {
             fingerprint: s.into(),
             duration_sec: 200.0,
         };
-        let reject_t1 = || assert_eq!(reject(&conn, &["t1".into()]).unwrap(), 1);
+        let reject_t1 = || assert_eq!(reject(&conn, &["t1".into()]).unwrap(), ["t1"]);
         store_fingerprint(&conn, "t1", "f");
         save(&conn, "t1", "f", &Outcome::Matched(a_match("Song")), 1).unwrap();
         reject_t1();
