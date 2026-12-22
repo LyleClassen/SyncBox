@@ -19,13 +19,21 @@ pub struct Job {
     pub item_id: i64,
     pub track_id: String,
     pub path: PathBuf,
-    /// Engine ids, as in [`super::engine::engine`].
-    pub engines: Vec<String>,
-    pub aspects: Vec<Aspect>,
+    /// Each Engine to run, with the Aspects to run it for.
+    pub engines: Vec<EngineAspects>,
     /// The Discogs-EffNet model's folder, resolved by the parent from the
     /// app's install (see [`super::effnet::model_dir`]).
     #[serde(default)]
     pub model_dir: Option<PathBuf>,
+}
+
+/// One Engine of a Queue Item and the Aspects to run with it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EngineAspects {
+    /// The Engine's id, as in [`super::engine::engine`].
+    pub engine: String,
+    /// In [`Aspect::ALL`] order.
+    pub aspects: Vec<Aspect>,
 }
 
 /// One Engine's part of a run.
@@ -87,11 +95,13 @@ fn ms(since: Instant) -> u64 {
     since.elapsed().as_millis() as u64
 }
 
-/// Runs every Engine that supports one of the requested Aspects, each asked
-/// only for the Aspects it supports, on one decode of `job`'s file. The file
-/// is decoded only if one of those Engines needs the audio (`decode_ms` is 0
-/// otherwise, and `audio_sec` is `None`). Calls `on_phase` as each Phase
-/// starts.
+/// Runs each of the job's Engines with its own Aspects, in the job's order,
+/// on one decode of `job`'s file. `engines` is where the job's Engine ids are
+/// looked up; an id not in it is skipped. Each Engine is asked only for the
+/// Aspects it supports, and one left with none doesn't run. The file is
+/// decoded only if one of the Engines that run needs the audio (`decode_ms`
+/// is 0 otherwise, and `audio_sec` is `None`). Calls `on_phase` as each
+/// Phase starts.
 pub fn run_job(
     job: &Job,
     engines: &[&dyn Engine],
@@ -99,10 +109,12 @@ pub fn run_job(
     on_phase: &mut dyn FnMut(Phase),
 ) -> Outcome {
     let start = Instant::now();
-    let planned: Vec<(&dyn Engine, Vec<Aspect>)> = engines
+    let planned: Vec<(&dyn Engine, Vec<Aspect>)> = job
+        .engines
         .iter()
-        .filter_map(|&engine| {
-            let aspects: Vec<Aspect> = job
+        .filter_map(|ea| {
+            let engine = *engines.iter().find(|e| e.id() == ea.engine)?;
+            let aspects: Vec<Aspect> = ea
                 .aspects
                 .iter()
                 .copied()
@@ -283,7 +295,7 @@ mod tests {
         // The path doesn't exist, so a decode would fail the item.
         let mut phases = Vec::new();
         let outcome = run_job(
-            &job("Z:/not/here.wav".into(), &[Aspect::Bitrate]),
+            &job("Z:/not/here.wav".into(), &[Aspect::Bitrate], &[&FileOnly]),
             &[&FileOnly],
             &AtomicBool::new(false),
             &mut |p| phases.push(p),
@@ -311,7 +323,11 @@ mod tests {
         };
         let mut phases = Vec::new();
         let outcome = run_job(
-            &job(path.clone(), &[Aspect::Bpm, Aspect::Bitrate]),
+            &job(
+                path.clone(),
+                &[Aspect::Bpm, Aspect::Bitrate],
+                &[&FileOnly, &bpm],
+            ),
             &[&FileOnly, &bpm],
             &AtomicBool::new(false),
             &mut |p| phases.push(p),
@@ -324,17 +340,123 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    fn job(path: PathBuf, aspects: &[Aspect]) -> Job {
+    /// A job asking each of `engines` for every one of `aspects`.
+    fn job(path: PathBuf, aspects: &[Aspect], engines: &[&dyn Engine]) -> Job {
+        planned_job(
+            path,
+            &engines
+                .iter()
+                .map(|e| (e.id(), aspects))
+                .collect::<Vec<_>>(),
+        )
+    }
+
+    /// A job asking each Engine for its own Aspects.
+    fn planned_job(path: PathBuf, plan: &[(&str, &[Aspect])]) -> Job {
         Job {
             item_id: 1,
             track_id: "t1".into(),
             path,
-            engines: Vec::new(),
-            aspects: aspects.to_vec(),
+            engines: plan
+                .iter()
+                .map(|(engine, aspects)| EngineAspects {
+                    engine: (*engine).into(),
+                    aspects: aspects.to_vec(),
+                })
+                .collect(),
             model_dir: None,
         }
     }
 
+    #[test]
+    fn each_engine_runs_only_its_own_aspects() {
+        let path = write_temp("worker-own-aspects.wav", &wav());
+        let a = Fake {
+            id: "a",
+            aspects: &[Aspect::Bpm, Aspect::Key],
+            fail: false,
+        };
+        let b = Fake {
+            id: "b",
+            aspects: &[Aspect::Bpm, Aspect::Key],
+            fail: false,
+        };
+        let mut phases = Vec::new();
+        let outcome = run_job(
+            &planned_job(
+                path.clone(),
+                &[("a", &[Aspect::Bpm]), ("b", &[Aspect::Key])],
+            ),
+            &[&a, &b],
+            &AtomicBool::new(false),
+            &mut |p| phases.push(p),
+        );
+        let _ = std::fs::remove_file(&path);
+        let Outcome::Ran { runs, .. } = outcome else {
+            panic!("{outcome:?}")
+        };
+        let got: Vec<_> = runs
+            .iter()
+            .map(|r| {
+                let results: Vec<Aspect> = r
+                    .result
+                    .as_ref()
+                    .unwrap()
+                    .iter()
+                    .map(|x| x.aspect)
+                    .collect();
+                let splits: Vec<Vec<Aspect>> = r.splits.iter().map(|s| s.aspects.clone()).collect();
+                (r.engine.as_str(), results, splits)
+            })
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("a", vec![Aspect::Bpm], vec![vec![Aspect::Bpm]]),
+                ("b", vec![Aspect::Key], vec![vec![Aspect::Key]]),
+            ]
+        );
+        let analysing = |e: &str, a: Aspect| Phase::Analysing {
+            engine: e.into(),
+            aspects: vec![a],
+        };
+        assert_eq!(
+            phases,
+            [
+                Phase::Decoding,
+                analysing("a", Aspect::Bpm),
+                analysing("b", Aspect::Key)
+            ]
+        );
+    }
+
+    #[test]
+    fn an_engine_not_in_the_lookup_list_is_skipped() {
+        let path = write_temp("worker-unknown.wav", &wav());
+        let a = Fake {
+            id: "a",
+            aspects: &[Aspect::Bpm],
+            fail: false,
+        };
+        let outcome = run_job(
+            &planned_job(
+                path.clone(),
+                &[("gone", &[Aspect::Bpm]), ("a", &[Aspect::Bpm])],
+            ),
+            &[&a],
+            &AtomicBool::new(false),
+            &mut |_| {},
+        );
+        let _ = std::fs::remove_file(&path);
+        let Outcome::Ran { runs, .. } = outcome else {
+            panic!("{outcome:?}")
+        };
+        assert_eq!(runs.len(), 1);
+        assert_eq!(runs[0].engine, "a");
+    }
+
+    /// A job asking an Engine for an Aspect it doesn't support leaves that
+    /// Aspect out, and an Engine left with none doesn't run.
     #[test]
     fn each_engine_gets_only_its_aspects() {
         let path = write_temp("worker-engines.wav", &wav());
@@ -349,7 +471,7 @@ mod tests {
             fail: true,
         };
         let outcome = run_job(
-            &job(path.clone(), &[Aspect::Bpm]),
+            &job(path.clone(), &[Aspect::Bpm], &[&bpm_only, &key_only]),
             &[&bpm_only, &key_only],
             &AtomicBool::new(false),
             &mut |_| {},
@@ -386,7 +508,7 @@ mod tests {
         };
         let mut phases = Vec::new();
         run_job(
-            &job(path.clone(), &Aspect::ALL),
+            &job(path.clone(), &Aspect::ALL, &[&a, &idle, &b]),
             &[&a, &idle, &b],
             &AtomicBool::new(false),
             &mut |p| phases.push(p),
@@ -416,7 +538,7 @@ mod tests {
         };
         let mut phases = Vec::new();
         run_job(
-            &job(path.clone(), &Aspect::ALL),
+            &job(path.clone(), &Aspect::ALL, &[&both]),
             &[&both],
             &AtomicBool::new(false),
             &mut |p| phases.push(p),
@@ -442,7 +564,7 @@ mod tests {
             fail: true,
         };
         let Outcome::Ran { runs, .. } = run_job(
-            &job(path.clone(), &Aspect::ALL),
+            &job(path.clone(), &Aspect::ALL, &[&bad]),
             &[&bad],
             &AtomicBool::new(false),
             &mut |_| {},
@@ -461,7 +583,7 @@ mod tests {
             fail: false,
         };
         let outcome = run_job(
-            &job("Z:/not/here.mp3".into(), &Aspect::ALL),
+            &job("Z:/not/here.mp3".into(), &Aspect::ALL, &[&bpm]),
             &[&bpm],
             &AtomicBool::new(false),
             &mut |_| {},
@@ -511,7 +633,7 @@ mod tests {
         let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let path = write_temp(&format!("worker-splits-{n}.wav"), &wav());
         let outcome = run_job(
-            &job(path.clone(), aspects),
+            &job(path.clone(), aspects, engines),
             engines,
             &AtomicBool::new(false),
             &mut |_| {},
@@ -561,7 +683,7 @@ mod tests {
     #[test]
     fn an_engine_that_never_steps_gets_one_split() {
         let outcome = run_job(
-            &job("Z:/not/here.wav".into(), &[Aspect::Bitrate]),
+            &job("Z:/not/here.wav".into(), &[Aspect::Bitrate], &[&FileOnly]),
             &[&FileOnly],
             &AtomicBool::new(false),
             &mut |_| {},
@@ -608,7 +730,7 @@ mod tests {
     #[test]
     fn no_audio_length_without_a_decode() {
         let outcome = run_job(
-            &job("Z:/not/here.wav".into(), &[Aspect::Bitrate]),
+            &job("Z:/not/here.wav".into(), &[Aspect::Bitrate], &[&FileOnly]),
             &[&FileOnly],
             &AtomicBool::new(false),
             &mut |_| {},

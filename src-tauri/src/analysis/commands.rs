@@ -84,7 +84,8 @@ pub async fn analysis_control(
     .unwrap_or(Err(QueueError::Interrupted))
 }
 
-/// The stored analysis Settings.
+/// The stored analysis Settings: the Engines and (Engine, Aspect) pairs
+/// turned on, and the Parallelism.
 #[tauri::command]
 pub async fn analysis_settings_get(
     queue: State<'_, Arc<AnalysisQueue>>,

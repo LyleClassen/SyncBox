@@ -1,10 +1,11 @@
 //! The Analysis Queue: a stored list of Queue Items in `sb_analysis_queue`,
 //! up to Parallelism of them running at once.
 //!
-//! Each Queue Item carries the Engines and Aspects that were enabled in
-//! Settings when it was queued. The queue checks each Track's file, hands
-//! playable ones to a [`WorkerSpawner`] (in the app, an Analysis Worker
-//! process), stores each Phase the worker reports, and writes the
+//! Each Queue Item carries, for each Engine, the Aspects to run with it,
+//! from what was enabled in Settings when it was queued. The queue checks
+//! each Track's file, hands playable ones to a [`WorkerSpawner`] (in the
+//! app, an Analysis Worker process), stores each Phase the worker reports,
+//! and writes the
 //! [`Outcome`] when it is done. It holds the Local DB lock only for the short
 //! claim and finish transactions; decoding and analysing hold no lock, so
 //! reads (and playback, which never touches the Local DB) stay responsive.
@@ -30,7 +31,7 @@ use super::effnet;
 use super::engine::engines;
 use super::events::QueueChange;
 use super::settings::{self, AnalysisSettings};
-use super::worker::{Job, Outcome};
+use super::worker::{EngineAspects, Job, Outcome};
 use super::{Aspect, Phase, now_ms};
 use crate::library::local_db::{
     self, ClaimedItem, Enqueued, FinishedItem, NewHistory, NewPhaseTiming, NewResult, QueueMove,
@@ -190,8 +191,8 @@ impl AnalysisQueue {
         Ok(enqueued)
     }
 
-    /// Stores a Queue Item for each of these Tracks, with the Engines and
-    /// Aspects enabled in Settings now, in one transaction; it starts
+    /// Stores a Queue Item for each of these Tracks, with the (Engine,
+    /// Aspect) pairs enabled in Settings now, in one transaction; it starts
     /// nothing (call [`Self::pump`]). Tracks already pending or running are
     /// left alone. Without `force`, results already stored at the current
     /// Engine version are left out, and a Track with nothing left to do is
@@ -218,8 +219,8 @@ impl AnalysisQueue {
     }
 
     /// Stores these Settings (put in range first) and returns what was
-    /// stored. A new Parallelism applies at once; new Engines and Aspects
-    /// apply to Tracks queued from now on.
+    /// stored. A new Parallelism applies at once; newly enabled Engines and
+    /// pairs apply to Tracks queued from now on.
     pub fn set_settings(
         self: &Arc<Self>,
         settings: AnalysisSettings,
@@ -366,10 +367,7 @@ impl AnalysisQueue {
             item_id: item.item_id,
             track_id: item.track_id.clone(),
             path,
-            engines: item
-                .engines
-                .unwrap_or_else(|| engines().iter().map(|e| e.id().into()).collect()),
-            aspects: item.aspects.unwrap_or_else(|| Aspect::ALL.to_vec()),
+            engines: plan(&item),
             model_dir: Some(effnet::model_dir()),
         };
         let queue = Arc::clone(self);
@@ -467,25 +465,65 @@ fn wake_if_idle(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-/// Each enabled, available Engine at its current version, with the enabled
-/// Aspects it supports.
+/// What a claimed Queue Item runs: each Engine with its own Aspects.
+///
+/// An item queued by an older SyncBox stores only a list of Engines and a
+/// list of Aspects (or neither: every registered Engine, every Aspect). It
+/// runs as it always has: each listed Engine with the listed Aspects it
+/// supports, leaving out an Engine that supports none. An Engine id not
+/// registered here keeps every listed Aspect, so the worker still answers
+/// that it doesn't know it.
+fn plan(item: &ClaimedItem) -> Vec<EngineAspects> {
+    if let Some(plan) = &item.engine_aspects {
+        return plan.clone();
+    }
+    let ids: Vec<String> = item
+        .engines
+        .clone()
+        .unwrap_or_else(|| engines().iter().map(|e| e.id().into()).collect());
+    let aspects = item.aspects.clone().unwrap_or_else(|| Aspect::ALL.to_vec());
+    ids.into_iter()
+        .filter_map(|id| {
+            let aspects: Vec<Aspect> = match super::engine::engine(&id) {
+                Some(e) => aspects
+                    .iter()
+                    .copied()
+                    .filter(|a| e.aspects().contains(a))
+                    .collect(),
+                None => aspects.clone(),
+            };
+            (!aspects.is_empty()).then_some(EngineAspects {
+                engine: id,
+                aspects,
+            })
+        })
+        .collect()
+}
+
+/// Each enabled, available Engine at its current version, with the Aspects
+/// of its enabled pairs. An Engine with no pair turned on is left out.
 fn wanted(settings: &AnalysisSettings) -> Vec<WantedEngine> {
     engines()
         .iter()
-        .filter(|e| settings.engines.iter().any(|id| id == e.id()))
+        .filter(|e| settings.engine_on(e.id()))
         // An Engine that can't run here (its model is missing) is skipped,
         // though Settings keep it turned on for when it comes back.
         .filter(|e| e.unavailable().is_none())
         .map(|e| WantedEngine {
             id: e.id().into(),
             version: e.version().into(),
-            aspects: settings
-                .aspects
-                .iter()
-                .copied()
+            aspects: Aspect::ALL
+                .into_iter()
                 .filter(|a| e.aspects().contains(a))
+                .filter(|a| {
+                    settings
+                        .pairs
+                        .iter()
+                        .any(|p| p.engine == e.id() && p.aspect == *a)
+                })
                 .collect(),
         })
+        .filter(|w| !w.aspects.is_empty())
         .collect()
 }
 
@@ -622,6 +660,7 @@ mod tests {
     use super::*;
     use crate::analysis::AspectValue;
     use crate::analysis::engine::AspectResult;
+    use crate::analysis::settings::AspectPair;
     use crate::analysis::worker::{AspectSplit, EngineRun};
     use crate::library::local_db::test_support::{count, resync, synced_db};
 
@@ -678,10 +717,10 @@ mod tests {
         /// Reports the Phases a real worker would, then the outcome.
         fn run(&self, job: &Job, mut on_phase: PhaseFn, done: DoneFn) {
             on_phase(Phase::Decoding);
-            for engine in &job.engines {
+            for e in &job.engines {
                 on_phase(Phase::Analysing {
-                    engine: engine.clone(),
-                    aspects: job.aspects.clone(),
+                    engine: e.engine.clone(),
+                    aspects: e.aspects.clone(),
                 });
             }
             done((self.outcome)(job));
@@ -788,7 +827,10 @@ mod tests {
         let conn = synced_db(tracks);
         AnalysisSettings {
             engines: vec!["oximedia".into()],
-            aspects: vec![Aspect::Bpm, Aspect::Key],
+            pairs: vec![
+                AspectPair::new("oximedia", Aspect::Bpm),
+                AspectPair::new("oximedia", Aspect::Key),
+            ],
             parallelism: crate::analysis::settings::DEFAULT_PARALLELISM,
         }
         .write(&conn)
@@ -852,6 +894,18 @@ mod tests {
                 local_db::analysis_items(&lock(&self.db), local_db::QueueFilter::Queued, 0, 100)
                     .unwrap();
             items.into_iter().map(|i| i.track_id).collect()
+        }
+
+        /// Turns exactly these Engines and these pairs on.
+        fn with_pairs(&self, engines: &[&str], pairs: &[(&str, Aspect)]) {
+            let settings = self.queue.settings().unwrap();
+            self.queue
+                .set_settings(AnalysisSettings {
+                    engines: engines.iter().map(|e| (*e).into()).collect(),
+                    pairs: pairs.iter().map(|(e, a)| AspectPair::new(e, *a)).collect(),
+                    ..settings
+                })
+                .unwrap();
         }
 
         fn set_parallelism(&self, parallelism: usize) {
@@ -1064,9 +1118,9 @@ mod tests {
             .unwrap();
         s.queue.enqueue(&ids(&["t1"]), false).unwrap();
         assert_eq!(
-            lock(&spawner.jobs)[0].engines,
-            ["oximedia"],
-            "the worker is asked for every Engine"
+            plan_of(&lock(&spawner.jobs)[0]),
+            oximedia(&[Aspect::Bpm, Aspect::Key]),
+            "the worker is asked for each Engine's Aspects"
         );
         spawner.release();
         type Row = (Option<String>, Option<String>, Option<String>);
@@ -1095,6 +1149,176 @@ mod tests {
             ]
         );
         assert_eq!(s.status("t1"), "done");
+    }
+
+    fn plan_entry(engine: &str, aspects: &[Aspect]) -> (String, Vec<Aspect>) {
+        (engine.into(), aspects.to_vec())
+    }
+
+    #[test]
+    fn two_engines_with_different_aspects_in_one_item() {
+        let spawner = FakeSpawner::holding();
+        let s = setup(&["t1"], spawner.clone());
+        {
+            let mut db = lock(&s.db);
+            db.execute_batch(
+                "CREATE TABLE phase_log (n INTEGER PRIMARY KEY, engine TEXT, aspects TEXT);
+                 CREATE TRIGGER log_phase AFTER UPDATE OF phase ON sb_analysis_queue
+                 WHEN NEW.phase = 'analysing'
+                 BEGIN INSERT INTO phase_log (engine, aspects)
+                       VALUES (NEW.phase_engine, NEW.phase_aspects); END;
+                 INSERT INTO sb_analysis_result
+                     (track_id, engine, aspect, value, engine_version, analysed_at)
+                     VALUES ('t1', 'fake-a', 'bpm', 1, 'v1', 1);",
+            )
+            .unwrap();
+            let wanted = |id: &str, aspects: &[Aspect]| WantedEngine {
+                id: id.into(),
+                version: "v1".into(),
+                aspects: aspects.to_vec(),
+            };
+            local_db::enqueue_analysis(
+                &mut db,
+                &ids(&["t1"]),
+                &[
+                    wanted("fake-a", &[Aspect::Bpm, Aspect::Key]),
+                    wanted("fake-b", &[Aspect::Bpm]),
+                ],
+                false,
+                1,
+            )
+            .unwrap();
+        }
+        s.queue.pump();
+        // fake-a already has a current BPM; fake-b still computes it.
+        assert_eq!(
+            job_aspects(&spawner),
+            [(
+                "t1".into(),
+                vec![
+                    plan_entry("fake-a", &[Aspect::Key]),
+                    plan_entry("fake-b", &[Aspect::Bpm]),
+                ]
+            )]
+        );
+        spawner.release();
+        let log: Vec<(String, String)> = lock(&s.db)
+            .prepare("SELECT engine, aspects FROM phase_log ORDER BY n")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(
+            log,
+            [
+                ("fake-a".into(), r#"["key"]"#.into()),
+                ("fake-b".into(), r#"["bpm"]"#.into()),
+            ]
+        );
+    }
+
+    /// The plan of a Queue Item stored in the old shape.
+    fn old_plan(engines: Option<&[&str]>, aspects: Option<&[Aspect]>) -> Plan {
+        let item = ClaimedItem {
+            item_id: 1,
+            track_id: "t1".into(),
+            file_path: None,
+            engine_aspects: None,
+            engines: engines.map(|e| e.iter().map(|s| (*s).to_owned()).collect()),
+            aspects: aspects.map(<[Aspect]>::to_vec),
+        };
+        plan(&item)
+            .into_iter()
+            .map(|e| (e.engine, e.aspects))
+            .collect()
+    }
+
+    #[test]
+    fn plan_reads_the_old_shape_as_every_engine_with_its_listed_aspects() {
+        assert_eq!(
+            old_plan(
+                Some(&["oximedia", "syncbox"]),
+                Some(&[Aspect::Bpm, Aspect::Bitrate])
+            ),
+            [
+                plan_entry("oximedia", &[Aspect::Bpm]),
+                plan_entry("syncbox", &[Aspect::Bitrate]),
+            ]
+        );
+        // An Engine supporting none of the listed Aspects doesn't run.
+        assert_eq!(
+            old_plan(Some(&["oximedia", "syncbox"]), Some(&[Aspect::Bitrate])),
+            [plan_entry("syncbox", &[Aspect::Bitrate])]
+        );
+        // Neither stored: every Engine, every Aspect it supports.
+        let every: Plan = engines()
+            .iter()
+            .map(|e| plan_entry(e.id(), e.aspects()))
+            .collect();
+        assert_eq!(old_plan(None, None), every);
+        // An unknown Engine keeps every listed Aspect, so the worker still
+        // reports it.
+        assert_eq!(
+            old_plan(Some(&["nope"]), Some(&[Aspect::Bpm, Aspect::Key])),
+            [plan_entry("nope", &[Aspect::Bpm, Aspect::Key])]
+        );
+    }
+
+    #[test]
+    fn plan_prefers_the_stored_plan() {
+        let item = ClaimedItem {
+            item_id: 1,
+            track_id: "t1".into(),
+            file_path: None,
+            engine_aspects: Some(vec![EngineAspects {
+                engine: "essentia".into(),
+                aspects: vec![Aspect::Genre],
+            }]),
+            engines: Some(vec!["oximedia".into()]),
+            aspects: Some(vec![Aspect::Bpm]),
+        };
+        assert_eq!(
+            plan(&item),
+            [EngineAspects {
+                engine: "essentia".into(),
+                aspects: vec![Aspect::Genre],
+            }]
+        );
+    }
+
+    #[test]
+    fn old_shape_items_run_as_before() {
+        let spawner = FakeSpawner::holding();
+        let s = setup(&["t1", "t2", "t3"], spawner.clone());
+        s.set_parallelism(3);
+        lock(&s.db)
+            .execute_batch(
+                r#"INSERT INTO sb_analysis_queue (track_id, status, queued_at, engines, aspects)
+                     VALUES ('t1', 'pending', 1, '["oximedia","syncbox"]', '["bpm","bitrate"]'),
+                            ('t2', 'pending', 1, NULL, NULL),
+                            ('t3', 'pending', 1, '["nope"]', '["key"]');"#,
+            )
+            .unwrap();
+        s.queue.pump();
+        let every: Plan = engines()
+            .iter()
+            .map(|e| plan_entry(e.id(), e.aspects()))
+            .collect();
+        assert_eq!(
+            job_aspects(&spawner),
+            [
+                (
+                    "t1".into(),
+                    vec![
+                        plan_entry("oximedia", &[Aspect::Bpm]),
+                        plan_entry("syncbox", &[Aspect::Bitrate]),
+                    ]
+                ),
+                ("t2".into(), every),
+                ("t3".into(), vec![plan_entry("nope", &[Aspect::Key])]),
+            ]
+        );
     }
 
     #[test]
@@ -1445,31 +1669,18 @@ mod tests {
         let spawner = FakeSpawner::holding();
         let s = setup(&["t1", "t2", "t3"], spawner.clone());
         s.set_parallelism(1);
-        let with_aspects = |aspects: &[Aspect]| {
-            let settings = s.queue.settings().unwrap();
-            s.queue
-                .set_settings(AnalysisSettings {
-                    aspects: aspects.to_vec(),
-                    ..settings
-                })
-                .unwrap();
-        };
-        with_aspects(&[Aspect::Key]);
+        s.with_pairs(&["oximedia"], &[("oximedia", Aspect::Key)]);
         s.queue.enqueue(&ids(&["t1", "t2"]), false).unwrap();
-        with_aspects(&[Aspect::Bpm]);
+        s.with_pairs(&["oximedia"], &[("oximedia", Aspect::Bpm)]);
         s.queue.enqueue(&ids(&["t3"]), false).unwrap();
         spawner.release();
         spawner.release();
-        let aspects: Vec<(String, Vec<Aspect>)> = lock(&spawner.jobs)
-            .iter()
-            .map(|j| (j.track_id.clone(), j.aspects.clone()))
-            .collect();
         assert_eq!(
-            aspects,
+            job_aspects(&spawner),
             [
-                ("t1".into(), vec![Aspect::Key]),
-                ("t2".into(), vec![Aspect::Key]),
-                ("t3".into(), vec![Aspect::Bpm]),
+                ("t1".into(), oximedia(&[Aspect::Key])),
+                ("t2".into(), oximedia(&[Aspect::Key])),
+                ("t3".into(), oximedia(&[Aspect::Bpm])),
             ]
         );
     }
@@ -1510,11 +1721,26 @@ mod tests {
             .unwrap();
     }
 
-    /// The Aspects each started job asked for, by Track.
-    fn job_aspects(spawner: &FakeSpawner) -> Vec<(String, Vec<Aspect>)> {
+    /// Each Engine of a job and the Aspects it asks that Engine for.
+    type Plan = Vec<(String, Vec<Aspect>)>;
+
+    fn plan_of(job: &Job) -> Plan {
+        job.engines
+            .iter()
+            .map(|e| (e.engine.clone(), e.aspects.clone()))
+            .collect()
+    }
+
+    /// A plan of oximedia alone, with these Aspects.
+    fn oximedia(aspects: &[Aspect]) -> Plan {
+        vec![("oximedia".into(), aspects.to_vec())]
+    }
+
+    /// What each started job asked for, by Track.
+    fn job_aspects(spawner: &FakeSpawner) -> Vec<(String, Plan)> {
         lock(&spawner.jobs)
             .iter()
-            .map(|j| (j.track_id.clone(), j.aspects.clone()))
+            .map(|j| (j.track_id.clone(), plan_of(j)))
             .collect()
     }
 
@@ -1546,9 +1772,9 @@ mod tests {
         assert_eq!(
             job_aspects(&spawner),
             [
-                ("half".into(), vec![Aspect::Key]),
-                ("old".into(), vec![Aspect::Bpm, Aspect::Key]),
-                ("new".into(), vec![Aspect::Bpm, Aspect::Key]),
+                ("half".into(), oximedia(&[Aspect::Key])),
+                ("old".into(), oximedia(&[Aspect::Bpm, Aspect::Key])),
+                ("new".into(), oximedia(&[Aspect::Bpm, Aspect::Key])),
             ]
         );
         assert_eq!(
@@ -1562,17 +1788,116 @@ mod tests {
     fn only_enabled_aspects_count_when_skipping() {
         let spawner = FakeSpawner::holding();
         let s = setup(&["t1"], spawner.clone());
-        let settings = s.queue.settings().unwrap();
-        s.queue
-            .set_settings(AnalysisSettings {
-                aspects: vec![Aspect::Bpm],
-                ..settings
-            })
-            .unwrap();
+        s.with_pairs(&["oximedia"], &[("oximedia", Aspect::Bpm)]);
         store_result(&s, "t1", "bpm", OXIMEDIA);
         let enqueued = s.queue.enqueue(&ids(&["t1"]), false).unwrap();
         assert_eq!((enqueued.queued, enqueued.skipped), (0, 1));
         assert!(spawner.job_tracks().is_empty());
+    }
+
+    /// Every oximedia Aspect but genre, plus essentia's genre.
+    const OXIMEDIA_BUT_GENRE: [(&str, Aspect); 6] = [
+        ("oximedia", Aspect::Bpm),
+        ("oximedia", Aspect::Key),
+        ("oximedia", Aspect::Energy),
+        ("oximedia", Aspect::Loudness),
+        ("oximedia", Aspect::Dynamics),
+        ("essentia", Aspect::Genre),
+    ];
+    const OXIMEDIA_OTHER_ASPECTS: [Aspect; 5] = [
+        Aspect::Bpm,
+        Aspect::Key,
+        Aspect::Energy,
+        Aspect::Loudness,
+        Aspect::Dynamics,
+    ];
+
+    fn essentia_available() -> bool {
+        super::super::engine::engine("essentia")
+            .unwrap()
+            .unavailable()
+            .is_none()
+    }
+
+    #[test]
+    fn wanted_follows_each_engines_own_pairs() {
+        let settings = AnalysisSettings {
+            engines: vec!["oximedia".into(), "essentia".into()],
+            pairs: OXIMEDIA_BUT_GENRE
+                .iter()
+                .map(|(e, a)| AspectPair::new(e, *a))
+                .collect(),
+            parallelism: 1,
+        };
+        let plan: Plan = wanted(&settings)
+            .into_iter()
+            .map(|w| (w.id, w.aspects))
+            .collect();
+        let mut expected = oximedia(&OXIMEDIA_OTHER_ASPECTS);
+        // essentia computes genre only where its model is present.
+        if essentia_available() {
+            expected.push(("essentia".into(), vec![Aspect::Genre]));
+        }
+        assert_eq!(plan, expected);
+
+        // syncbox is on but has no pair turned on, so it's left out; an
+        // Engine turned off is left out whatever its pairs.
+        let settings = AnalysisSettings {
+            engines: vec!["syncbox".into(), "essentia".into()],
+            ..settings
+        };
+        let plan: Vec<String> = wanted(&settings).into_iter().map(|w| w.id).collect();
+        let expected: Vec<String> = if essentia_available() {
+            vec!["essentia".into()]
+        } else {
+            vec![]
+        };
+        assert_eq!(plan, expected);
+    }
+
+    #[test]
+    fn turning_off_one_engines_aspect_leaves_its_others_running() {
+        let spawner = FakeSpawner::holding();
+        let s = setup(&["t1"], spawner.clone());
+        s.with_pairs(&["oximedia", "essentia"], &OXIMEDIA_BUT_GENRE);
+        s.queue.enqueue(&ids(&["t1"]), false).unwrap();
+        let mut expected = oximedia(&OXIMEDIA_OTHER_ASPECTS);
+        if essentia_available() {
+            expected.push(("essentia".into(), vec![Aspect::Genre]));
+        }
+        assert_eq!(job_aspects(&spawner), [("t1".into(), expected)]);
+    }
+
+    #[test]
+    fn turning_a_pair_back_on_queues_only_tracks_without_its_result() {
+        let spawner = FakeSpawner::holding();
+        let s = setup(&["t1", "t2"], spawner.clone());
+        s.set_parallelism(2);
+        store_result(&s, "t1", "key", OXIMEDIA);
+        store_result(&s, "t2", "bpm", OXIMEDIA);
+        store_result(&s, "t2", "key", OXIMEDIA);
+
+        // BPM off: both Tracks have their key, so nothing is queued.
+        s.with_pairs(&["oximedia"], &[("oximedia", Aspect::Key)]);
+        let enqueued = s.queue.enqueue(&ids(&["t1", "t2"]), false).unwrap();
+        assert_eq!((enqueued.queued, enqueued.skipped), (0, 2));
+        // Turning a pair off keeps its stored results.
+        assert_eq!(
+            s.count("SELECT COUNT(*) FROM sb_analysis_result WHERE aspect = 'bpm'"),
+            1
+        );
+
+        // BPM back on: only t1 lacks a current BPM.
+        s.with_pairs(
+            &["oximedia"],
+            &[("oximedia", Aspect::Bpm), ("oximedia", Aspect::Key)],
+        );
+        let enqueued = s.queue.enqueue(&ids(&["t1", "t2"]), false).unwrap();
+        assert_eq!((enqueued.queued, enqueued.skipped), (1, 1));
+        assert_eq!(
+            job_aspects(&spawner),
+            [("t1".into(), oximedia(&[Aspect::Bpm]))]
+        );
     }
 
     #[test]
@@ -1595,8 +1920,8 @@ mod tests {
         assert_eq!(
             job_aspects(&spawner),
             [
-                ("t1".into(), vec![Aspect::Bpm, Aspect::Key]),
-                ("t2".into(), vec![Aspect::Bpm, Aspect::Key]),
+                ("t1".into(), oximedia(&[Aspect::Bpm, Aspect::Key])),
+                ("t2".into(), oximedia(&[Aspect::Bpm, Aspect::Key])),
             ]
         );
     }

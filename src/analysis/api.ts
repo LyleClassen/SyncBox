@@ -186,12 +186,21 @@ export const onAnalysisQueueChanged = (
 
 // ── Settings ─────────────────────────────────────────────────────────────────
 
-/** Which Engines run, which Aspects are computed, and the Parallelism. */
+/** One Aspect as computed by one Engine. */
+export interface AspectPair {
+  engine: string;
+  aspect: string;
+}
+
+/** Which Engines run, which (Engine, Aspect) pairs are computed, and the Parallelism. */
 export interface AnalysisSettings {
   /** Enabled Engine ids. */
   engines: string[];
-  /** Enabled Aspects. */
-  aspects: string[];
+  /**
+   * Enabled pairs, in Engine then Aspect order. Kept while their Engine is
+   * off; a pair is computed only when its Engine is on too.
+   */
+  pairs: AspectPair[];
   /** How many Queue Items may run at once: 1 up to the cores. */
   parallelism: number;
 }

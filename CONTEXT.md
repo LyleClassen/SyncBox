@@ -59,7 +59,7 @@ One thing the user chooses to compute for each Track, such as BPM or key. It nam
 _Avoid_: Feature, metric
 
 **Engine**:
-One implementation that computes Aspects, usually one crate behind an adapter. It has a stable id, a version (the crate version plus the adapter's own) and the Aspects it supports. `oximedia` is the first. The built-in `syncbox` Engine computes what SyncBox can work out itself, such as the bitrate. The `essentia` Engine computes genre as a ranked top five of Discogs' 400 styles, using MTG's Discogs-EffNet model behind Essentia's mel front-end reimplemented in Rust, and BPM, key and energy with its own Rust code, independent of `oximedia`'s. An Engine can be unavailable on a machine, such as `essentia` when its model is missing: it can't be turned on and Analyse skips it. The whole Engine is unavailable then, even BPM, key and energy, which don't use the model.
+One implementation that computes Aspects, usually one crate behind an adapter. It has a stable id, a version (the crate version plus the adapter's own) and the Aspects it supports. `oximedia` is the first. The built-in `syncbox` Engine computes what SyncBox can work out itself, such as the bitrate. The `essentia` Engine computes genre as a ranked top five of Discogs' 400 styles, using MTG's Discogs-EffNet model behind Essentia's mel front-end reimplemented in Rust, and BPM, key and energy with its own Rust code, independent of `oximedia`'s. An Engine can be unavailable on a machine, such as `essentia` when its model is missing: it can't be turned on and Analyse skips it. The whole Engine is unavailable then, even BPM, key and energy, which don't use the model. Settings turn each Engine on or off, and each (Engine, Aspect) pair on or off: a pair is computed only when both are on, and turning a pair off keeps its stored Analysis Results.
 _Avoid_: Backend, provider, analyser
 
 **Analysis Queue**:
@@ -67,7 +67,7 @@ The stored list of Tracks waiting to be analysed, or being analysed now.
 _Avoid_: Job list, task queue
 
 **Queue Item**:
-One Track's entry in the Analysis Queue: pending (shown as queued), running, done, failed, canceled (by Stop, before it ran) or killed (its Analysis Worker was terminated; nothing is written for it).
+One Track's entry in the Analysis Queue: pending (shown as queued), running, done, failed, canceled (by Stop, before it ran) or killed (its Analysis Worker was terminated; nothing is written for it). It records, for each Engine, the Aspects to compute with it.
 _Avoid_: Job, task
 
 **Phase**:
