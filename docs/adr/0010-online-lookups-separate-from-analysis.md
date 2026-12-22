@@ -1,0 +1,20 @@
+# Keep online lookups separate from analysis
+
+A Reference Lookup sends a Track's Fingerprint to AcoustID to find out which recording it is. It could have been an Engine, since it also produces facts about a Track. We keep it out of analysis: it isn't an Engine, an Aspect or a Queue Item, and it runs on a background thread in the main SyncBox process rather than in the Analysis Worker. The deciding reason is that analysis works offline, and should keep doing so (ADR-0007 rejected a first-run download for the same reason). A lookup also differs in kind. It is slow because services limit requests, not because it needs CPU, so Parallelism doesn't apply, and there is nothing to kill. And what it finds was published by someone else, so storing it as an Analysis Result would mix it into the comparison between Engines.
+
+The user starts every lookup. The first one asks them to agree to what is sent: the Fingerprint, the Track's length and public recording ids, never file names, paths or Playlists.
+
+Everything online sits behind one interface, `ReferenceSource`: a Fingerprint and a length in; a match, no match or an error out. Tests use a fake, so none of them needs the network.
+
+## AcoustID's keys
+
+- The **application key** identifies SyncBox. The build reads it from `ACOUSTID_CLIENT_KEY`, or from a git-ignored `.env`, and compiles it in, as AcoustID tells developers to. It is not a secret, but the repo is public, so it isn't committed. Without it the build works and lookups show as unavailable.
+- The **user key** belongs to the user, who pastes it into Settings. AcoustID requires one from 1 January 2027, so SyncBox always does. It is stored in the Local DB as plain text and is never sent to the webview or logged.
+
+Both are sent as headers, so they stay out of URLs. AcoustID's own error messages aren't shown, in case one ever repeats a key. The HTTP client logs the raw bytes of a request at trace level, so its logging is limited to warnings.
+
+## Consequences
+
+- Matches have their own table, `sb_reference_match`, with one row per Track. The Sync prune from ADR-0003 covers it.
+- A refused key ends the whole run, and no Track is marked as failed for it.
+- Lookups are only as available as AcoustID, whose free service is for non-commercial use.

@@ -1,0 +1,86 @@
+// Pure helpers for Reference Lookup: when it can run, what its messages say,
+// and how a Track's match reads in the table.
+import type {
+  LookupStarted,
+  LookupSummary,
+  ReferenceMatch,
+  ReferenceStatus,
+} from "./api";
+
+const count = (n: number) => new Intl.NumberFormat("en").format(n);
+const tracks = (n: number) => (n === 1 ? "1 Track" : `${count(n)} Tracks`);
+
+/** Why Tracks can't be looked up yet, or null if they can. */
+export function lookupBlockedReason(
+  status: ReferenceStatus | null,
+): string | null {
+  if (!status) return "Reference Lookup isn't ready yet.";
+  if (status.unavailableReason) return status.unavailableReason;
+  return status.hasUserKey ? null : "Add your AcoustID user key in Settings.";
+}
+
+export function startedMessage({
+  queued,
+  withoutFingerprint,
+  already,
+}: LookupStarted): string {
+  const notes = [
+    withoutFingerprint > 0 &&
+      `skipped ${tracks(withoutFingerprint)} without a Fingerprint (analyse ${withoutFingerprint === 1 ? "it" : "them"} first)`,
+    already > 0 && `${tracks(already)} already waiting`,
+  ].filter(Boolean);
+  const head = queued > 0 ? `Looking up ${tracks(queued)}` : "Nothing to look up";
+  return [head, ...notes].join("; ");
+}
+
+export function finishedMessage({
+  matched,
+  noMatch,
+  failed,
+  stopped,
+}: LookupSummary): string {
+  const counts = [
+    `${count(matched)} matched`,
+    `${count(noMatch)} without a match`,
+    failed > 0 && `${count(failed)} failed`,
+  ]
+    .filter(Boolean)
+    .join(", ");
+  if (!stopped) return `Lookup finished: ${counts}`;
+  return matched + noMatch + failed > 0
+    ? `Lookup stopped: ${stopped} Before that: ${counts}.`
+    : `Lookup stopped: ${stopped}`;
+}
+
+/** A match as the track table shows it. */
+export interface MatchCell {
+  text: string;
+  /** The recording, for sorting; "" when there is none. */
+  name: string;
+  /** Sorts matches first, then the other outcomes in a fixed order. */
+  rank: number;
+  /** The whole match, or why the lookup failed. */
+  tooltip: string | null;
+}
+
+export function matchCell(match: ReferenceMatch | undefined): MatchCell {
+  switch (match?.status) {
+    case "matched": {
+      const name = [match.title ?? "Untitled recording", match.artist]
+        .filter(Boolean)
+        .join(" – ");
+      // The score first, so a long name can't push it out of sight.
+      const text =
+        match.score == null
+          ? name
+          : `${Math.round(match.score * 100)}% · ${name}`;
+      return { text, name, rank: 0, tooltip: text };
+    }
+    case "noMatch":
+      return { text: "No match", name: "", rank: 1, tooltip: null };
+    case "failed":
+      return { text: "Failed", name: "", rank: 2, tooltip: match.error };
+    default:
+      return { text: "Not looked up", name: "", rank: 3, tooltip: null };
+  }
+}

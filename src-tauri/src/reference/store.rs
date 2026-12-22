@@ -1,0 +1,248 @@
+//! What Reference Lookup keeps in the Local DB: each Track's match, the
+//! user's AcoustID key, and whether they agreed to lookups.
+
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
+
+use super::Match;
+use crate::analysis::Aspect;
+use crate::analysis::fingerprint::Fingerprint;
+use crate::library::local_db::{read_setting, write_setting};
+
+const USER_KEY_KEY: &str = "reference.acoustid_user_key";
+const CONSENT_KEY: &str = "reference.consent";
+
+/// How a lookup of one Track ended.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Outcome {
+    Matched(Match),
+    NoMatch,
+    Failed(String),
+}
+
+impl Outcome {
+    pub fn status(&self) -> &'static str {
+        match self {
+            Self::Matched(_) => "matched",
+            Self::NoMatch => "noMatch",
+            Self::Failed(_) => "failed",
+        }
+    }
+}
+
+/// A Track's last lookup, for the UI. A Track never looked up has none.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MatchRow {
+    pub track_id: String,
+    /// `matched`, `noMatch` or `failed`.
+    pub status: String,
+    pub score: Option<f64>,
+    pub title: Option<String>,
+    pub artist: Option<String>,
+    /// Why it failed.
+    pub error: Option<String>,
+}
+
+/// A Track's stored Fingerprint, if it has a readable one.
+pub fn fingerprint(conn: &Connection, track_id: &str) -> rusqlite::Result<Option<Fingerprint>> {
+    let json: Option<String> = conn
+        .prepare_cached(
+            "SELECT value FROM sb_analysis_result
+             WHERE track_id = ?1 AND engine = 'syncbox' AND aspect = ?2",
+        )?
+        .query_row([track_id, Aspect::Fingerprint.as_str()], |r| r.get(0))
+        .optional()?;
+    Ok(json.and_then(|j| serde_json::from_str(&j).ok()))
+}
+
+/// Stores how looking up `fingerprint` ended. Nothing is stored for a Track a
+/// Sync has removed meanwhile, and a failure doesn't replace an earlier
+/// answer for the same Fingerprint.
+pub fn save(
+    conn: &Connection,
+    track_id: &str,
+    fingerprint: &str,
+    outcome: &Outcome,
+    now_ms: i64,
+) -> rusqlite::Result<()> {
+    let found = match outcome {
+        Outcome::Matched(m) => Some(m),
+        _ => None,
+    };
+    let error = match outcome {
+        Outcome::Failed(e) => Some(e),
+        _ => None,
+    };
+    conn.execute(
+        "INSERT INTO sb_reference_match
+             (track_id, status, acoustid, score, recording_id, title, artist, error,
+              fingerprint, looked_up_at)
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10
+         WHERE EXISTS (SELECT 1 FROM rb_track WHERE id = ?1)
+         ON CONFLICT (track_id) DO UPDATE SET
+             status = excluded.status, acoustid = excluded.acoustid, score = excluded.score,
+             recording_id = excluded.recording_id, title = excluded.title,
+             artist = excluded.artist, error = excluded.error,
+             fingerprint = excluded.fingerprint, looked_up_at = excluded.looked_up_at
+         WHERE excluded.status <> 'failed' OR status = 'failed'
+             OR fingerprint <> excluded.fingerprint",
+        params![
+            track_id,
+            outcome.status(),
+            found.map(|m| &m.acoustid),
+            found.map(|m| m.score),
+            found.map(|m| &m.recording_id),
+            found.and_then(|m| m.title.as_ref()),
+            found.and_then(|m| m.artist.as_ref()),
+            error,
+            fingerprint,
+            now_ms,
+        ],
+    )?;
+    Ok(())
+}
+
+/// The last lookup of each of these Tracks that has one, in request order.
+pub fn matches(conn: &Connection, track_ids: &[String]) -> rusqlite::Result<Vec<MatchRow>> {
+    let mut stmt = conn.prepare(
+        "SELECT track_id, status, score, title, artist, error
+         FROM sb_reference_match WHERE track_id = ?1",
+    )?;
+    let mut out = Vec::new();
+    for id in track_ids {
+        out.extend(
+            stmt.query_row([id], |r| {
+                Ok(MatchRow {
+                    track_id: r.get(0)?,
+                    status: r.get(1)?,
+                    score: r.get(2)?,
+                    title: r.get(3)?,
+                    artist: r.get(4)?,
+                    error: r.get(5)?,
+                })
+            })
+            .optional()?,
+        );
+    }
+    Ok(out)
+}
+
+/// The user's AcoustID key. Never log it or send it to the UI.
+pub fn user_key(conn: &Connection) -> rusqlite::Result<Option<String>> {
+    Ok(read_setting(conn, USER_KEY_KEY)?
+        .and_then(|json| serde_json::from_str::<String>(&json).ok())
+        .filter(|k| !k.is_empty()))
+}
+
+/// Stores the key; an empty one removes it.
+pub fn set_user_key(conn: &Connection, key: &str) -> rusqlite::Result<()> {
+    write_setting(conn, USER_KEY_KEY, &serde_json::json!(key).to_string())
+}
+
+/// Whether the user has agreed to what a lookup sends.
+pub fn consented(conn: &Connection) -> rusqlite::Result<bool> {
+    Ok(read_setting(conn, CONSENT_KEY)?.is_some_and(|s| s == "true"))
+}
+
+pub fn set_consented(conn: &Connection) -> rusqlite::Result<()> {
+    write_setting(conn, CONSENT_KEY, "true")
+}
+
+#[cfg(test)]
+pub(crate) mod tests {
+    use super::*;
+    use crate::library::local_db::test_support::{resync, synced_db};
+
+    /// Stores a Fingerprint for a Track, as analysis does.
+    pub(crate) fn store_fingerprint(conn: &Connection, track_id: &str, fingerprint: &str) {
+        let value = serde_json::to_string(&Fingerprint {
+            fingerprint: fingerprint.into(),
+            duration_sec: 200.0,
+        })
+        .unwrap();
+        conn.execute(
+            "INSERT OR REPLACE INTO sb_analysis_result
+                 (track_id, engine, aspect, value, engine_version, analysed_at)
+             VALUES (?1, 'syncbox', 'fingerprint', ?2, 'v', 1)",
+            [track_id, &value],
+        )
+        .unwrap();
+    }
+
+    pub(crate) fn a_match(title: &str) -> Match {
+        Match {
+            acoustid: "a".into(),
+            score: 0.97,
+            recording_id: "r".into(),
+            title: Some(title.into()),
+            artist: Some("Artist".into()),
+        }
+    }
+
+    pub(crate) fn status(conn: &Connection, track_id: &str) -> Option<String> {
+        matches(conn, &[track_id.into()])
+            .unwrap()
+            .pop()
+            .map(|m| m.status)
+    }
+
+    #[test]
+    fn a_new_answer_replaces_the_old_one() {
+        let conn = synced_db(&["t1"]);
+        save(&conn, "t1", "f", &Outcome::Failed("Busy".into()), 1).unwrap();
+        assert_eq!(
+            matches(&conn, &["t1".into()]).unwrap()[0].error.as_deref(),
+            Some("Busy")
+        );
+        save(&conn, "t1", "f", &Outcome::Matched(a_match("Song")), 2).unwrap();
+        assert_eq!(
+            matches(&conn, &["t1".into(), "never".into()]).unwrap(),
+            [MatchRow {
+                track_id: "t1".into(),
+                status: "matched".into(),
+                score: Some(0.97),
+                title: Some("Song".into()),
+                artist: Some("Artist".into()),
+                error: None,
+            }]
+        );
+        save(&conn, "t1", "f", &Outcome::NoMatch, 3).unwrap();
+        assert_eq!(status(&conn, "t1").as_deref(), Some("noMatch"));
+    }
+
+    #[test]
+    fn a_failure_keeps_an_answer_for_the_same_fingerprint() {
+        let conn = synced_db(&["t1"]);
+        let failed = Outcome::Failed("Busy".into());
+        save(&conn, "t1", "f", &Outcome::Matched(a_match("Song")), 1).unwrap();
+        save(&conn, "t1", "f", &failed, 2).unwrap();
+        assert_eq!(status(&conn, "t1").as_deref(), Some("matched"));
+        // The file was replaced, so the old answer no longer applies.
+        save(&conn, "t1", "other", &failed, 3).unwrap();
+        assert_eq!(status(&conn, "t1").as_deref(), Some("failed"));
+    }
+
+    #[test]
+    fn a_sync_drops_only_removed_tracks() {
+        let mut conn = synced_db(&["t1", "t2"]);
+        save(&conn, "t1", "f", &Outcome::NoMatch, 1).unwrap();
+        save(&conn, "t2", "f", &Outcome::NoMatch, 1).unwrap();
+        resync(&mut conn, &["t1"]);
+        assert!(status(&conn, "t1").is_some());
+        assert!(status(&conn, "t2").is_none());
+        // A lookup that ends after its Track is gone stores nothing.
+        save(&conn, "t2", "f", &Outcome::NoMatch, 1).unwrap();
+        assert!(status(&conn, "t2").is_none());
+    }
+
+    #[test]
+    fn the_user_key_is_stored_and_removed() {
+        let conn = synced_db(&[]);
+        assert_eq!(user_key(&conn).unwrap(), None);
+        set_user_key(&conn, "abc").unwrap();
+        assert_eq!(user_key(&conn).unwrap().as_deref(), Some("abc"));
+        set_user_key(&conn, "").unwrap();
+        assert_eq!(user_key(&conn).unwrap(), None);
+    }
+}

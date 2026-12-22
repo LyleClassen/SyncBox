@@ -101,3 +101,19 @@ _Avoid_: Duration, stat, metric
 **Stats tab**:
 The Processing tab's view of how fast each Engine is at each Aspect, worked out from Analysis History and its Phase Timings: per Engine version and Aspect group, per Phase, and per Aspect, fastest first. A group of more than one Aspect is shared, since its time covers them together. Runs from before Phase Timings count by their Engine and decoding times only.
 _Avoid_: Metrics, dashboard
+
+## Reference
+
+What SyncBox learns about a Track from public databases. It never changes an Analysis Result or the Rekordbox Library.
+
+**Reference Lookup**:
+Finding out online which recording a Track is, from its Fingerprint. Only the user starts one, and it is never part of analysis, which works offline (ADR-0010). It ends in a match, no match, or a failure. A Track without a Fingerprint is skipped.
+_Avoid_: Search, scan, identify, tagging
+
+**Match**:
+The recording a Reference Lookup found for a Track: its title and artist as published, and a score from 0 to 1 for how well the Fingerprint fits. Kept with the Fingerprint that was looked up.
+_Avoid_: Hit, result (that's an Analysis Result)
+
+**User Key**:
+The user's own AcoustID key, which they paste into Settings. AcoustID needs it for every lookup. Not the application key, which identifies SyncBox and is built in.
+_Avoid_: API key (there are two), token, password

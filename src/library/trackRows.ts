@@ -7,6 +7,8 @@ import {
   resultKey,
   type TrackResults,
 } from "../analysis/api";
+import type { MatchesByTrack } from "../reference/api";
+import { matchCell } from "../reference/referenceView";
 import type {
   Track,
   UnplayableKind,
@@ -100,6 +102,16 @@ export const isNumericAspect = (aspect: string) =>
 
 export type AnalysisColumnId = (typeof ANALYSIS_COLUMNS)[number]["id"];
 
+/** The recording a Reference Lookup matched the Track to. */
+export const MATCH_COLUMN = {
+  id: "referenceMatch",
+  header: "Match · AcoustID",
+} as const;
+
+/** Every column that is hidden until the user turns it on. */
+export const OPTIONAL_COLUMNS = [...ANALYSIS_COLUMNS, MATCH_COLUMN] as const;
+export type OptionalColumnId = (typeof OPTIONAL_COLUMNS)[number]["id"];
+
 /**
  * Analysed values by column, formatted like the Rekordbox ones (BPM as BPM,
  * key in Camelot); "" when the Track has no result.
@@ -124,6 +136,12 @@ export interface TrackTableRow extends Record<string, unknown>, AnalysisCells {
   /** Short Unplayable Reason label, or "" when playable. */
   status: string;
   unplayable: UnplayableReason | null;
+  /** The matched recording, or how the last lookup ended. */
+  referenceMatch: string;
+  /** The matched recording's name, for sorting. */
+  matchName: string;
+  /** The whole match, or why the last lookup failed. */
+  matchTooltip: string | null;
   /** The top label as shown, for sorting ranked (genre) columns. */
   sortLabels: Partial<Record<AnalysisColumnId, string>>;
   /**
@@ -138,6 +156,8 @@ export interface TrackTableRow extends Record<string, unknown>, AnalysisCells {
     rating: number | null;
     /** Camelot wheel order: 1A, 1B, 2A ... */
     key: number | null;
+    /** Matches first, then the other outcomes. */
+    referenceMatch: number;
   };
 }
 
@@ -257,11 +277,13 @@ export function toTableRows(
   tracks: Track[],
   reasons: UnplayableReasons = {},
   results: ResultsByTrack = {},
+  matches: MatchesByTrack = {},
 ): TrackTableRow[] {
   return tracks.map((t, i) => {
     const key = toCamelot(t.key);
     const unplayable = reasons[t.id] ?? null;
     const trackResults = results[t.id] ?? {};
+    const match = matchCell(matches[t.id]);
     const cells = {} as AnalysisCells;
     const sorts = {} as Record<AnalysisColumnId, number | null>;
     const sortLabels: TrackTableRow["sortLabels"] = {};
@@ -288,6 +310,9 @@ export function toTableRows(
       rating: formatRating(t.rating),
       status: statusLabel(unplayable),
       unplayable,
+      referenceMatch: match.text,
+      matchName: match.name,
+      matchTooltip: match.tooltip,
       ...cells,
       sortLabels,
       sortValues: {
@@ -298,6 +323,7 @@ export function toTableRows(
         bitrate: t.bitrate,
         rating: t.rating,
         key: camelotOrder(key),
+        referenceMatch: match.rank,
       },
     };
   });
@@ -330,7 +356,7 @@ export type SortKey =
   | "bitrate"
   | "rating"
   | "status"
-  | AnalysisColumnId;
+  | OptionalColumnId;
 
 export interface SortEntry {
   sortKey: SortKey;
@@ -388,6 +414,12 @@ function compare(a: TrackTableRow, b: TrackTableRow, key: SortKey): number {
     return (
       compareText(a.sortLabels[k], b.sortLabels[k]) ||
       compareNumbers(a.sortValues[k], b.sortValues[k])
+    );
+  }
+  if (key === MATCH_COLUMN.id) {
+    return (
+      a.sortValues.referenceMatch - b.sortValues.referenceMatch ||
+      compareText(a.matchName, b.matchName)
     );
   }
   type TextKey = "title" | "artist" | "album" | "status";

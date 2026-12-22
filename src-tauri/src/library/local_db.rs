@@ -13,6 +13,7 @@
 //!   (`sb_analysis_phase_timing`, a child of `sb_analysis_history` by
 //!   `run_id`). [`analysis_history_for_stats`] and [`analysis_phase_timings`]
 //!   load them whole for the Stats tab (`analysis::stats`).
+//!   `sb_reference_match` holds each Track's last Reference Lookup.
 //! - `sb_settings` holds Settings as key/value pairs. It has no `track_id`,
 //!   so a Sync leaves it alone.
 
@@ -132,6 +133,18 @@ CREATE TABLE IF NOT EXISTS sb_analysis_phase_timing (
     ms             INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS sb_analysis_phase_timing_run ON sb_analysis_phase_timing (run_id);
+CREATE TABLE IF NOT EXISTS sb_reference_match (
+    track_id     TEXT PRIMARY KEY,  -- Rekordbox Track id (ADR-0003)
+    status       TEXT NOT NULL,     -- matched | noMatch | failed
+    acoustid     TEXT,              -- matched only, down to artist
+    score        REAL,              -- 0-1
+    recording_id TEXT,              -- MusicBrainz recording
+    title        TEXT,
+    artist       TEXT,
+    error        TEXT,              -- failed only
+    fingerprint  TEXT NOT NULL,     -- the Fingerprint that was looked up
+    looked_up_at INTEGER NOT NULL   -- ms since UNIX epoch
+);
 CREATE TABLE IF NOT EXISTS sb_settings (
     key   TEXT PRIMARY KEY,       -- no track_id, so a Sync leaves it alone
     value TEXT NOT NULL           -- JSON
@@ -1720,7 +1733,8 @@ mod tests {
                 "sb_analysis_queue",
                 "sb_analysis_result",
                 "sb_beat_grid",
-                "sb_peaks"
+                "sb_peaks",
+                "sb_reference_match"
             ]
         );
     }

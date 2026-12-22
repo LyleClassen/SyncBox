@@ -7,19 +7,19 @@ import {
 } from "@astryxdesign/core/DropdownMenu";
 import { useCallback, useState } from "react";
 import {
-  ANALYSIS_COLUMNS,
-  type AnalysisColumnId,
+  OPTIONAL_COLUMNS,
+  type OptionalColumnId,
 } from "../../library/trackRows";
 
 const OPTIONAL_KEY = "syncbox.trackTable.optionalColumns";
 
-function readOptional(): Set<AnalysisColumnId> {
+function readOptional(): Set<OptionalColumnId> {
   try {
     const parsed = JSON.parse(localStorage.getItem(OPTIONAL_KEY) ?? "[]");
-    const known = new Set<string>(ANALYSIS_COLUMNS.map((c) => c.id));
+    const known = new Set<string>(OPTIONAL_COLUMNS.map((c) => c.id));
     return new Set(
       Array.isArray(parsed)
-        ? parsed.filter((id): id is AnalysisColumnId => known.has(id))
+        ? parsed.filter((id): id is OptionalColumnId => known.has(id))
         : [],
     );
   } catch {
@@ -27,7 +27,7 @@ function readOptional(): Set<AnalysisColumnId> {
   }
 }
 
-function writeOptional(visible: ReadonlySet<AnalysisColumnId>) {
+function writeOptional(visible: ReadonlySet<OptionalColumnId>) {
   try {
     localStorage.setItem(OPTIONAL_KEY, JSON.stringify([...visible]));
   } catch {
@@ -37,7 +37,7 @@ function writeOptional(visible: ReadonlySet<AnalysisColumnId>) {
 
 export function useOptionalColumns() {
   const [visible, setVisible] = useState(readOptional);
-  const toggle = useCallback((id: AnalysisColumnId, on: boolean) => {
+  const toggle = useCallback((id: OptionalColumnId, on: boolean) => {
     setVisible((prev) => {
       const next = new Set(prev);
       if (on) next.add(id);
@@ -50,8 +50,8 @@ export function useOptionalColumns() {
 }
 
 interface Props {
-  visible: ReadonlySet<AnalysisColumnId>;
-  onToggle: (id: AnalysisColumnId, on: boolean) => void;
+  visible: ReadonlySet<OptionalColumnId>;
+  onToggle: (id: OptionalColumnId, on: boolean) => void;
 }
 
 export function ColumnsMenu({ visible, onToggle }: Props) {
@@ -60,7 +60,7 @@ export function ColumnsMenu({ visible, onToggle }: Props) {
       button={{ label: "Columns", variant: "secondary", size: "sm" }}
       menuWidth={180}
     >
-      {ANALYSIS_COLUMNS.map((c) => (
+      {OPTIONAL_COLUMNS.map((c) => (
         <DropdownMenuCheckboxItem
           key={c.id}
           label={c.header}

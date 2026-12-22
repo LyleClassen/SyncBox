@@ -13,6 +13,8 @@ import {
   withEngine,
   withPair,
 } from "../../analysis/settingsView";
+import type { ReferenceStatus } from "../../reference/api";
+import { ReferenceSettings } from "./ReferenceSettings";
 
 interface Props {
   catalog: EngineCatalog | null;
@@ -21,6 +23,8 @@ interface Props {
   /** Why Analyse is unavailable with these Settings. */
   blockedReason: string | null;
   onChange: (settings: AnalysisSettings) => void;
+  referenceStatus: ReferenceStatus | null;
+  onSaveUserKey: (key: string) => Promise<boolean>;
 }
 
 export function SettingsView({
@@ -29,6 +33,8 @@ export function SettingsView({
   loadError,
   blockedReason,
   onChange,
+  referenceStatus,
+  onSaveUserKey,
 }: Props) {
   return (
     <div className="sb-main">
@@ -54,6 +60,10 @@ export function SettingsView({
             onChange={onChange}
           />
         )}
+        <ReferenceSettings
+          status={referenceStatus}
+          onSaveUserKey={onSaveUserKey}
+        />
       </div>
     </div>
   );

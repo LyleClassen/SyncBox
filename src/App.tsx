@@ -1,3 +1,4 @@
+import { AlertDialog } from "@astryxdesign/core/AlertDialog";
 import { AppShell } from "@astryxdesign/core/AppShell";
 import { Badge } from "@astryxdesign/core/Badge";
 import { Banner } from "@astryxdesign/core/Banner";
@@ -52,6 +53,9 @@ import {
 import { ALL_TRACKS_ID, useLibrary } from "./library/useLibrary";
 import type { PlaybackError } from "./playback/api";
 import { usePlayback } from "./playback/usePlayback";
+import type { LookupSummary } from "./reference/api";
+import { finishedMessage } from "./reference/referenceView";
+import { useReference } from "./reference/useReference";
 import "./App.css";
 
 function findName(nodes: PlaylistNode[], id: string): string | null {
@@ -99,6 +103,32 @@ export default function App() {
   const isSyncing = sync.status === "running";
 
   const optionalColumns = useOptionalColumns();
+  const { toggle: toggleColumn } = optionalColumns;
+  const lookupToast = useCallback(
+    (type: "info" | "error", body: string) =>
+      toast({ type, uniqueID: "reference-lookup", body }),
+    [toast],
+  );
+  const reference = useReference({
+    tracks: library.tracks,
+    onStarted: useCallback(
+      (body: string) => {
+        // So the answers have somewhere to show.
+        toggleColumn("referenceMatch", true);
+        lookupToast("info", body);
+      },
+      [toggleColumn, lookupToast],
+    ),
+    onFinished: useCallback(
+      (summary: LookupSummary) =>
+        lookupToast(summary.stopped ? "error" : "info", finishedMessage(summary)),
+      [lookupToast],
+    ),
+    onError: useCallback(
+      (body: string) => lookupToast("error", body),
+      [lookupToast],
+    ),
+  });
   const [filter, setFilter] = useState("");
   const deferredFilter = useDeferredValue(filter);
   // A new list starts unfiltered.
@@ -106,8 +136,14 @@ export default function App() {
   useEffect(() => setFilter(""), [selectedId]);
 
   const allRows = useMemo(
-    () => toTableRows(library.tracks, library.reasons, library.results),
-    [library.tracks, library.reasons, library.results],
+    () =>
+      toTableRows(
+        library.tracks,
+        library.reasons,
+        library.results,
+        reference.matches,
+      ),
+    [library.tracks, library.reasons, library.results, reference.matches],
   );
 
   // Loading checks the file again, so the row's reason is updated either way.
@@ -295,6 +331,16 @@ export default function App() {
         )
       }
     >
+      <AlertDialog
+        isOpen={reference.isConfirming}
+        onOpenChange={(isOpen) => !isOpen && reference.cancelConfirm()}
+        title="Look up recordings online?"
+        description="SyncBox sends each Track's Fingerprint and length to AcoustID to find out which recording it is. Published details of that recording may then be fetched from AcousticBrainz and MusicBrainz, using only its public id. File names, paths and Playlists are never sent. You won't be asked again."
+        actionLabel="Look up"
+        actionVariant="primary"
+        onAction={reference.confirm}
+        width={480}
+      />
       {tab === "processing" && (
         <ProcessingView
           tab={processingTab}
@@ -314,6 +360,8 @@ export default function App() {
           loadError={analysisSettings.loadError}
           blockedReason={analysisSettings.blockedReason}
           onChange={analysisSettings.update}
+          referenceStatus={reference.status}
+          onSaveUserKey={reference.saveUserKey}
         />
       )}
       <div className="sb-main" hidden={tab !== "library"}>
@@ -348,6 +396,8 @@ export default function App() {
             selectedId === ALL_TRACKS_ID ? undefined : analysePlaylist
           }
           analyseDisabledReason={analysisSettings.blockedReason}
+          onLookUp={reference.lookUp}
+          lookUpDisabledReason={reference.blockedReason}
           listKey={selectedId}
           optionalColumns={optionalColumns.visible}
           reveal={reveal}
