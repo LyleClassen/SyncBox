@@ -16,6 +16,10 @@ interface Props {
   onAnalyse: (target: EnqueueTarget, force: boolean) => void;
   /** Why Analyse is unavailable (nothing enabled in Settings), if it is. */
   analyseDisabledReason?: string | null;
+  /** Start a Reference Lookup of a Playlist or All Tracks. */
+  onLookUp: (target: EnqueueTarget) => void;
+  /** Why Tracks can't be looked up, if they can't. */
+  lookUpDisabledReason?: string | null;
 }
 
 function toItems(
@@ -65,6 +69,8 @@ export function PlaylistSidebar({
   isSyncing,
   onAnalyse,
   analyseDisabledReason,
+  onLookUp,
+  lookUpDisabledReason,
 }: Props) {
   const items = useMemo<TreeListItemData[]>(
     () => [
@@ -130,6 +136,14 @@ export function PlaylistSidebar({
                   isDisabled={!!analyseDisabledReason}
                   description={analyseDisabledReason ?? "Ignore stored results"}
                   onClick={() => onAnalyse(target, true)}
+                />
+                <ContextMenuItem
+                  label={`Look up ${noun}`}
+                  isDisabled={!!lookUpDisabledReason}
+                  description={
+                    lookUpDisabledReason ?? "Identify them with AcoustID"
+                  }
+                  onClick={() => onLookUp(target)}
                 />
               </>
             )

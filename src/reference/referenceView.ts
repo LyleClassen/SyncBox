@@ -1,6 +1,7 @@
 // Pure helpers for Reference Lookup: when it can run, what its messages say,
 // and how a Track's match reads in the table.
 import type {
+  LookupProgress,
   LookupStarted,
   LookupSummary,
   ReferenceMatch,
@@ -23,13 +24,16 @@ export function startedMessage({
   queued,
   withoutFingerprint,
   already,
+  answered,
 }: LookupStarted): string {
   const notes = [
+    answered > 0 && `skipped ${tracks(answered)} already looked up`,
     withoutFingerprint > 0 &&
       `skipped ${tracks(withoutFingerprint)} without a Fingerprint (analyse ${withoutFingerprint === 1 ? "it" : "them"} first)`,
     already > 0 && `${tracks(already)} already waiting`,
   ].filter(Boolean);
-  const head = queued > 0 ? `Looking up ${tracks(queued)}` : "Nothing to look up";
+  const head =
+    queued > 0 ? `Looking up ${tracks(queued)}` : "Nothing to look up";
   return [head, ...notes].join("; ");
 }
 
@@ -37,6 +41,8 @@ export function finishedMessage({
   matched,
   noMatch,
   failed,
+  left,
+  isCanceled,
   stopped,
 }: LookupSummary): string {
   const counts = [
@@ -46,10 +52,28 @@ export function finishedMessage({
   ]
     .filter(Boolean)
     .join(", ");
-  if (!stopped) return `Lookup finished: ${counts}`;
-  return matched + noMatch + failed > 0
-    ? `Lookup stopped: ${stopped} Before that: ${counts}.`
-    : `Lookup stopped: ${stopped}`;
+  if (!stopped && !isCanceled) return `Lookup finished: ${counts}`;
+  return [
+    stopped ? `Lookup stopped: ${stopped}` : "Lookup stopped.",
+    matched + noMatch + failed > 0 && `Before that: ${counts}.`,
+    left > 0 && `${tracks(left)} left; look them up again to carry on.`,
+  ]
+    .filter(Boolean)
+    .join(" ");
+}
+
+/** The progress bar's label. */
+export function lookupProgressLabel({
+  done,
+  left,
+  waiting,
+  isStopping,
+}: LookupProgress): string {
+  const head = `Looking up recordings: ${count(done)} done, ${count(left)} left`;
+  if (isStopping) return `${head}. Stopping…`;
+  return waiting
+    ? `${head}. ${waiting.reason} Waiting ${count(waiting.seconds)} seconds before the next try.`
+    : head;
 }
 
 /** A match as the track table shows it. */

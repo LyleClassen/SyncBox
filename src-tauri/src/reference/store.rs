@@ -56,6 +56,36 @@ pub fn fingerprint(conn: &Connection, track_id: &str) -> rusqlite::Result<Option
     Ok(json.and_then(|j| serde_json::from_str(&j).ok()))
 }
 
+/// Whether a run has to look a Track up.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Need {
+    /// Never looked up, or its Fingerprint has changed since.
+    New(Fingerprint),
+    /// The last lookup of this Fingerprint failed.
+    Retry(Fingerprint),
+    /// This Fingerprint already has an answer.
+    Answered,
+    /// It has to be analysed first.
+    NoFingerprint,
+}
+
+pub fn need(conn: &Connection, track_id: &str) -> rusqlite::Result<Need> {
+    let Some(f) = fingerprint(conn, track_id)? else {
+        return Ok(Need::NoFingerprint);
+    };
+    let status: Option<String> = conn
+        .prepare_cached(
+            "SELECT status FROM sb_reference_match WHERE track_id = ?1 AND fingerprint = ?2",
+        )?
+        .query_row([track_id, &f.fingerprint], |r| r.get(0))
+        .optional()?;
+    Ok(match status.as_deref() {
+        None => Need::New(f),
+        Some("failed") => Need::Retry(f),
+        Some(_) => Need::Answered,
+    })
+}
+
 /// Stores how looking up `fingerprint` ended. Nothing is stored for a Track a
 /// Sync has removed meanwhile, and a failure doesn't replace an earlier
 /// answer for the same Fingerprint.
@@ -209,6 +239,27 @@ pub(crate) mod tests {
         );
         save(&conn, "t1", "f", &Outcome::NoMatch, 3).unwrap();
         assert_eq!(status(&conn, "t1").as_deref(), Some("noMatch"));
+    }
+
+    #[test]
+    fn only_a_failure_or_another_fingerprint_needs_a_new_lookup() {
+        let conn = synced_db(&["t1"]);
+        let f = |s: &str| Fingerprint {
+            fingerprint: s.into(),
+            duration_sec: 200.0,
+        };
+        let need = || need(&conn, "t1").unwrap();
+        assert_eq!(need(), Need::NoFingerprint);
+        store_fingerprint(&conn, "t1", "f");
+        assert_eq!(need(), Need::New(f("f")));
+        save(&conn, "t1", "f", &Outcome::Failed("Busy".into()), 1).unwrap();
+        assert_eq!(need(), Need::Retry(f("f")));
+        for answer in [Outcome::NoMatch, Outcome::Matched(a_match("Song"))] {
+            save(&conn, "t1", "f", &answer, 2).unwrap();
+            assert_eq!(need(), Need::Answered);
+        }
+        store_fingerprint(&conn, "t1", "other");
+        assert_eq!(need(), Need::New(f("other")));
     }
 
     #[test]

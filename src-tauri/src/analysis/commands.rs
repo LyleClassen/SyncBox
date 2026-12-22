@@ -17,7 +17,7 @@ use crate::library::local_db::{
     self, Enqueued, QueueFilter, QueueItemRow, QueueSummary, ResultRow,
 };
 
-/// What to queue for analysis.
+/// The Tracks to analyse or look up.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase", tag = "kind")]
 pub enum EnqueueTarget {
@@ -35,6 +35,17 @@ pub enum EnqueueTarget {
     All,
 }
 
+impl EnqueueTarget {
+    /// The Tracks' ids, in the order their list shows them.
+    pub fn track_ids(self, conn: &rusqlite::Connection) -> rusqlite::Result<Vec<String>> {
+        match self {
+            Self::Tracks { track_ids } => Ok(track_ids),
+            Self::Playlist { playlist_id } => local_db::playlist_track_ids(conn, &playlist_id),
+            Self::All => local_db::all_track_ids(conn),
+        }
+    }
+}
+
 /// Adds Tracks to the Analysis Queue in one transaction and returns what
 /// was queued and skipped. With `force`, stored results are ignored. The
 /// queue starts in the background, so this returns as soon as the items are
@@ -49,13 +60,7 @@ pub async fn analysis_enqueue(
 ) -> Result<Enqueued, QueueError> {
     let queue = queue.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
-        let track_ids = match target {
-            EnqueueTarget::Tracks { track_ids } => track_ids,
-            EnqueueTarget::Playlist { playlist_id } => {
-                local_db::playlist_track_ids(&app.state::<Library>().conn(), &playlist_id)?
-            }
-            EnqueueTarget::All => local_db::all_track_ids(&app.state::<Library>().conn())?,
-        };
+        let track_ids = target.track_ids(&app.state::<Library>().conn())?;
         let enqueued = queue.store(&track_ids, force)?;
         // Starting checks a Track's file, which can be slow on a network
         // drive, and fails unplayable ones one by one: not worth waiting for.

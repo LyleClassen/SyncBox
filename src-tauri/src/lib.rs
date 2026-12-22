@@ -17,6 +17,7 @@ use library::{Library, commands, local_db};
 use playback::commands as play;
 use reference::acoustid::{self, AcoustId};
 use reference::commands::{self as refer, REFERENCE_LOOKUP_EVENT};
+use reference::lookup::Backoff;
 use reference::{ReferenceLookup, ReferenceSource};
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -66,6 +67,7 @@ pub fn run() {
             app.manage(ReferenceLookup::new(
                 library.shared_db(),
                 acoustid::app_key().map(|k| Box::new(AcoustId::new(k)) as Box<dyn ReferenceSource>),
+                Backoff::default(),
                 move |event| {
                     let _ = handle.emit(REFERENCE_LOOKUP_EVENT, event);
                 },
@@ -112,6 +114,7 @@ pub fn run() {
             refer::reference_set_user_key,
             refer::reference_confirm,
             refer::reference_look_up,
+            refer::reference_stop,
             refer::get_reference_matches,
         ])
         .run(tauri::generate_context!())
