@@ -5,8 +5,8 @@
 //!
 //! It also computes BPM ([`super::tempo`]), key ([`super::tonality`]) and
 //! energy (0–1, [`energy`]) with its own code, which needs no model and
-//! shares nothing with the `oximedia` Engine's BPM, key and energy. The Engine is still unavailable as a whole when
-//! the model is missing.
+//! shares nothing with the `oximedia` Engine's BPM, key and energy. The
+//! Engine is still unavailable as a whole when the model is missing.
 //!
 //! Each Aspect is its own step. When one fails (BPM on too-short audio, say)
 //! the others' results are still returned; only when every requested Aspect

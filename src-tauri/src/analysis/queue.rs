@@ -191,8 +191,8 @@ impl AnalysisQueue {
         Ok(enqueued)
     }
 
-    /// Stores a Queue Item for each of these Tracks, with the Engines and
-    /// Aspects enabled in Settings now, in one transaction; it starts
+    /// Stores a Queue Item for each of these Tracks, with the (Engine,
+    /// Aspect) pairs enabled in Settings now, in one transaction; it starts
     /// nothing (call [`Self::pump`]). Tracks already pending or running are
     /// left alone. Without `force`, results already stored at the current
     /// Engine version are left out, and a Track with nothing left to do is
@@ -219,8 +219,8 @@ impl AnalysisQueue {
     }
 
     /// Stores these Settings (put in range first) and returns what was
-    /// stored. A new Parallelism applies at once; new Engines and Aspects
-    /// apply to Tracks queued from now on.
+    /// stored. A new Parallelism applies at once; newly enabled Engines and
+    /// pairs apply to Tracks queued from now on.
     pub fn set_settings(
         self: &Arc<Self>,
         settings: AnalysisSettings,
@@ -500,25 +500,30 @@ fn plan(item: &ClaimedItem) -> Vec<EngineAspects> {
         .collect()
 }
 
-/// Each enabled, available Engine at its current version, with the enabled
-/// Aspects it supports.
+/// Each enabled, available Engine at its current version, with the Aspects
+/// of its enabled pairs. An Engine with no pair turned on is left out.
 fn wanted(settings: &AnalysisSettings) -> Vec<WantedEngine> {
     engines()
         .iter()
-        .filter(|e| settings.engines.iter().any(|id| id == e.id()))
+        .filter(|e| settings.engine_on(e.id()))
         // An Engine that can't run here (its model is missing) is skipped,
         // though Settings keep it turned on for when it comes back.
         .filter(|e| e.unavailable().is_none())
         .map(|e| WantedEngine {
             id: e.id().into(),
             version: e.version().into(),
-            aspects: settings
-                .aspects
-                .iter()
-                .copied()
+            aspects: Aspect::ALL
+                .into_iter()
                 .filter(|a| e.aspects().contains(a))
+                .filter(|a| {
+                    settings
+                        .pairs
+                        .iter()
+                        .any(|p| p.engine == e.id() && p.aspect == *a)
+                })
                 .collect(),
         })
+        .filter(|w| !w.aspects.is_empty())
         .collect()
 }
 
@@ -655,6 +660,7 @@ mod tests {
     use super::*;
     use crate::analysis::AspectValue;
     use crate::analysis::engine::AspectResult;
+    use crate::analysis::settings::AspectPair;
     use crate::analysis::worker::{AspectSplit, EngineRun};
     use crate::library::local_db::test_support::{count, resync, synced_db};
 
@@ -821,7 +827,10 @@ mod tests {
         let conn = synced_db(tracks);
         AnalysisSettings {
             engines: vec!["oximedia".into()],
-            aspects: vec![Aspect::Bpm, Aspect::Key],
+            pairs: vec![
+                AspectPair::new("oximedia", Aspect::Bpm),
+                AspectPair::new("oximedia", Aspect::Key),
+            ],
             parallelism: crate::analysis::settings::DEFAULT_PARALLELISM,
         }
         .write(&conn)
@@ -885,6 +894,18 @@ mod tests {
                 local_db::analysis_items(&lock(&self.db), local_db::QueueFilter::Queued, 0, 100)
                     .unwrap();
             items.into_iter().map(|i| i.track_id).collect()
+        }
+
+        /// Turns exactly these Engines and these pairs on.
+        fn with_pairs(&self, engines: &[&str], pairs: &[(&str, Aspect)]) {
+            let settings = self.queue.settings().unwrap();
+            self.queue
+                .set_settings(AnalysisSettings {
+                    engines: engines.iter().map(|e| (*e).into()).collect(),
+                    pairs: pairs.iter().map(|(e, a)| AspectPair::new(e, *a)).collect(),
+                    ..settings
+                })
+                .unwrap();
         }
 
         fn set_parallelism(&self, parallelism: usize) {
@@ -1648,18 +1669,9 @@ mod tests {
         let spawner = FakeSpawner::holding();
         let s = setup(&["t1", "t2", "t3"], spawner.clone());
         s.set_parallelism(1);
-        let with_aspects = |aspects: &[Aspect]| {
-            let settings = s.queue.settings().unwrap();
-            s.queue
-                .set_settings(AnalysisSettings {
-                    aspects: aspects.to_vec(),
-                    ..settings
-                })
-                .unwrap();
-        };
-        with_aspects(&[Aspect::Key]);
+        s.with_pairs(&["oximedia"], &[("oximedia", Aspect::Key)]);
         s.queue.enqueue(&ids(&["t1", "t2"]), false).unwrap();
-        with_aspects(&[Aspect::Bpm]);
+        s.with_pairs(&["oximedia"], &[("oximedia", Aspect::Bpm)]);
         s.queue.enqueue(&ids(&["t3"]), false).unwrap();
         spawner.release();
         spawner.release();
@@ -1776,17 +1788,116 @@ mod tests {
     fn only_enabled_aspects_count_when_skipping() {
         let spawner = FakeSpawner::holding();
         let s = setup(&["t1"], spawner.clone());
-        let settings = s.queue.settings().unwrap();
-        s.queue
-            .set_settings(AnalysisSettings {
-                aspects: vec![Aspect::Bpm],
-                ..settings
-            })
-            .unwrap();
+        s.with_pairs(&["oximedia"], &[("oximedia", Aspect::Bpm)]);
         store_result(&s, "t1", "bpm", OXIMEDIA);
         let enqueued = s.queue.enqueue(&ids(&["t1"]), false).unwrap();
         assert_eq!((enqueued.queued, enqueued.skipped), (0, 1));
         assert!(spawner.job_tracks().is_empty());
+    }
+
+    /// Every oximedia Aspect but genre, plus essentia's genre.
+    const OXIMEDIA_BUT_GENRE: [(&str, Aspect); 6] = [
+        ("oximedia", Aspect::Bpm),
+        ("oximedia", Aspect::Key),
+        ("oximedia", Aspect::Energy),
+        ("oximedia", Aspect::Loudness),
+        ("oximedia", Aspect::Dynamics),
+        ("essentia", Aspect::Genre),
+    ];
+    const OXIMEDIA_OTHER_ASPECTS: [Aspect; 5] = [
+        Aspect::Bpm,
+        Aspect::Key,
+        Aspect::Energy,
+        Aspect::Loudness,
+        Aspect::Dynamics,
+    ];
+
+    fn essentia_available() -> bool {
+        super::super::engine::engine("essentia")
+            .unwrap()
+            .unavailable()
+            .is_none()
+    }
+
+    #[test]
+    fn wanted_follows_each_engines_own_pairs() {
+        let settings = AnalysisSettings {
+            engines: vec!["oximedia".into(), "essentia".into()],
+            pairs: OXIMEDIA_BUT_GENRE
+                .iter()
+                .map(|(e, a)| AspectPair::new(e, *a))
+                .collect(),
+            parallelism: 1,
+        };
+        let plan: Plan = wanted(&settings)
+            .into_iter()
+            .map(|w| (w.id, w.aspects))
+            .collect();
+        let mut expected = oximedia(&OXIMEDIA_OTHER_ASPECTS);
+        // essentia computes genre only where its model is present.
+        if essentia_available() {
+            expected.push(("essentia".into(), vec![Aspect::Genre]));
+        }
+        assert_eq!(plan, expected);
+
+        // syncbox is on but has no pair turned on, so it's left out; an
+        // Engine turned off is left out whatever its pairs.
+        let settings = AnalysisSettings {
+            engines: vec!["syncbox".into(), "essentia".into()],
+            ..settings
+        };
+        let plan: Vec<String> = wanted(&settings).into_iter().map(|w| w.id).collect();
+        let expected: Vec<String> = if essentia_available() {
+            vec!["essentia".into()]
+        } else {
+            vec![]
+        };
+        assert_eq!(plan, expected);
+    }
+
+    #[test]
+    fn turning_off_one_engines_aspect_leaves_its_others_running() {
+        let spawner = FakeSpawner::holding();
+        let s = setup(&["t1"], spawner.clone());
+        s.with_pairs(&["oximedia", "essentia"], &OXIMEDIA_BUT_GENRE);
+        s.queue.enqueue(&ids(&["t1"]), false).unwrap();
+        let mut expected = oximedia(&OXIMEDIA_OTHER_ASPECTS);
+        if essentia_available() {
+            expected.push(("essentia".into(), vec![Aspect::Genre]));
+        }
+        assert_eq!(job_aspects(&spawner), [("t1".into(), expected)]);
+    }
+
+    #[test]
+    fn turning_a_pair_back_on_queues_only_tracks_without_its_result() {
+        let spawner = FakeSpawner::holding();
+        let s = setup(&["t1", "t2"], spawner.clone());
+        s.set_parallelism(2);
+        store_result(&s, "t1", "key", OXIMEDIA);
+        store_result(&s, "t2", "bpm", OXIMEDIA);
+        store_result(&s, "t2", "key", OXIMEDIA);
+
+        // BPM off: both Tracks have their key, so nothing is queued.
+        s.with_pairs(&["oximedia"], &[("oximedia", Aspect::Key)]);
+        let enqueued = s.queue.enqueue(&ids(&["t1", "t2"]), false).unwrap();
+        assert_eq!((enqueued.queued, enqueued.skipped), (0, 2));
+        // Turning a pair off keeps its stored results.
+        assert_eq!(
+            s.count("SELECT COUNT(*) FROM sb_analysis_result WHERE aspect = 'bpm'"),
+            1
+        );
+
+        // BPM back on: only t1 lacks a current BPM.
+        s.with_pairs(
+            &["oximedia"],
+            &[("oximedia", Aspect::Bpm), ("oximedia", Aspect::Key)],
+        );
+        let enqueued = s.queue.enqueue(&ids(&["t1", "t2"]), false).unwrap();
+        assert_eq!((enqueued.queued, enqueued.skipped), (1, 1));
+        assert_eq!(
+            job_aspects(&spawner),
+            [("t1".into(), oximedia(&[Aspect::Bpm]))]
+        );
     }
 
     #[test]
