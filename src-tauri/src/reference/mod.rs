@@ -13,6 +13,7 @@ pub mod accuracy;
 pub mod acousticbrainz;
 pub mod acoustid;
 pub mod commands;
+pub mod genre;
 pub mod lookup;
 pub mod musicbrainz;
 pub mod store;

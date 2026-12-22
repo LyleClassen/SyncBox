@@ -1,6 +1,7 @@
 // The Processing tab's Accuracy view: how often each Engine version agrees
-// with the AcousticBrainz Reference BPM and key, and the Tracks where it
-// doesn't. Outcomes are worked out in Rust on each read, never stored.
+// with the AcousticBrainz Reference BPM and key and the MusicBrainz genres,
+// and the Tracks where it doesn't. Outcomes are worked out in Rust on each
+// read, never stored.
 import { Badge } from "@astryxdesign/core/Badge";
 import { Button } from "@astryxdesign/core/Button";
 import { EmptyState } from "@astryxdesign/core/EmptyState";
@@ -111,6 +112,9 @@ export function AccuracyView({ onReveal }: Props) {
                         {OUTCOME_LABELS[o]}
                       </th>
                     ))}
+                    <th className="sb-stats-num">
+                      {OUTCOME_LABELS.notComparable}
+                    </th>
                     <th aria-label="Disagreements" />
                   </tr>
                 </thead>
@@ -136,6 +140,7 @@ export function AccuracyView({ onReveal }: Props) {
                           {r.cells[o]}
                         </td>
                       ))}
+                      <td className="sb-stats-num">{r.notComparableText}</td>
                       <td>
                         {r.hasDisagreements && (
                           <Button
@@ -194,6 +199,8 @@ function Disagreements({
   const [tracks, setTracks] = useState<AccuracyTrack[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const { engine, version, aspect } = shown;
+  // Genre labels are text lists: aligned to the start and wrapped.
+  const valueClass = aspect === "genre" ? "sb-accuracy-labels" : "sb-stats-num";
 
   // biome-ignore lint/correctness/useExhaustiveDependencies: revision only triggers a reload
   useEffect(() => {
@@ -228,8 +235,8 @@ function Disagreements({
               <th>Title</th>
               <th>Artist</th>
               <th>Outcome</th>
-              <th className="sb-stats-num">Engine</th>
-              <th className="sb-stats-num">Reference</th>
+              <th className={valueClass}>Engine</th>
+              <th className={valueClass}>Reference</th>
             </tr>
           </thead>
           <tbody>
@@ -247,10 +254,10 @@ function Disagreements({
                 </td>
                 <td className="sb-accuracy-name">{t.artist ?? ""}</td>
                 <td>{OUTCOME_LABELS[t.outcome]}</td>
-                <td className="sb-stats-num">
+                <td className={valueClass}>
                   {formatValue(aspect, t.engineValue)}
                 </td>
-                <td className="sb-stats-num">
+                <td className={valueClass}>
                   {formatValue(aspect, t.referenceValue)}
                 </td>
               </tr>
