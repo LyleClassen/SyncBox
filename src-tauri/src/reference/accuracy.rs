@@ -1,6 +1,7 @@
 //! The Accuracy tab: how often each Engine version agrees with the
-//! AcousticBrainz Reference Values for BPM and key, and the Tracks where it
-//! doesn't.
+//! AcousticBrainz Reference Values for BPM and key and the MusicBrainz
+//! genres, and the Tracks where it doesn't. How genres compare is in
+//! [`super::genre`].
 //!
 //! Outcomes are worked out each time they are read and never stored, so a
 //! change to the limits below needs no migration. Only Tracks whose match is
@@ -13,10 +14,10 @@ use rusqlite::Connection;
 use rusqlite::types::Value;
 use serde::Serialize;
 
-use super::acousticbrainz;
-use crate::analysis::Aspect;
+use super::{GenreVotes, acousticbrainz, genre, musicbrainz};
 use crate::analysis::key::{Key, KeyRelation};
 use crate::analysis::stats::KnownEngine;
+use crate::analysis::{Aspect, AspectValue, MAX_RANKED};
 
 /// How far, as a share of the Reference BPM, an Engine's BPM may be and
 /// still agree. Inclusive.
@@ -32,12 +33,16 @@ pub enum Outcome {
     Match,
     /// BPM only: within the limit once halved or doubled.
     HalfOrDouble,
-    /// Key only: relative, parallel or a fifth away.
+    /// Key: relative, parallel or a fifth away. Genre: a shared family.
     Related,
     Different,
+    /// Genre only: no label on one side is mapped to a family. Counted apart
+    /// from the compared Tracks, and never a disagreement.
+    NotComparable,
 }
 
-/// The outcomes an Aspect can have, in display order.
+/// The outcomes an Aspect's compared Tracks can have, in display order.
+/// [`Outcome::NotComparable`] is never one of them.
 pub fn outcomes_for(aspect: Aspect) -> &'static [Outcome] {
     match aspect {
         Aspect::Bpm => &[Outcome::Match, Outcome::HalfOrDouble, Outcome::Different],
@@ -89,6 +94,8 @@ pub struct Coverage {
     pub with_bpm: u32,
     /// Matched, with a Reference key for the recording matched now.
     pub with_key: u32,
+    /// Matched, with MusicBrainz genres for the recording matched now.
+    pub with_genre: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -107,10 +114,13 @@ pub struct AccuracyGroup {
     /// Whether this is the registry's version of the Engine.
     pub is_current: bool,
     pub aspect: String,
-    /// Tracks compared: the sum of every outcome's count.
+    /// Tracks compared: the sum of every outcome's count. Not comparable
+    /// Tracks aren't included.
     pub compared: u32,
     /// Every outcome the Aspect can have, zeros included.
     pub outcomes: Vec<OutcomeCount>,
+    /// Genre only: Tracks left out because one side has no mapped label.
+    pub not_comparable: u32,
 }
 
 /// The Accuracy tab's figures.
@@ -129,7 +139,8 @@ pub struct AccuracyTrack {
     pub title: Option<String>,
     pub artist: Option<String>,
     pub outcome: Outcome,
-    /// A number for BPM, canonical text for key.
+    /// A number for BPM, canonical text for key, and for genre a list of
+    /// labels: the Engine's top five by rank, the reference's by votes.
     pub engine_value: serde_json::Value,
     pub reference_value: serde_json::Value,
 }
@@ -161,6 +172,30 @@ fn as_text(v: &Value) -> Option<&str> {
     }
 }
 
+/// An Engine's genre labels by rank: a ranked JSON list or an old plain label.
+fn engine_genres(v: &Value) -> Option<Vec<String>> {
+    match AspectValue::from_sql(Some(Aspect::Genre), v.clone(), None)? {
+        AspectValue::Ranked(labels) => Some(
+            labels
+                .into_iter()
+                .take(MAX_RANKED)
+                .map(|l| l.label)
+                .collect(),
+        ),
+        _ => None,
+    }
+}
+
+/// MusicBrainz's genres, most votes first.
+fn reference_genres(v: &Value) -> Option<Vec<String>> {
+    let genres: Vec<GenreVotes> = serde_json::from_str(as_text(v)?).ok()?;
+    Some(genres.into_iter().map(|g| g.label).collect())
+}
+
+fn labels_json(labels: Option<Vec<String>>) -> serde_json::Value {
+    labels.map_or(serde_json::Value::Null, |l| serde_json::json!(l))
+}
+
 impl ComparisonRow {
     fn outcome(&self) -> Option<Outcome> {
         match self.aspect {
@@ -168,10 +203,32 @@ impl ComparisonRow {
                 as_number(&self.engine_value)?,
                 as_number(&self.reference_value)?,
             ),
+            Aspect::Genre => {
+                let engine = engine_genres(&self.engine_value)?;
+                let reference = reference_genres(&self.reference_value)?;
+                fn strs(l: &[String]) -> Vec<&str> {
+                    l.iter().map(String::as_str).collect()
+                }
+                genre::genre_outcome(&strs(&engine), &strs(&reference))
+            }
             _ => key_outcome(
                 as_text(&self.engine_value)?,
                 as_text(&self.reference_value)?,
             ),
+        }
+    }
+
+    fn engine_json(&self) -> serde_json::Value {
+        match self.aspect {
+            Aspect::Genre => labels_json(engine_genres(&self.engine_value)),
+            _ => self.json(&self.engine_value),
+        }
+    }
+
+    fn reference_json(&self) -> serde_json::Value {
+        match self.aspect {
+            Aspect::Genre => labels_json(reference_genres(&self.reference_value)),
+            _ => self.json(&self.reference_value),
         }
     }
 
@@ -183,8 +240,9 @@ impl ComparisonRow {
     }
 }
 
-/// Every BPM and key Analysis Result of a matched Track that has a Reference
-/// Value for the recording matched now.
+/// Every BPM, key and genre Analysis Result of a matched Track that has a
+/// Reference Value for the recording matched now: AcousticBrainz's for BPM
+/// and key, MusicBrainz's for genre.
 fn comparison_rows(conn: &Connection) -> rusqlite::Result<Vec<ComparisonRow>> {
     let mut stmt = conn.prepare(
         "SELECT r.track_id, t.title, a.name, r.aspect, r.engine, r.engine_version,
@@ -193,8 +251,9 @@ fn comparison_rows(conn: &Connection) -> rusqlite::Result<Vec<ComparisonRow>> {
          JOIN rb_track t ON t.id = m.track_id
          LEFT JOIN rb_artist a ON a.id = t.artist_id
          JOIN sb_reference_value v
-             ON v.track_id = m.track_id AND v.source = ?1
-            AND v.recording_id = m.recording_id AND v.aspect IN (?2, ?3)
+             ON v.track_id = m.track_id AND v.recording_id = m.recording_id
+            AND ((v.source = ?1 AND v.aspect IN (?2, ?3))
+                 OR (v.source = ?4 AND v.aspect = ?5))
          JOIN sb_analysis_result r ON r.track_id = m.track_id AND r.aspect = v.aspect
          WHERE m.status = 'matched'",
     )?;
@@ -203,27 +262,28 @@ fn comparison_rows(conn: &Connection) -> rusqlite::Result<Vec<ComparisonRow>> {
             acousticbrainz::SOURCE,
             Aspect::Bpm.as_str(),
             Aspect::Key.as_str(),
+            musicbrainz::SOURCE,
+            Aspect::Genre.as_str(),
         ],
         |r| {
             let aspect: String = r.get(3)?;
-            Ok(ComparisonRow {
+            // The query only reads BPM, key and genre, which always parse.
+            let Some(aspect) = Aspect::parse(&aspect) else {
+                return Ok(None);
+            };
+            Ok(Some(ComparisonRow {
                 track_id: r.get(0)?,
                 title: r.get(1)?,
                 artist: r.get(2)?,
-                // The query only reads BPM and key.
-                aspect: if aspect == Aspect::Bpm.as_str() {
-                    Aspect::Bpm
-                } else {
-                    Aspect::Key
-                },
+                aspect,
                 engine: r.get(4)?,
                 engine_version: r.get(5)?,
                 engine_value: r.get(6)?,
                 reference_value: r.get(7)?,
-            })
+            }))
         },
     )?;
-    rows.collect()
+    rows.filter_map(Result::transpose).collect()
 }
 
 fn coverage(conn: &Connection) -> rusqlite::Result<Coverage> {
@@ -238,6 +298,10 @@ fn coverage(conn: &Connection) -> rusqlite::Result<Coverage> {
                 COALESCE(SUM(m.status = 'matched' AND EXISTS (
                     SELECT 1 FROM sb_reference_value v
                     WHERE v.track_id = m.track_id AND v.source = ?1 AND v.aspect = ?3
+                      AND v.recording_id = m.recording_id)), 0),
+                COALESCE(SUM(m.status = 'matched' AND EXISTS (
+                    SELECT 1 FROM sb_reference_value v
+                    WHERE v.track_id = m.track_id AND v.source = ?4 AND v.aspect = ?5
                       AND v.recording_id = m.recording_id)), 0)
          FROM sb_reference_match m
          JOIN rb_track t ON t.id = m.track_id
@@ -246,6 +310,8 @@ fn coverage(conn: &Connection) -> rusqlite::Result<Coverage> {
             acousticbrainz::SOURCE,
             Aspect::Bpm.as_str(),
             Aspect::Key.as_str(),
+            musicbrainz::SOURCE,
+            Aspect::Genre.as_str(),
         ],
         |r| {
             Ok(Coverage {
@@ -254,6 +320,7 @@ fn coverage(conn: &Connection) -> rusqlite::Result<Coverage> {
                 rejected: r.get(2)?,
                 with_bpm: r.get(3)?,
                 with_key: r.get(4)?,
+                with_genre: r.get(5)?,
             })
         },
     )
@@ -310,7 +377,10 @@ fn aggregate(rows: &[ComparisonRow], registry: &[KnownEngine]) -> Vec<AccuracyGr
                 version: version.to_owned(),
                 is_current: is_current(engine, version),
                 aspect: aspect.as_str().to_owned(),
-                compared: by_outcome.values().sum(),
+                compared: outcomes_for(aspect)
+                    .iter()
+                    .filter_map(|o| by_outcome.get(o))
+                    .sum(),
                 outcomes: outcomes_for(aspect)
                     .iter()
                     .map(|&outcome| OutcomeCount {
@@ -318,6 +388,10 @@ fn aggregate(rows: &[ComparisonRow], registry: &[KnownEngine]) -> Vec<AccuracyGr
                         count: by_outcome.get(&outcome).copied().unwrap_or(0),
                     })
                     .collect(),
+                not_comparable: by_outcome
+                    .get(&Outcome::NotComparable)
+                    .copied()
+                    .unwrap_or(0),
             },
         )
         .collect();
@@ -332,7 +406,8 @@ fn aggregate(rows: &[ComparisonRow], registry: &[KnownEngine]) -> Vec<AccuracyGr
 }
 
 /// The Tracks where this Engine version's `aspect` doesn't match the
-/// Reference Value: different first, then by title.
+/// Reference Value: different first, then by title. A not comparable Track
+/// isn't a disagreement.
 pub fn disagreements(
     conn: &Connection,
     engine: &str,
@@ -345,10 +420,12 @@ pub fn disagreements(
             r.engine == engine && r.engine_version == version && r.aspect.as_str() == aspect
         })
         .filter_map(|r| {
-            let outcome = r.outcome().filter(|o| *o != Outcome::Match)?;
+            let outcome = r
+                .outcome()
+                .filter(|o| !matches!(o, Outcome::Match | Outcome::NotComparable))?;
             Some(AccuracyTrack {
-                engine_value: r.json(&r.engine_value),
-                reference_value: r.json(&r.reference_value),
+                engine_value: r.engine_json(),
+                reference_value: r.reference_json(),
                 track_id: r.track_id,
                 title: r.title,
                 artist: r.artist,
@@ -496,6 +573,7 @@ mod tests {
                 rejected: 0,
                 with_bpm: 3,
                 with_key: 2,
+                with_genre: 0,
             }
         );
         let groups: Vec<_> = acc
@@ -599,6 +677,7 @@ mod tests {
                 rejected: 1,
                 with_bpm: 1,
                 with_key: 1,
+                with_genre: 0,
             }
         );
         assert_eq!(acc.groups.len(), 1);
@@ -630,6 +709,7 @@ mod tests {
                 rejected: 0,
                 with_bpm: 0,
                 with_key: 0,
+                with_genre: 0,
             }
         );
         assert!(acc.groups.is_empty());
@@ -640,6 +720,120 @@ mod tests {
         let conn = synced_db(&["t1"]);
         let acc = accuracy(&conn, &REGISTRY).unwrap();
         assert_eq!(acc.coverage, Coverage::default());
+        assert!(acc.groups.is_empty());
+    }
+
+    fn with_genres(conn: &Connection, track: &str, genres: &[(&str, u32)]) {
+        store::save_values(
+            conn,
+            track,
+            musicbrainz::SOURCE,
+            "r",
+            &store::tests::genres(genres),
+            1,
+        )
+        .unwrap();
+    }
+
+    fn ranked(labels: &[&str]) -> Value {
+        let list: Vec<_> = labels
+            .iter()
+            .enumerate()
+            .map(|(i, l)| serde_json::json!({ "label": l, "confidence": 0.9 - i as f64 / 10.0 }))
+            .collect();
+        Value::Text(serde_json::to_string(&list).unwrap())
+    }
+
+    #[test]
+    fn counts_genre_with_not_comparable_apart() {
+        let conn = synced_db(&["t1", "t2", "t3", "t4", "t5", "t6"]);
+        for t in ["t1", "t2", "t3", "t4", "t5"] {
+            matched(&conn, t, Some(120.0), None);
+        }
+        with_genres(&conn, "t1", &[("drum and bass", 3), ("jungle", 1)]);
+        with_genres(&conn, "t2", &[("deep house", 2)]);
+        with_genres(&conn, "t3", &[("jazz", 2)]);
+        with_genres(&conn, "t4", &[("vaporwave-ish thing", 1)]);
+        // A legacy plain-text Engine genre still compares.
+        with_genres(&conn, "t5", &[("heavy metal", 1)]);
+        let e = |t, v| result(&conn, t, "essentia", "1", "genre", v);
+        e(
+            "t1",
+            ranked(&["Electronic---Drum n Bass", "Electronic---Jungle"]),
+        );
+        e(
+            "t2",
+            ranked(&["Electronic---Techno", "Electronic---Trance"]),
+        );
+        e("t3", ranked(&["Electronic---House"]));
+        e("t4", ranked(&["Electronic---House"]));
+        e("t5", Value::Text("rock".into()));
+        // No reference genre: never compared.
+        e("t6", ranked(&["Electronic---House"]));
+
+        let acc = accuracy(&conn, &REGISTRY).unwrap();
+        assert_eq!(acc.coverage.with_genre, 5);
+        assert_eq!(acc.coverage.with_bpm, 5);
+        let [g] = acc.groups.as_slice() else {
+            panic!("one group: {:?}", acc.groups);
+        };
+        use Outcome::*;
+        assert_eq!(
+            (g.aspect.as_str(), g.compared, g.not_comparable, counts(g)),
+            (
+                "genre",
+                4,
+                1,
+                vec![(Match, 1), (Related, 2), (Different, 1)]
+            )
+        );
+
+        let list: Vec<_> = disagreements(&conn, "essentia", "1", "genre")
+            .unwrap()
+            .into_iter()
+            .map(|t| (t.track_id, t.outcome, t.engine_value, t.reference_value))
+            .collect();
+        assert_eq!(
+            list,
+            [
+                (
+                    "t3".to_string(),
+                    Different,
+                    serde_json::json!(["Electronic---House"]),
+                    serde_json::json!(["jazz"]),
+                ),
+                (
+                    "t2".to_string(),
+                    Related,
+                    serde_json::json!(["Electronic---Techno", "Electronic---Trance"]),
+                    serde_json::json!(["deep house"]),
+                ),
+                (
+                    "t5".to_string(),
+                    Related,
+                    serde_json::json!(["rock"]),
+                    serde_json::json!(["heavy metal"]),
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn genres_of_a_rejected_match_or_another_recording_are_left_out() {
+        let conn = synced_db(&["t1", "t2"]);
+        for t in ["t1", "t2"] {
+            matched(&conn, t, None, None);
+            with_genres(&conn, t, &[("house", 1)]);
+            result(&conn, t, "essentia", "1", "genre", ranked(&["Rock---Punk"]));
+        }
+        store::reject(&conn, &["t1".into()]).unwrap();
+        conn.execute(
+            "UPDATE sb_reference_value SET recording_id = 'other' WHERE track_id = 't2'",
+            [],
+        )
+        .unwrap();
+        let acc = accuracy(&conn, &REGISTRY).unwrap();
+        assert_eq!(acc.coverage.with_genre, 0);
         assert!(acc.groups.is_empty());
     }
 }

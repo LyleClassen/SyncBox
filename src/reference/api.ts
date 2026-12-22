@@ -144,7 +144,13 @@ export const onReferenceLookup = (
   listen<LookupEvent>("reference-lookup", (e) => handler(e.payload));
 
 /** How an Engine's value compares with the Reference Value. */
-export type AccuracyOutcome = "match" | "halfOrDouble" | "related" | "different";
+export type AccuracyOutcome =
+  | "match"
+  | "halfOrDouble"
+  | "related"
+  | "different"
+  /** Genre only: one side has no label mapped to a family. */
+  | "notComparable";
 
 /** What the Tracks the Accuracy tab covers have. */
 export interface AccuracyCoverage {
@@ -157,6 +163,8 @@ export interface AccuracyCoverage {
   withBpm: number;
   /** Matched, with a Reference key. */
   withKey: number;
+  /** Matched, with MusicBrainz genres. */
+  withGenre: number;
 }
 
 /** One Engine version's agreement for one Aspect. */
@@ -165,10 +173,13 @@ export interface AccuracyGroup {
   version: string;
   isCurrent: boolean;
   aspect: string;
-  /** Tracks compared: the sum of every outcome's count. */
+  /** Tracks compared: the sum of every outcome's count. Not comparable
+   * Tracks aren't included. */
   compared: number;
   /** Every outcome the Aspect can have, zeros included. */
   outcomes: { outcome: AccuracyOutcome; count: number }[];
+  /** Genre only: Tracks left out because one side has no mapped label. */
+  notComparable: number;
 }
 
 export interface ReferenceAccuracy {
@@ -182,12 +193,14 @@ export interface AccuracyTrack {
   title: string | null;
   artist: string | null;
   outcome: AccuracyOutcome;
-  /** A number for BPM, canonical text for key. */
-  engineValue: number | string | null;
-  referenceValue: number | string | null;
+  /** A number for BPM, canonical text for key, and labels for genre: the
+   * Engine's top five by rank. */
+  engineValue: number | string | string[] | null;
+  /** As engineValue; for genre, MusicBrainz's genres by votes. */
+  referenceValue: number | string | string[] | null;
 }
 
-/** How often each Engine version agrees with the Reference BPM and key. */
+/** How often each Engine version agrees with the Reference BPM, key and genre. */
 export const getReferenceAccuracy = () =>
   invoke<ReferenceAccuracy>("get_reference_accuracy");
 

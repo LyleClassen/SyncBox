@@ -92,7 +92,7 @@ pub async fn get_reference_matches(
     blocking(move || Ok(store::matches(&app.state::<Library>().conn(), &track_ids)?)).await
 }
 
-/// How often each Engine version agrees with the Reference BPM and key.
+/// How often each Engine version agrees with the Reference BPM, key and genre.
 #[tauri::command]
 pub async fn get_reference_accuracy(app: AppHandle) -> Result<ReferenceAccuracy, ReferenceError> {
     blocking(move || {

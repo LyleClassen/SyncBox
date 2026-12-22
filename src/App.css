@@ -652,3 +652,9 @@ body {
 .sb-accuracy-track:focus-visible {
   text-decoration-color: currentColor;
 }
+
+/* Genre label lists in the disagreements table wrap instead of widening it. */
+.sb-stats-table .sb-accuracy-labels {
+  white-space: normal;
+  min-width: 12em;
+}
