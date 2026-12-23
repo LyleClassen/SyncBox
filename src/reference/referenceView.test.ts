@@ -174,6 +174,7 @@ test("progress says what is done and left, and why it waits", () => {
     fingerprinting: 0,
     waiting: null,
     isStopping: false,
+    queuePaused: false,
   };
   const head = "Looking up recordings: 1,200 done, 34 left";
   expect(lookupProgressLabel(progress)).toBe(head);
@@ -193,10 +194,34 @@ test("progress says how many wait for a Fingerprint", () => {
     fingerprinting: 3,
     waiting: null,
     isStopping: false,
+    queuePaused: false,
   };
   const head =
     "Looking up recordings: 2 done, 5 left, 3 waiting for a Fingerprint";
   expect(lookupProgressLabel(progress)).toBe(head);
+  expect(lookupProgressLabel({ ...progress, isStopping: true })).toBe(
+    `${head}. Stopping…`,
+  );
+});
+
+test("progress says when a paused Analysis Queue holds the lookup up", () => {
+  const progress = {
+    done: 2,
+    left: 5,
+    fingerprinting: 3,
+    waiting: null,
+    isStopping: false,
+    queuePaused: true,
+  };
+  const head =
+    "Looking up recordings: 2 done, 5 left, 3 waiting for a Fingerprint";
+  const paused =
+    "The Analysis Queue is paused; resume it to fingerprint the rest.";
+  expect(lookupProgressLabel(progress)).toBe(`${head}. ${paused}`);
+  const waiting = { reason: "AcoustID is busy.", seconds: 20 };
+  expect(lookupProgressLabel({ ...progress, waiting })).toBe(
+    `${head}. ${paused} AcoustID is busy. Waiting 20 seconds before the next try.`,
+  );
   expect(lookupProgressLabel({ ...progress, isStopping: true })).toBe(
     `${head}. Stopping…`,
   );

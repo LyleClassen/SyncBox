@@ -130,6 +130,7 @@ export function lookupProgressLabel({
   fingerprinting,
   waiting,
   isStopping,
+  queuePaused,
 }: LookupProgress): string {
   const head = `Looking up recordings: ${count(done)} done, ${count(left)} left${
     fingerprinting > 0
@@ -137,9 +138,15 @@ export function lookupProgressLabel({
       : ""
   }`;
   if (isStopping) return `${head}. Stopping…`;
-  return waiting
-    ? `${head}. ${waiting.reason} Waiting ${count(waiting.seconds)} seconds before the next try.`
-    : head;
+  return [
+    `${head}${queuePaused || waiting ? "." : ""}`,
+    queuePaused &&
+      "The Analysis Queue is paused; resume it to fingerprint the rest.",
+    waiting &&
+      `${waiting.reason} Waiting ${count(waiting.seconds)} seconds before the next try.`,
+  ]
+    .filter(Boolean)
+    .join(" ");
 }
 
 /** A match as the track table shows it. */

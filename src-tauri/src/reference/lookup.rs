@@ -5,15 +5,22 @@
 //! A Track without a Fingerprint is fingerprinted first: the run asks the
 //! Analysis Queue for the `syncbox` Fingerprint alone, waits for those Queue
 //! Items while it looks up the Tracks that are ready, and looks each one up
-//! once its Fingerprint is stored. The queue tells the lookup only that an
-//! item may have ended ([`AnalysisQueue::on_item_ended`]); the run reads the
-//! items' statuses itself. Neither side calls the other while holding its
-//! own lock.
+//! once its Fingerprint is stored. Those items go ahead of other queued
+//! work, in the order of the lookup; a Track already queued has the
+//! Fingerprint added to its item, and one running without it gets a second
+//! item that runs afterwards (see [`AnalysisQueue::fingerprint`]). A queue
+//! the user paused stays paused, and the run's progress says so while it
+//! holds Fingerprints up.
+//!
+//! The queue tells the lookup only that an item may have ended, or that it
+//! was paused or resumed ([`AnalysisQueue::on_item_ended`]); the run reads
+//! the items' statuses and the pause itself. Neither side calls the other
+//! while holding its own lock.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
@@ -103,6 +110,9 @@ pub struct Progress {
     pub waiting: Option<Waiting>,
     /// The user stopped it, and the last request is still ending.
     pub is_stopping: bool,
+    /// The Analysis Queue is paused while Tracks wait for their
+    /// Fingerprint, so they wait until it is resumed.
+    pub queue_paused: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -223,6 +233,8 @@ struct State {
     awaiting: HashMap<i64, Awaited>,
     /// The queue said an item may have ended since the run last looked.
     poked: bool,
+    /// The Analysis Queue was paused when the run last looked.
+    queue_paused: bool,
 }
 
 /// A Track waiting for the Analysis Queue to fingerprint it.
@@ -244,6 +256,8 @@ impl State {
             fingerprinting: self.awaiting.len(),
             waiting: self.waiting.clone(),
             is_stopping: self.is_stopping,
+            // A pause holds the run up only while it waits for Fingerprints.
+            queue_paused: self.queue_paused && !self.awaiting.is_empty(),
         }
     }
 
@@ -426,6 +440,12 @@ impl ReferenceLookup {
     /// Leaves out those that have an answer for their current Fingerprint,
     /// unless `again`: then any answer is replaced, but a failure keeps it.
     /// Fails before any request when something is missing.
+    ///
+    /// Tracks without a Fingerprint have it computed ahead of other queued
+    /// analysis: after the items this run already waits for, in this order.
+    /// An item the user queued is moved forward, with the Fingerprint added
+    /// if it lacked it, and is only waited for. The queue isn't resumed if
+    /// the user paused it.
     pub fn start(
         self: &Arc<Self>,
         track_ids: &[String],
@@ -480,8 +500,9 @@ impl ReferenceLookup {
         }
         found.append(&mut failed_before_ids);
 
-        // Those already waiting for a Fingerprint in this run stay as they are.
-        let to_queue: Vec<String> = {
+        // Those already waiting for a Fingerprint in this run stay as they are,
+        // and stay ahead of the new ones.
+        let (to_queue, ahead): (Vec<String>, Vec<i64>) = {
             let mut state = lock(&self.state);
             let mut rest: HashSet<&String> = to_fingerprint.iter().collect();
             for awaited in state.awaiting.values_mut() {
@@ -490,24 +511,28 @@ impl ReferenceLookup {
                     awaited.again |= again;
                 }
             }
-            to_fingerprint
+            let to_queue = to_fingerprint
                 .iter()
                 .filter(|id| rest.contains(id))
                 .cloned()
-                .collect()
+                .collect();
+            (to_queue, state.awaiting.keys().copied().collect())
         };
         // No lock is held: the queue may tell the lookup an item ended.
         let queued = if to_queue.is_empty() {
             Vec::new()
         } else {
-            self.queue.fingerprint(&to_queue)?
+            self.queue.fingerprint(&to_queue, &ahead)?
         };
+        // Only the Local DB is locked: the queue may be writing to it.
+        let queue_paused = crate::analysis::settings::paused(&lock(&self.db));
 
         let mut state = lock(&self.state);
         if self.epoch.load(Ordering::Acquire) != epoch {
             // A Clear Local DB took the items just queued.
             return Err(ReferenceError::Interrupted);
         }
+        state.queue_paused = queue_paused;
         for item in queued {
             match state.awaiting.get_mut(&item.item_id) {
                 // Another start queued it meanwhile.
@@ -582,7 +607,8 @@ impl ReferenceLookup {
     /// allowed to finish, and its answer is kept too. Fingerprints this run
     /// queued that haven't started are canceled; those running finish and
     /// keep their Fingerprint, but aren't looked up. Items the user queued
-    /// are left alone.
+    /// are never canceled, even one the Fingerprint was added to: it keeps
+    /// the Fingerprint and its new place in the queue.
     pub fn stop(&self) {
         let created = {
             let mut state = lock(&self.state);
@@ -687,6 +713,19 @@ impl ReferenceLookup {
                 return;
             };
             state.current = None;
+            let ended = match ended {
+                // The queue may have moved on while other Tracks are ready.
+                Ok(()) if state.poked && !state.awaiting.is_empty() => {
+                    drop(state);
+                    let checked = self.check_fingerprints(epoch);
+                    let Some(live) = self.live(epoch) else {
+                        return;
+                    };
+                    state = live;
+                    checked.map(|_| ())
+                }
+                ended => ended,
+            };
             match ended {
                 Err(e) => self.end_early(state, e),
                 Ok(()) => self.send_progress(&state),
@@ -709,28 +748,37 @@ impl ReferenceLookup {
     }
 
     /// Waits until the queue may have ended an item the run is waiting for,
-    /// or a Track is ready, or the run is stopped, then reads the awaited
-    /// Queue Items. A Track whose item has ended is ready if its Fingerprint
-    /// is now stored, and is otherwise counted as not fingerprinted, with
-    /// nothing stored for it. Returns `Ok` without changing anything once
-    /// the run is abandoned. An `Err` means the Local DB could not be used.
+    /// or a Track is ready, or the run is stopped, then checks them: see
+    /// [`Self::check_fingerprints`].
     fn await_fingerprints(&self, epoch: u64) -> Result<bool, String> {
-        let ids: Vec<i64> = {
-            let Some(state) = self.live(epoch) else {
-                return Ok(false);
-            };
-            let (mut state, _) = self
-                .stop
+        let Some(state) = self.live(epoch) else {
+            return Ok(false);
+        };
+        drop(
+            self.stop
                 .wait_timeout_while(state, FINGERPRINT_POLL, |s| {
                     s.pending.is_empty()
                         && !s.poked
                         && !s.is_stopping
                         && self.epoch.load(Ordering::Acquire) == epoch
                 })
-                .unwrap_or_else(|e| e.into_inner());
-            if self.epoch.load(Ordering::Acquire) != epoch {
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        self.check_fingerprints(epoch)
+    }
+
+    /// Reads the awaited Queue Items and whether the queue is paused, without
+    /// waiting. A Track whose item has ended is ready if its Fingerprint is
+    /// now stored, and is otherwise counted as not fingerprinted, with
+    /// nothing stored for it. Returns whether progress changed: an item
+    /// ended, or the queue was paused or resumed. Returns `Ok` without
+    /// changing anything once the run is abandoned. An `Err` means the Local
+    /// DB could not be used. Call with no lock held.
+    fn check_fingerprints(&self, epoch: u64) -> Result<bool, String> {
+        let ids: Vec<i64> = {
+            let Some(mut state) = self.live(epoch) else {
                 return Ok(false);
-            }
+            };
             state.poked = false;
             state.awaiting.keys().copied().collect()
         };
@@ -739,10 +787,16 @@ impl ReferenceLookup {
         }
         let db_error = |e: rusqlite::Error| ReferenceError::LocalDb(e).to_string();
         // Only the Local DB is locked: the queue may be writing to it.
-        let statuses = local_db::analysis_item_statuses(&lock(&self.db), &ids).map_err(db_error)?;
+        let (statuses, paused) = {
+            let conn = lock(&self.db);
+            let statuses = local_db::analysis_item_statuses(&conn, &ids).map_err(db_error)?;
+            (statuses, crate::analysis::settings::paused(&conn))
+        };
         let Some(mut state) = self.live(epoch) else {
             return Ok(false);
         };
+        // Progress says whether a pause holds the run up.
+        let pause_changed = std::mem::replace(&mut state.queue_paused, paused) != paused;
         let ended: Vec<Awaited> = ids
             .into_iter()
             .filter(|id| {
@@ -754,7 +808,7 @@ impl ReferenceLookup {
             .filter_map(|id| state.awaiting.remove(&id))
             .collect();
         if ended.is_empty() {
-            return Ok(false);
+            return Ok(pause_changed);
         }
         let conn = lock(&self.db);
         let mut ended = ended.into_iter();
@@ -997,35 +1051,58 @@ impl ReferenceLookup {
                 return Ok(Ended::Answer(answer));
             };
             log::info!("Reference Lookup waits {wait:?}: {reason}");
-            if self.wait(epoch, wait, reason) {
+            if self.wait(epoch, wait, reason)? {
                 return Ok(Ended::Stopped);
             }
         }
     }
 
-    /// Waits before a retry. Returns early, with `true`, if the user stops
-    /// or the run is abandoned.
-    fn wait(&self, epoch: u64, wait: Duration, reason: &str) -> bool {
+    /// Waits before a retry, keeping progress current as the Analysis Queue
+    /// goes on. Returns early, with `true`, if the user stops or the run is
+    /// abandoned. An `Err` means the Local DB could not be used.
+    fn wait(&self, epoch: u64, wait: Duration, reason: &str) -> Result<bool, String> {
+        let until = Instant::now() + wait;
         let Some(mut state) = self.live(epoch) else {
-            return true;
+            return Ok(true);
         };
         state.waiting = Some(Waiting {
             reason: reason.into(),
             seconds: wait.as_secs(),
         });
         self.send_progress(&state);
-        let (mut state, _) = self
-            .stop
-            .wait_timeout_while(state, wait, |s| {
-                !s.is_stopping && self.epoch.load(Ordering::Acquire) == epoch
-            })
-            .unwrap_or_else(|e| e.into_inner());
-        if self.epoch.load(Ordering::Acquire) != epoch {
-            return true;
+        let mut checked = Ok(false);
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            let (woken, timeout) = self
+                .stop
+                .wait_timeout_while(state, left, |s| {
+                    !s.is_stopping
+                        && !(s.poked && !s.awaiting.is_empty())
+                        && self.epoch.load(Ordering::Acquire) == epoch
+                })
+                .unwrap_or_else(|e| e.into_inner());
+            state = woken;
+            if self.epoch.load(Ordering::Acquire) != epoch {
+                return Ok(true);
+            }
+            if state.is_stopping || timeout.timed_out() {
+                break;
+            }
+            drop(state);
+            checked = self.check_fingerprints(epoch);
+            let Some(live) = self.live(epoch) else {
+                return Ok(true);
+            };
+            state = live;
+            match checked {
+                Ok(true) => self.send_progress(&state),
+                Ok(false) => {}
+                Err(_) => break,
+            }
         }
         state.waiting = None;
         self.send_progress(&state);
-        state.is_stopping
+        checked.map(|_| state.is_stopping)
     }
 }
 
@@ -2809,5 +2886,435 @@ mod tests {
         s.spawner.release();
         s.spawner.release();
         assert_eq!(s.items("t1"), ["done"]);
+    }
+
+    // ── Busy or paused queue ─────────────────────────────────────────────────
+
+    /// As [`fingerprinted`], but computing only what the job's plan asks
+    /// `syncbox` for: the Fingerprint, the bitrate, both or neither.
+    fn planned(job: &Job) -> crate::analysis::worker::Outcome {
+        use crate::analysis::worker::Outcome;
+        let Outcome::Ran {
+            decode_ms,
+            mut runs,
+            total_ms,
+            audio_sec,
+        } = fingerprinted(job)
+        else {
+            return fingerprinted(job);
+        };
+        let asked: Vec<Aspect> = job
+            .engines
+            .iter()
+            .filter(|e| e.engine == "syncbox")
+            .flat_map(|e| e.aspects.clone())
+            .collect();
+        let mut run = runs.remove(0);
+        let fingerprint = run.result.unwrap_or_default();
+        let mut results = Vec::new();
+        if asked.contains(&Aspect::Bitrate) {
+            results.push(AspectResult {
+                aspect: Aspect::Bitrate,
+                value: AspectValue::Number(320.0),
+                confidence: None,
+            });
+        }
+        if asked.contains(&Aspect::Fingerprint) {
+            results.extend(fingerprint);
+        }
+        run.splits = vec![AspectSplit {
+            aspects: asked.clone(),
+            ms: 1,
+        }];
+        run.result = Ok(results);
+        Outcome::Ran {
+            decode_ms,
+            runs: if asked.is_empty() {
+                Vec::new()
+            } else {
+                vec![run]
+            },
+            total_ms,
+            audio_sec,
+        }
+    }
+
+    /// Its Analysis Queue holds each job, then computes what it asked for.
+    fn setup_planned(tracks: &[(&str, Option<&str>)]) -> Setup {
+        setup_using(tracks, FakeSpawner::holding_with(planned))
+    }
+
+    fn syncbox_plan(aspects: &[Aspect]) -> Plan {
+        vec![("syncbox".into(), aspects.to_vec())]
+    }
+
+    impl Setup {
+        /// The user queues their own analysis of these Tracks.
+        fn user_queues(&self, ids: &[&str]) {
+            self.queue.enqueue(&strings(ids), false).unwrap();
+        }
+
+        /// The user's analysis computes only the `syncbox` bitrate.
+        fn bitrate_only(&self, parallelism: usize) {
+            self.analysis_settings(&["syncbox"], &[("syncbox", Aspect::Bitrate)], parallelism);
+        }
+
+        fn queue_state(&self) -> String {
+            crate::analysis::events::summary(&lock(&self.db))
+                .unwrap()
+                .state
+                .into()
+        }
+
+        /// The plan stored for this Track's newest Queue Item.
+        fn stored_plan(&self, id: &str) -> Option<String> {
+            lock(&self.db)
+                .query_row(
+                    "SELECT engine_aspects FROM sb_analysis_queue WHERE track_id = ?1
+                     ORDER BY id DESC",
+                    [id],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        }
+
+        fn job_tracks(&self) -> Vec<String> {
+            self.spawner.job_tracks()
+        }
+    }
+
+    #[test]
+    fn a_lookups_fingerprints_go_ahead_of_other_queued_items_in_its_order() {
+        let tracks = ["u1", "u2", "u3", "t1", "t2", "t3", "t4"];
+        let s = setup_held(&tracks.map(|id| (id, None)));
+        s.one_at_a_time();
+        s.user_queues(&["u1", "u2", "u3"]);
+        s.start(&["t3", "t1", "t2"]);
+        // A second start goes behind the run's own, but ahead of the user's.
+        s.start(&["t4"]);
+        assert_eq!(s.job_tracks(), ["u1"]);
+        for _ in tracks {
+            s.spawner.release();
+        }
+        assert_eq!(s.job_tracks(), ["u1", "t3", "t1", "t2", "t4", "u2", "u3"]);
+        assert!(lock(&s.spawner.kills).is_empty(), "u1 wasn't interrupted");
+        let (summary, _) = s.finish();
+        assert_eq!(summary.matched, 4);
+    }
+
+    #[test]
+    fn a_queued_item_without_the_fingerprint_gets_it_and_moves_forward() {
+        let s = setup_planned(&[("u0", None), ("u1", None), ("t1", None)]);
+        s.bitrate_only(1);
+        s.user_queues(&["u0", "u1", "t1"]);
+        let started = s.start(&["t1"]);
+        assert_eq!(started.fingerprint_first, 1);
+        assert_eq!(s.items("t1"), ["pending"], "no second item");
+        for _ in 0..3 {
+            s.spawner.release();
+        }
+        assert_eq!(
+            s.jobs(),
+            [
+                ("u0".to_owned(), syncbox_plan(&[Aspect::Bitrate])),
+                (
+                    "t1".to_owned(),
+                    syncbox_plan(&[Aspect::Bitrate, Aspect::Fingerprint])
+                ),
+                ("u1".to_owned(), syncbox_plan(&[Aspect::Bitrate])),
+            ]
+        );
+        let (summary, tracks) = s.finish();
+        assert_eq!((summary.matched, tracks), (1, vec!["t1".to_owned()]));
+        assert_eq!(s.items("t1"), ["done"]);
+    }
+
+    #[test]
+    fn a_queued_item_with_the_fingerprint_moves_forward_as_it_is() {
+        let s = setup_planned(&[("u0", None), ("u1", None), ("t1", None)]);
+        s.analysis_settings(
+            &["syncbox"],
+            &[
+                ("syncbox", Aspect::Bitrate),
+                ("syncbox", Aspect::Fingerprint),
+            ],
+            1,
+        );
+        s.user_queues(&["u0", "u1", "t1"]);
+        let before = s.stored_plan("t1");
+        s.start(&["t1"]);
+        assert_eq!(s.stored_plan("t1"), before);
+        for _ in 0..3 {
+            s.spawner.release();
+        }
+        assert_eq!(s.job_tracks(), ["u0", "t1", "u1"]);
+        let (summary, _) = s.finish();
+        assert_eq!(summary.matched, 1);
+        assert_eq!(s.items("t1"), ["done"]);
+    }
+
+    #[test]
+    fn a_running_item_with_the_fingerprint_is_waited_for() {
+        let s = setup_held(&[("t1", None)]);
+        s.one_at_a_time();
+        s.user_queues(&["t1"]);
+        let started = s.start(&["t1"]);
+        assert_eq!(started.fingerprint_first, 1);
+        assert_eq!(s.items("t1"), ["running"]);
+        assert!(
+            s.quiet()
+                .iter()
+                .all(|e| !matches!(e, LookupEvent::Finished { .. }))
+        );
+        s.spawner.release();
+        let (summary, _) = s.finish();
+        assert_eq!(summary.matched, 1);
+        assert_eq!(s.items("t1"), ["done"]);
+        assert_eq!(s.job_tracks(), ["t1"]);
+    }
+
+    #[test]
+    fn a_running_item_without_the_fingerprint_is_followed_by_one() {
+        let s = setup_planned(&[("t1", None)]);
+        s.bitrate_only(2);
+        s.user_queues(&["t1"]);
+        let started = s.start(&["t1"]);
+        assert_eq!(started.fingerprint_first, 1);
+        assert_eq!(s.items("t1"), ["running", "pending"]);
+        // A slot is free, but never two items for one Track at once.
+        assert_eq!(s.job_tracks(), ["t1"]);
+        s.spawner.release();
+        assert_eq!(
+            s.fingerprint("t1"),
+            None,
+            "the user's item had no Fingerprint"
+        );
+        assert_eq!(
+            s.jobs(),
+            [
+                ("t1".to_owned(), syncbox_plan(&[Aspect::Bitrate])),
+                ("t1".to_owned(), fingerprint_only()),
+            ]
+        );
+        s.spawner.release();
+        let (summary, _) = s.finish();
+        assert_eq!(summary.matched, 1);
+        assert_eq!(s.items("t1"), ["done", "done"]);
+    }
+
+    #[test]
+    fn queued_items_stored_in_the_older_form_are_handled_too() {
+        let s = setup_planned(&[("u0", None), ("u1", None), ("t1", None), ("t2", None)]);
+        s.bitrate_only(1);
+        s.user_queues(&["u0", "u1"]);
+        lock(&s.db)
+            .execute_batch(
+                "INSERT INTO sb_analysis_queue (track_id, status, queued_at, engines, aspects, position)
+                     VALUES ('t1', 'pending', 1, '[\"syncbox\"]', '[\"bitrate\"]',
+                             (SELECT MAX(position) + 1 FROM sb_analysis_queue));
+                 INSERT INTO sb_analysis_queue (track_id, status, queued_at, position)
+                     VALUES ('t2', 'pending', 1,
+                             (SELECT MAX(position) + 1 FROM sb_analysis_queue));",
+            )
+            .unwrap();
+        s.start(&["t1", "t2"]);
+        assert_eq!(s.items("t1"), ["pending"]);
+        assert_eq!(s.items("t2"), ["pending"]);
+        assert_eq!(
+            s.stored_plan("t2"),
+            None,
+            "it already computes the Fingerprint"
+        );
+        for _ in 0..4 {
+            s.spawner.release();
+        }
+        assert_eq!(s.job_tracks(), ["u0", "t1", "t2", "u1"]);
+        let jobs = s.jobs();
+        assert_eq!(
+            jobs[1].1,
+            syncbox_plan(&[Aspect::Bitrate, Aspect::Fingerprint])
+        );
+        let everything: Plan = crate::analysis::queue::stored_plan(None, None, None)
+            .into_iter()
+            .map(|e| (e.engine, e.aspects))
+            .collect();
+        assert_eq!(jobs[2].1, everything, "it runs as it always would");
+        let (summary, _) = s.finish();
+        assert_eq!(summary.matched, 2);
+    }
+
+    #[test]
+    fn stopping_never_cancels_an_item_the_user_queued() {
+        let s = setup_planned(&[("u0", None), ("t1", None), ("t2", None)]);
+        s.bitrate_only(1);
+        s.user_queues(&["u0", "t1"]);
+        s.start(&["u0", "t1", "t2"]);
+        // u0 runs without the Fingerprint: it gets a follow-up.
+        assert_eq!(s.items("u0"), ["running", "pending"]);
+        s.lookup.stop();
+        let (summary, _) = s.finish();
+        assert_eq!((summary.left, summary.is_canceled), (3, true));
+        assert_eq!(s.items("u0"), ["running", "canceled"], "the follow-up");
+        assert_eq!(s.items("t2"), ["canceled"]);
+        assert_eq!(s.items("t1"), ["pending"], "the user's item stays");
+        assert!(lock(&s.spawner.kills).is_empty());
+        s.spawner.release();
+        s.spawner.release();
+        assert_eq!(
+            s.jobs()[1],
+            (
+                "t1".to_owned(),
+                syncbox_plan(&[Aspect::Bitrate, Aspect::Fingerprint])
+            ),
+            "it keeps the Fingerprint"
+        );
+        assert!(s.sent().is_empty());
+    }
+
+    #[test]
+    fn a_paused_queue_stays_paused_and_progress_says_so_until_resumed() {
+        let s = setup(&[("u1", None), ("t1", None), ("t2", Some("known"))]);
+        s.one_at_a_time();
+        // The user pauses with items queued.
+        s.queue.store(&strings(&["u1"]), false).unwrap();
+        s.queue.control(QueueAction::Pause).unwrap();
+        s.start(&["t1", "t2"]);
+        assert_eq!(s.queue_state(), "paused");
+        let first = s.progress(|_| true);
+        assert!(first.queue_paused);
+        // t2 has a Fingerprint, so it is looked up anyway.
+        let after_t2 = s.progress(|p| p.done == 1);
+        assert_eq!((after_t2.fingerprinting, after_t2.queue_paused), (1, true));
+        assert!(
+            s.quiet()
+                .iter()
+                .all(|e| !matches!(e, LookupEvent::Finished { .. })),
+            "the run waits for t1"
+        );
+        assert!(s.job_tracks().is_empty(), "nothing ran");
+        assert!(s.lookup.status().unwrap().progress.unwrap().queue_paused);
+
+        s.queue.control(QueueAction::Resume).unwrap();
+        s.progress(|p| !p.queue_paused);
+        let (summary, tracks) = s.finish();
+        assert_eq!((summary.matched, tracks), (2, vec!["t1".to_owned()]));
+        assert_eq!(s.job_tracks(), ["t1", "u1"]);
+    }
+
+    #[test]
+    fn progress_drops_the_pause_note_right_after_resume() {
+        let s = setup_held(&[("t1", None)]);
+        s.one_at_a_time();
+        s.queue.store(&strings(&["t1"]), false).unwrap();
+        s.queue.control(QueueAction::Pause).unwrap();
+        s.start(&["t1"]);
+        assert!(s.progress(|_| true).queue_paused);
+        s.queue.control(QueueAction::Resume).unwrap();
+        // t1 runs, held, so only the Resume changed progress.
+        let resumed = s.progress(|_| true);
+        assert_eq!((resumed.queue_paused, resumed.fingerprinting), (false, 1));
+        // Paused again while t1 runs: the run is held up again.
+        s.queue.control(QueueAction::Pause).unwrap();
+        assert!(s.progress(|_| true).queue_paused);
+        s.spawner.release();
+        let (summary, _) = s.finish();
+        assert_eq!(summary.matched, 1);
+    }
+
+    #[test]
+    fn progress_follows_the_queue_while_ready_tracks_are_looked_up() {
+        let s = setup(&[
+            ("u1", None),
+            ("t1", None),
+            ("t2", Some("known")),
+            ("t3", Some("known")),
+            ("t4", Some("known")),
+        ]);
+        let (release, gate): (Sender<()>, _) = channel();
+        let s = over_with(
+            s.db,
+            FAST,
+            Some(gate),
+            false,
+            FakeSpawner::new(fingerprinted),
+        );
+        s.queue.store(&strings(&["u1"]), false).unwrap();
+        s.queue.control(QueueAction::Pause).unwrap();
+        s.start(&["t1", "t2", "t3", "t4"]);
+        assert!(s.progress(|_| true).queue_paused);
+        while s.sent().is_empty() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Resumed during t2's request, with t3 and t4 still ready.
+        s.queue.control(QueueAction::Resume).unwrap();
+        release.send(()).unwrap();
+        let after_t2 = s.progress(|p| p.done == 1);
+        assert_eq!(
+            (
+                after_t2.queue_paused,
+                after_t2.fingerprinting,
+                after_t2.left
+            ),
+            (false, 0, 3)
+        );
+        for _ in 0..3 {
+            release.send(()).unwrap();
+        }
+        let (summary, tracks) = s.finish();
+        assert_eq!(summary.matched, 4);
+        assert_eq!(tracks, ["t3", "t4", "t1"], "t1 goes after those ready");
+    }
+
+    #[test]
+    fn progress_follows_the_queue_while_waiting_to_try_again() {
+        let s = setup(&[("u1", None), ("t1", None), ("t2", Some("offline"))]);
+        let slow = Backoff {
+            first: Duration::from_secs(60),
+            waits: 3,
+        };
+        let s = over(s.db, slow, None);
+        s.queue.store(&strings(&["u1"]), false).unwrap();
+        s.queue.control(QueueAction::Pause).unwrap();
+        s.start(&["t1", "t2"]);
+        assert!(s.progress(|p| p.waiting.is_some()).queue_paused);
+        s.queue.control(QueueAction::Resume).unwrap();
+        let resumed = s.progress(|p| !p.queue_paused && p.fingerprinting == 0);
+        assert!(resumed.waiting.is_some(), "the wait goes on");
+        assert_eq!(s.sent(), ["offline"], "and nothing is sent early");
+        s.lookup.stop();
+        let (summary, _) = s.finish();
+        assert_eq!((summary.left, summary.is_canceled), (2, true));
+    }
+
+    #[test]
+    fn a_pause_left_on_an_idle_queue_is_lifted_by_a_lookup() {
+        let s = setup(&[("t1", None)]);
+        s.queue.control(QueueAction::Pause).unwrap();
+        let paused = || crate::analysis::settings::paused(&lock(&s.db));
+        assert!(paused());
+        let (_, summary, _) = s.run(&["t1"]);
+        assert_eq!(summary.matched, 1);
+        assert!(!paused(), "the pause was lifted");
+        assert_eq!(s.job_tracks(), ["t1"]);
+    }
+
+    #[test]
+    fn a_paused_queue_holding_nothing_up_is_not_mentioned() {
+        let s = setup(&[("u1", None), ("t1", Some("known"))]);
+        s.one_at_a_time();
+        s.queue.store(&strings(&["u1"]), false).unwrap();
+        s.queue.control(QueueAction::Pause).unwrap();
+        s.start(&["t1"]);
+        loop {
+            match s.next() {
+                LookupEvent::Progress { progress } => assert!(!progress.queue_paused),
+                LookupEvent::Finished { summary } => {
+                    assert_eq!(summary.matched, 1);
+                    break;
+                }
+                LookupEvent::Track { .. } => {}
+            }
+        }
+        assert_eq!(s.queue_state(), "paused");
     }
 }

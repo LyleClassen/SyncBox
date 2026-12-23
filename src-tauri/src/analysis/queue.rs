@@ -35,8 +35,8 @@ use super::settings::{self, AnalysisSettings};
 use super::worker::{EngineAspects, Job, Outcome};
 use super::{Aspect, Phase, now_ms};
 use crate::library::local_db::{
-    self, ClaimedItem, Enqueued, FinishedItem, NewHistory, NewPhaseTiming, NewResult, QueueMove,
-    QueuedTrack, WantedEngine,
+    self, ActiveItem, ClaimedItem, Enqueued, FinishedItem, NewHistory, NewPhaseTiming, NewResult,
+    QueueMove, QueuedTrack, WantedEngine,
 };
 use crate::library::track_file::FileCheck;
 
@@ -145,8 +145,8 @@ pub struct AnalysisQueue {
     /// Set between [`Self::abandon`] and [`Self::resume_after_clear`]:
     /// nothing new is claimed.
     suspended: AtomicBool,
-    /// Told that a Queue Item may have ended, with no queue lock held. See
-    /// [`Self::on_item_ended`].
+    /// Told that a Queue Item may have ended, or the queue was paused or
+    /// resumed, with no queue lock held. See [`Self::on_item_ended`].
     item_ended: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
@@ -195,49 +195,132 @@ impl AnalysisQueue {
         })
     }
 
-    /// Calls `f` whenever a Queue Item may have ended: done, failed, killed,
-    /// canceled or removed. It says nothing about which, so the listener
-    /// reads the queue itself. It is called with no queue lock held, so it
-    /// may lock its own state, but it must not wait on anything that calls
-    /// into the queue. Only the first listener set is kept.
+    /// Calls `f` whenever a Queue Item may have ended (done, failed, killed,
+    /// canceled or removed), or the queue was paused or resumed. It says
+    /// nothing about which, so the listener reads the queue itself. It is
+    /// called with no queue lock held, so it may lock its own state, but it
+    /// must not wait on anything that calls into the queue. Only the first
+    /// listener set is kept.
     pub fn on_item_ended(&self, f: impl Fn() + Send + Sync + 'static) {
         if self.item_ended.set(Box::new(f)).is_err() {
             log::warn!("The Analysis Queue already has an item-ended listener");
         }
     }
 
-    /// Tells the listener a Queue Item may have ended. Call with no queue
-    /// lock held.
+    /// Tells the listener a Queue Item may have ended, or the queue was
+    /// paused or resumed. Call with no queue lock held.
     fn ended(&self) {
         if let Some(f) = self.item_ended.get() {
             f();
         }
     }
 
-    /// Queues the `syncbox` Fingerprint alone for these Tracks, whatever
-    /// Settings say, and starts what Parallelism allows. Settings are
-    /// neither read for Engines nor changed. A Track already pending or
-    /// running keeps its item, which is returned with `is_new: false`.
-    /// Results already stored are ignored, so pass only Tracks without a
-    /// Fingerprint.
+    /// Gets the `syncbox` Fingerprint computed for these Tracks, whatever
+    /// Settings say, ahead of other queued work, and starts what Parallelism
+    /// allows. Settings are neither read for Engines nor changed. Results
+    /// already stored are ignored, so pass only Tracks without a Fingerprint.
+    ///
+    /// For each Track, in order:
+    /// - A pending item gets the Fingerprint added to its plan if it lacks
+    ///   it, keeping the rest, and moves forward. It is returned with
+    ///   `is_new: false`.
+    /// - A running item that computes the Fingerprint is left as it is, and
+    ///   returned with `is_new: false`.
+    /// - Otherwise a new item with the Fingerprint alone is queued, at the
+    ///   front. Behind a running item, it waits for that one to end.
+    ///
+    /// The pending items in `ahead` (the ones a lookup already waits for)
+    /// stay first, in their queue order, then these Tracks' items in this
+    /// order, then everything else. Running items aren't touched. A paused
+    /// queue stays paused, unless nothing was queued ([`wake_if_idle`]).
     pub fn fingerprint(
         self: &Arc<Self>,
         track_ids: &[String],
+        ahead: &[i64],
     ) -> Result<Vec<QueuedTrack>, QueueError> {
-        let Some(syncbox) = super::engine::engine("syncbox") else {
-            return Ok(Vec::new());
-        };
-        let wanted = [WantedEngine {
-            id: syncbox.id().into(),
-            version: syncbox.version().into(),
+        use std::collections::HashMap;
+        let fingerprint_alone = [EngineAspects {
+            engine: "syncbox".into(),
             aspects: vec![Aspect::Fingerprint],
         }];
-        let (enqueued, items) = {
+        let (items, changed) = {
             let mut conn = lock(&self.db);
-            wake_if_idle(&conn)?;
-            local_db::enqueue_analysis_items(&mut conn, track_ids, &wanted, true, now_ms())?
+            let tx = conn.transaction()?;
+            wake_if_idle(&tx)?;
+            let known = local_db::known_track_ids(&tx)?;
+            // A Track has at most one pending item, plus maybe one running.
+            let mut pending: HashMap<String, ActiveItem> = HashMap::new();
+            let mut running: HashMap<String, ActiveItem> = HashMap::new();
+            for item in local_db::active_analysis_items(&tx)? {
+                let by_track = if item.is_running {
+                    &mut running
+                } else {
+                    &mut pending
+                };
+                by_track.entry(item.track_id.clone()).or_insert(item);
+            }
+            let ahead: HashSet<i64> = ahead.iter().copied().collect();
+            // The lookup's own items keep their order among themselves.
+            let mut first: Vec<(Option<i64>, i64)> = pending
+                .values()
+                .filter(|p| ahead.contains(&p.item_id))
+                .map(|p| (p.position, p.item_id))
+                .collect();
+            first.sort_unstable();
+            let mut first: Vec<i64> = first.into_iter().map(|(_, id)| id).collect();
+            let now = now_ms();
+            let mut items = Vec::new();
+            let mut changed = false;
+            let mut seen = HashSet::new();
+            for id in track_ids {
+                if !seen.insert(id.as_str()) || !known.contains(id) {
+                    continue;
+                }
+                let existing = if let Some(item) = pending.get(id) {
+                    let mut plan = stored_plan(
+                        item.engine_aspects.as_deref(),
+                        item.engines.as_deref(),
+                        item.aspects.as_deref(),
+                    );
+                    if !computes_fingerprint(&plan) {
+                        add_fingerprint(&mut plan);
+                        changed |= local_db::set_pending_plan(&tx, item.item_id, &plan)?;
+                    }
+                    first.push(item.item_id);
+                    Some(item.item_id)
+                } else {
+                    running
+                        .get(id)
+                        .filter(|item| {
+                            computes_fingerprint(&stored_plan(
+                                item.engine_aspects.as_deref(),
+                                item.engines.as_deref(),
+                                item.aspects.as_deref(),
+                            ))
+                        })
+                        .map(|item| item.item_id)
+                };
+                let (item_id, is_new) = match existing {
+                    Some(item_id) => (item_id, false),
+                    None => {
+                        let item_id =
+                            local_db::insert_pending_item(&tx, id, &fingerprint_alone, now)?;
+                        changed = true;
+                        first.push(item_id);
+                        (item_id, true)
+                    }
+                };
+                items.push(QueuedTrack {
+                    track_id: id.clone(),
+                    item_id,
+                    is_new,
+                });
+            }
+            changed |= local_db::put_pending_first(&tx, &first)?;
+            tx.commit()?;
+            (items, changed)
         };
-        if enqueued.queued > 0 {
+        if changed {
             (self.on_changed)(QueueChange::All);
         }
         self.pump();
@@ -383,6 +466,8 @@ impl AnalysisQueue {
                     settings::set_paused(&conn, action == QueueAction::Pause)?;
                     drop(conn);
                     (self.on_changed)(QueueChange::Summary);
+                    // A lookup says when a paused queue holds it up.
+                    self.ended();
                     return Ok(0);
                 }
                 QueueAction::Stop => local_db::cancel_pending_analysis(&conn, now_ms())?,
@@ -664,14 +749,28 @@ fn wake_if_idle(conn: &Connection) -> rusqlite::Result<()> {
 /// registered here keeps every listed Aspect, so the worker still answers
 /// that it doesn't know it.
 pub(crate) fn plan(item: &ClaimedItem) -> Vec<EngineAspects> {
-    if let Some(plan) = &item.engine_aspects {
-        return plan.clone();
+    stored_plan(
+        item.engine_aspects.as_deref(),
+        item.engines.as_deref(),
+        item.aspects.as_deref(),
+    )
+}
+
+/// [`plan`] from a Queue Item's stored columns: its plan, or else the old
+/// shape's Engines and Aspects.
+pub(crate) fn stored_plan(
+    engine_aspects: Option<&[EngineAspects]>,
+    engines_only: Option<&[String]>,
+    aspects_only: Option<&[Aspect]>,
+) -> Vec<EngineAspects> {
+    if let Some(plan) = engine_aspects {
+        return plan.to_vec();
     }
-    let ids: Vec<String> = item
-        .engines
-        .clone()
-        .unwrap_or_else(|| engines().iter().map(|e| e.id().into()).collect());
-    let aspects = item.aspects.clone().unwrap_or_else(|| Aspect::ALL.to_vec());
+    let ids: Vec<String> = engines_only.map_or_else(
+        || engines().iter().map(|e| e.id().into()).collect(),
+        <[String]>::to_vec,
+    );
+    let aspects = aspects_only.map_or_else(|| Aspect::ALL.to_vec(), <[Aspect]>::to_vec);
     ids.into_iter()
         .filter_map(|id| {
             let aspects: Vec<Aspect> = match super::engine::engine(&id) {
@@ -688,6 +787,29 @@ pub(crate) fn plan(item: &ClaimedItem) -> Vec<EngineAspects> {
             })
         })
         .collect()
+}
+
+/// Whether this plan asks `syncbox` for the Fingerprint.
+pub(crate) fn computes_fingerprint(plan: &[EngineAspects]) -> bool {
+    plan.iter()
+        .any(|e| e.engine == "syncbox" && e.aspects.contains(&Aspect::Fingerprint))
+}
+
+/// Adds the `syncbox` Fingerprint to this plan, keeping the rest: to its
+/// `syncbox` entry, or as a new entry at the end.
+fn add_fingerprint(plan: &mut Vec<EngineAspects>) {
+    match plan.iter_mut().find(|e| e.engine == "syncbox") {
+        Some(e) => {
+            e.aspects = Aspect::ALL
+                .into_iter()
+                .filter(|a| e.aspects.contains(a) || *a == Aspect::Fingerprint)
+                .collect();
+        }
+        None => plan.push(EngineAspects {
+            engine: "syncbox".into(),
+            aspects: vec![Aspect::Fingerprint],
+        }),
+    }
 }
 
 /// Each enabled, available Engine at its current version, with the Aspects
@@ -2740,7 +2862,7 @@ mod tests {
         s.with_pairs(&[], &[]);
         let before = s.queue.settings().unwrap();
         s.queue.enqueue(&ids(&["t2"]), false).unwrap_err();
-        let items = s.queue.fingerprint(&ids(&["t1", "t1"])).unwrap();
+        let items = s.queue.fingerprint(&ids(&["t1", "t1"]), &[]).unwrap();
         assert_eq!(items.len(), 1);
         assert!(items[0].is_new);
         assert_eq!(items[0].item_id, s.item("t1"));
@@ -2750,10 +2872,54 @@ mod tests {
         );
         assert_eq!(s.queue.settings().unwrap(), before);
         // Already running: the same item comes back.
-        let again = s.queue.fingerprint(&ids(&["t1"])).unwrap();
+        let again = s.queue.fingerprint(&ids(&["t1"]), &[]).unwrap();
         assert_eq!(
             (again[0].item_id, again[0].is_new),
             (items[0].item_id, false)
+        );
+    }
+
+    #[test]
+    fn fingerprints_go_first_after_those_already_ahead() {
+        let spawner = FakeSpawner::holding();
+        let s = setup(&["u1", "u2", "u3", "t1", "t2", "t3", "t4"], spawner.clone());
+        s.set_parallelism(1);
+        s.queue
+            .enqueue(&ids(&["u1", "u2", "u3", "t2"]), false)
+            .unwrap();
+        assert_eq!(spawner.job_tracks(), ["u1"]);
+        let first = s.queue.fingerprint(&ids(&["t3", "t1"]), &[]).unwrap();
+        assert_eq!(s.queued(), ["t3", "t1", "u2", "u3", "t2"]);
+        let ahead: Vec<i64> = first.iter().rev().map(|i| i.item_id).collect();
+        // The ones already ahead keep their order, whatever order they are
+        // given in; a user's item is moved up behind them.
+        let second = s.queue.fingerprint(&ids(&["t4", "t2"]), &ahead).unwrap();
+        assert_eq!(s.queued(), ["t3", "t1", "t4", "t2", "u2", "u3"]);
+        assert_eq!(
+            second.iter().map(|i| i.is_new).collect::<Vec<_>>(),
+            [true, false]
+        );
+        assert_eq!(s.running(), 1, "the running item carries on");
+        assert!(lock(&spawner.kills).is_empty());
+    }
+
+    #[test]
+    fn an_item_waits_while_its_track_runs_another() {
+        let spawner = FakeSpawner::holding();
+        let s = setup(&["t1", "t2"], spawner.clone());
+        s.with_pairs(&["syncbox"], &[("syncbox", Aspect::Bitrate)]);
+        s.set_parallelism(2);
+        s.queue.enqueue(&ids(&["t1"]), false).unwrap();
+        let items = s.queue.fingerprint(&ids(&["t1"]), &[]).unwrap();
+        assert!(items[0].is_new, "the running item lacks the Fingerprint");
+        assert_eq!(s.queued(), ["t1"]);
+        s.queue.enqueue(&ids(&["t2"]), false).unwrap();
+        assert_eq!(spawner.job_tracks(), ["t1", "t2"], "t2 takes the free slot");
+        spawner.release();
+        assert_eq!(spawner.job_tracks(), ["t1", "t2", "t1"]);
+        assert_eq!(
+            plan_of(&lock(&spawner.jobs)[2]),
+            syncbox(&[Aspect::Fingerprint])
         );
     }
 }
