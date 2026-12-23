@@ -68,6 +68,7 @@ pub fn run() {
             let handle = app.handle().clone();
             app.manage(ReferenceLookup::new(
                 library.shared_db(),
+                queue.clone(),
                 acoustid::app_key().map(|k| Box::new(AcoustId::new(k)) as Box<dyn ReferenceSource>),
                 vec![
                     Box::new(AcousticBrainz::new()) as Box<dyn ValueSource>,

@@ -95,38 +95,47 @@ test("starting says what was left out", () => {
   expect(
     startedMessage({
       queued: 2,
-      withoutFingerprint: 0,
+      fingerprintFirst: 0,
       already: 0,
       answered: 0,
     }),
   ).toBe("Looking up 2 Tracks");
   expect(
     startedMessage({
-      queued: 1,
-      withoutFingerprint: 3,
+      queued: 0,
+      fingerprintFirst: 0,
+      already: 1,
+      answered: 2,
+    }),
+  ).toBe(
+    "Nothing to look up; skipped 2 Tracks already looked up; 1 Track already waiting",
+  );
+});
+
+test("starting counts the Tracks fingerprinted first", () => {
+  expect(
+    startedMessage({
+      queued: 3,
+      fingerprintFirst: 2,
       already: 1,
       answered: 0,
     }),
-  ).toBe(
-    "Looking up 1 Track; skipped 3 Tracks without a Fingerprint (analyse them first); 1 Track already waiting",
-  );
+  ).toBe("Looking up 5 Tracks; 2 fingerprinted first; 1 Track already waiting");
   expect(
     startedMessage({
       queued: 0,
-      withoutFingerprint: 1,
+      fingerprintFirst: 1,
       already: 0,
       answered: 0,
     }),
-  ).toBe(
-    "Nothing to look up; skipped 1 Track without a Fingerprint (analyse it first)",
-  );
+  ).toBe("Looking up 1 Track; 1 fingerprinted first");
 });
 
 test("starting again says how many already have an answer", () => {
   expect(
     startedMessage({
       queued: 1200,
-      withoutFingerprint: 0,
+      fingerprintFirst: 0,
       already: 0,
       answered: 30,
     }),
@@ -136,16 +145,16 @@ test("starting again says how many already have an answer", () => {
 test("looking up again says so", () => {
   const started = {
     queued: 3,
-    withoutFingerprint: 1,
+    fingerprintFirst: 2,
     already: 0,
     answered: 0,
   };
   expect(startedMessage(started, true)).toBe(
-    "Looking up 3 Tracks again; skipped 1 Track without a Fingerprint (analyse it first)",
+    "Looking up 5 Tracks again; 2 fingerprinted first",
   );
-  expect(startedMessage({ ...started, queued: 0 }, true)).toStartWith(
-    "Nothing to look up;",
-  );
+  expect(
+    startedMessage({ ...started, queued: 0, fingerprintFirst: 0 }, true),
+  ).toBe("Nothing to look up");
 });
 
 test("rejecting says how many matches, and what had none", () => {
@@ -159,7 +168,13 @@ test("rejecting says how many matches, and what had none", () => {
 });
 
 test("progress says what is done and left, and why it waits", () => {
-  const progress = { done: 1200, left: 34, waiting: null, isStopping: false };
+  const progress = {
+    done: 1200,
+    left: 34,
+    fingerprinting: 0,
+    waiting: null,
+    isStopping: false,
+  };
   const head = "Looking up recordings: 1,200 done, 34 left";
   expect(lookupProgressLabel(progress)).toBe(head);
   const waiting = { reason: "AcoustID is busy.", seconds: 20 };
@@ -167,6 +182,22 @@ test("progress says what is done and left, and why it waits", () => {
     `${head}. AcoustID is busy. Waiting 20 seconds before the next try.`,
   );
   expect(lookupProgressLabel({ ...progress, waiting, isStopping: true })).toBe(
+    `${head}. Stopping…`,
+  );
+});
+
+test("progress says how many wait for a Fingerprint", () => {
+  const progress = {
+    done: 2,
+    left: 5,
+    fingerprinting: 3,
+    waiting: null,
+    isStopping: false,
+  };
+  const head =
+    "Looking up recordings: 2 done, 5 left, 3 waiting for a Fingerprint";
+  expect(lookupProgressLabel(progress)).toBe(head);
+  expect(lookupProgressLabel({ ...progress, isStopping: true })).toBe(
     `${head}. Stopping…`,
   );
 });
@@ -182,6 +213,7 @@ test("finishing counts each outcome, and says why it stopped", () => {
     withGenres: 0,
     withoutGenres: 0,
     genresFailed: 0,
+    notFingerprinted: 0,
     left: 0,
     isCanceled: false,
     stopped: null,
@@ -202,6 +234,34 @@ test("finishing counts each outcome, and says why it stopped", () => {
   );
 });
 
+test("finishing counts the Tracks that couldn't be fingerprinted", () => {
+  const counts = {
+    matched: 3,
+    noMatch: 1,
+    failed: 0,
+    withValues: 0,
+    withoutValues: 0,
+    valuesFailed: 0,
+    withGenres: 0,
+    withoutGenres: 0,
+    genresFailed: 0,
+    notFingerprinted: 2,
+    left: 0,
+    isCanceled: false,
+    stopped: null,
+  };
+  expect(finishedMessage(counts)).toBe(
+    "Lookup finished: 3 matched, 1 without a match, 2 couldn't be fingerprinted",
+  );
+  expect(finishedMessage({ ...counts, isCanceled: true, left: 1 })).toBe(
+    "Lookup stopped. Before that: 3 matched, 1 without a match, 2 couldn't be fingerprinted. 1 Track left.",
+  );
+  const stopped = "AcoustID refused your user key.";
+  expect(finishedMessage({ ...counts, matched: 0, noMatch: 0, stopped })).toBe(
+    `Lookup stopped: ${stopped} Before that: 0 matched, 0 without a match, 2 couldn't be fingerprinted.`,
+  );
+});
+
 test("finishing says what AcousticBrainz gave, and never counts its failures as failed matches", () => {
   const counts = {
     matched: 3,
@@ -213,6 +273,7 @@ test("finishing says what AcousticBrainz gave, and never counts its failures as 
     withGenres: 0,
     withoutGenres: 0,
     genresFailed: 0,
+    notFingerprinted: 0,
     left: 0,
     isCanceled: false,
     stopped: null,
@@ -249,6 +310,7 @@ test("finishing says what MusicBrainz gave, and never counts its failures as fai
     withGenres: 2,
     withoutGenres: 1,
     genresFailed: 0,
+    notFingerprinted: 0,
     left: 0,
     isCanceled: false,
     stopped: null,

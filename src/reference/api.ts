@@ -18,7 +18,10 @@ export interface ReferenceStatus {
 /** How far the current run is. */
 export interface LookupProgress {
   done: number;
+  /** Includes those waiting for a Fingerprint. */
   left: number;
+  /** Tracks waiting for the Analysis Queue to fingerprint them. */
+  fingerprinting: number;
   /** Set while waiting to try a Track again. */
   waiting: {
     reason: string;
@@ -32,8 +35,8 @@ export interface LookupProgress {
 /** What starting a lookup did. */
 export interface LookupStarted {
   queued: number;
-  /** Left out: they have to be analysed first. */
-  withoutFingerprint: number;
+  /** To be looked up once the Analysis Queue has fingerprinted them. */
+  fingerprintFirst: number;
   /** Already waiting in the current run. */
   already: number;
   /** Left out: looked up before, with an answer. */
@@ -60,6 +63,9 @@ export interface LookupSummary {
   /** Matches whose genres couldn't be fetched, or weren't asked for because
    * MusicBrainz was down; tried again next lookup. */
   genresFailed: number;
+  /** Not looked up because their Fingerprint didn't arrive: its Queue Item
+   * failed, or was killed, removed or canceled. Tried again next lookup. */
+  notFingerprinted: number;
   /** Not looked up because the run ended early. */
   left: number;
   /** The user stopped it. */
