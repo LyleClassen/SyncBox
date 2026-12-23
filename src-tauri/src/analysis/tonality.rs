@@ -1,7 +1,6 @@
 //! The `essentia` Engine's key estimate, in Rust: spectral peaks, a
 //! harmonic pitch class profile (HPCP) and a match against 24 key profiles,
-//! in the style of Essentia's `KeyExtractor`. It shares nothing with the
-//! `oximedia` Engine's key, so the two can be compared.
+//! in the style of Essentia's `KeyExtractor`.
 //!
 //! 1. Resample to 16 kHz ([`mel::resample_to_16k`]).
 //! 2. 4096-sample Hann frames (256 ms), hop 2048; frames quieter than

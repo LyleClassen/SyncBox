@@ -223,6 +223,8 @@ fn migrate(conn: &Connection) -> rusqlite::Result<()> {
          AFTER INSERT ON sb_analysis_queue WHEN NEW.position IS NULL
          BEGIN UPDATE sb_analysis_queue SET position = NEW.id WHERE id = NEW.id; END;",
     )?;
+    // After the columns it reads exist.
+    super::remove_oximedia::remove_oximedia(conn)?;
     Ok(())
 }
 
@@ -987,7 +989,8 @@ pub fn clear_finished_analysis(conn: &Connection) -> rusqlite::Result<usize> {
 /// were queued, with the Engines and Aspects they were queued with. A Track
 /// with several failed items gets its newest back; the older ones are
 /// removed. A Track that is already pending or running is left alone, and
-/// its failed items are removed too. Returns how many were put back.
+/// its failed items are removed too. A failed item with an empty plan is left
+/// failed: there is nothing to retry. Returns how many were put back.
 pub fn retry_failed_analysis(conn: &mut Connection) -> rusqlite::Result<usize> {
     let tx = conn.transaction()?;
     let ids: Vec<i64> = tx
@@ -995,6 +998,8 @@ pub fn retry_failed_analysis(conn: &mut Connection) -> rusqlite::Result<usize> {
             "SELECT MAX(id) FROM sb_analysis_queue
              WHERE status = 'failed' AND track_id NOT IN (
                  SELECT track_id FROM sb_analysis_queue WHERE status IN ('pending', 'running'))
+               -- Not an item left with nothing to do (see `remove_oximedia`).
+               AND COALESCE(engine_aspects, '') <> '[]'
              GROUP BY track_id ORDER BY MAX(id)",
         )?
         .query_map([], |r| r.get(0))?

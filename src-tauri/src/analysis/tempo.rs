@@ -1,7 +1,6 @@
 //! The `essentia` Engine's tempo estimate, in Rust: an onset-strength
 //! envelope, its autocorrelation, and a harmonic sum over a fine BPM grid,
-//! in the style of Essentia's and librosa's classic estimators. It shares
-//! nothing with the `oximedia` Engine's BPM, so the two can be compared.
+//! in the style of Essentia's and librosa's classic estimators.
 //!
 //! 1. Resample to 16 kHz ([`mel::resample_to_16k`]).
 //! 2. 1024-sample Hann frames, hop 128: 125 envelope frames per second.

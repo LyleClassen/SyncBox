@@ -4,8 +4,7 @@
 //! ([`super::mel`]). No Essentia code runs; the name is the model family's.
 //!
 //! It also computes BPM ([`super::tempo`]), key ([`super::tonality`]) and
-//! energy (0–1, [`energy`]) with its own code, which needs no model and
-//! shares nothing with the `oximedia` Engine's BPM, key and energy. The
+//! energy (0–1, [`energy`]) with its own code, which needs no model. The
 //! Engine is still unavailable as a whole when the model is missing.
 //!
 //! Each Aspect is its own step. When one fails (BPM on too-short audio, say)
@@ -15,7 +14,7 @@
 //! Everything runs on the calling thread: rubato and realfft start no
 //! threads, tract is built without `multithread-mm`, and nothing here uses
 //! rayon. So inference uses one thread, as the Analysis Worker expects
-//! ([`super::subprocess::RAYON_THREADS`]).
+//! (ADR-0005).
 
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -310,7 +309,7 @@ mod tests {
         // Never touches the model: the folder doesn't exist.
         let pcm = audio(44_100, 4.0);
         let nowhere = Path::new("Z:/no/model/here");
-        for aspects in [&[Aspect::Loudness][..], &[]] {
+        for aspects in [&[Aspect::Danceability][..], &[]] {
             let mut steps = 0;
             let r = ESSENTIA
                 .analyse(input(&pcm, 44_100, Some(nowhere)), aspects, &mut |_| {
@@ -544,7 +543,7 @@ mod tests {
             let results = ESSENTIA
                 .analyse(
                     input(&pcm, rate, Some(&dir)),
-                    &[Aspect::Loudness, Aspect::Genre],
+                    &[Aspect::Danceability, Aspect::Genre],
                     &mut |s| steps.push(s.to_vec()),
                 )
                 .unwrap();

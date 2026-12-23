@@ -23,22 +23,10 @@ import { toCamelot } from "./camelot";
  */
 export const ANALYSIS_COLUMNS = [
   {
-    id: "oximediaBpm",
-    engine: "oximedia",
-    aspect: "bpm",
-    header: "BPM · oximedia",
-  },
-  {
     id: "essentiaBpm",
     engine: "essentia",
     aspect: "bpm",
     header: "BPM · essentia",
-  },
-  {
-    id: "oximediaKey",
-    engine: "oximedia",
-    aspect: "key",
-    header: "Key · oximedia",
   },
   {
     id: "essentiaKey",
@@ -53,34 +41,10 @@ export const ANALYSIS_COLUMNS = [
     header: "Bitrate · syncbox",
   },
   {
-    id: "oximediaEnergy",
-    engine: "oximedia",
-    aspect: "energy",
-    header: "Energy · oximedia",
-  },
-  {
     id: "essentiaEnergy",
     engine: "essentia",
     aspect: "energy",
     header: "Energy · essentia",
-  },
-  {
-    id: "oximediaLoudness",
-    engine: "oximedia",
-    aspect: "loudness",
-    header: "Loudness · oximedia",
-  },
-  {
-    id: "oximediaDynamics",
-    engine: "oximedia",
-    aspect: "dynamics",
-    header: "Dynamics · oximedia",
-  },
-  {
-    id: "oximediaGenre",
-    engine: "oximedia",
-    aspect: "genre",
-    header: "Genre · oximedia",
   },
   {
     id: "essentiaGenre",
@@ -131,6 +95,19 @@ export const OPTIONAL_COLUMNS = [
   MATCH_COLUMN,
 ] as const;
 export type OptionalColumnId = (typeof OPTIONAL_COLUMNS)[number]["id"];
+
+/**
+ * The remembered optional columns that still exist. Anything else (an id
+ * from an older SyncBox, or a value that isn't a list) is dropped.
+ */
+export function knownOptionalColumns(parsed: unknown): Set<OptionalColumnId> {
+  const known = new Set<string>(OPTIONAL_COLUMNS.map((c) => c.id));
+  return new Set(
+    Array.isArray(parsed)
+      ? parsed.filter((id): id is OptionalColumnId => known.has(id))
+      : [],
+  );
+}
 
 /**
  * Analysed values by column, formatted like the Rekordbox ones (BPM as BPM,
@@ -293,9 +270,6 @@ function analysed(
     case "energy":
       // 0–1, shown 1–10 as mixxxa did.
       return [String(Math.round(value * 9 + 1)), value];
-    case "loudness":
-    case "dynamics":
-      return [`${value.toFixed(1)} dB`, value];
     default:
       return ["", null];
   }

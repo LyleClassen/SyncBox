@@ -77,7 +77,7 @@ describe("phaseLabel", () => {
     expect(analysing(["bpm", "key", "genre"])).toBe(
       "Analysing BPM, Key, Genre with essentia",
     );
-    expect(analysing(["loudness"])).toBe("Analysing Loudness with essentia");
+    expect(analysing(["energy"])).toBe("Analysing Energy with essentia");
     expect(analysing([])).toBe("Analysing with essentia");
   });
 

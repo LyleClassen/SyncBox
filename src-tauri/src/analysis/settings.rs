@@ -280,16 +280,10 @@ mod tests {
         }
     }
 
-    const ALL_ENGINES: [&str; 3] = ["oximedia", "syncbox", "essentia"];
+    const ALL_ENGINES: [&str; 2] = ["syncbox", "essentia"];
 
     /// Every pair the registry supports, in canonical order.
-    const ALL_PAIRS: [(&str, Aspect); 12] = [
-        ("oximedia", Bpm),
-        ("oximedia", Key),
-        ("oximedia", Energy),
-        ("oximedia", Loudness),
-        ("oximedia", Dynamics),
-        ("oximedia", Genre),
+    const ALL_PAIRS: [(&str, Aspect); 6] = [
         ("syncbox", Bitrate),
         ("syncbox", Fingerprint),
         ("essentia", Bpm),
@@ -495,13 +489,70 @@ mod tests {
             AnalysisSettings::read(&conn, 8).unwrap(),
             settings(
                 &ALL_ENGINES,
-                &[
-                    ("oximedia", Genre),
-                    ("syncbox", Fingerprint),
-                    ("essentia", Genre)
-                ],
+                &[("syncbox", Fingerprint), ("essentia", Genre)],
                 2
             )
+        );
+    }
+
+    #[test]
+    fn settings_from_before_oximedia_was_removed_still_load() {
+        // Current keys: oximedia and its Aspects go, every other choice stays.
+        let conn = synced_db(&[]);
+        store_old(
+            &conn,
+            r#"["oximedia","essentia"]"#,
+            r#"[{"engine":"oximedia","aspect":"bpm"},
+                {"engine":"oximedia","aspect":"loudness"},
+                {"engine":"oximedia","aspect":"dynamics"},
+                {"engine":"essentia","aspect":"genre"}]"#,
+        );
+        write_setting(
+            &conn,
+            ADDED_PAIRS_KEY,
+            r#"[{"engine":"syncbox","aspect":"fingerprint"}]"#,
+        )
+        .unwrap();
+        write_setting(&conn, PARALLELISM_KEY, "3").unwrap();
+        assert_eq!(
+            AnalysisSettings::read(&conn, 8).unwrap(),
+            settings(&["essentia"], &[("essentia", Genre)], 3)
+        );
+
+        // Legacy keys.
+        let conn = synced_db(&[]);
+        write_setting(&conn, LEGACY_ENGINES_KEY, r#"["oximedia","syncbox"]"#).unwrap();
+        write_setting(&conn, LEGACY_ASPECTS_KEY, r#"["loudness","bitrate"]"#).unwrap();
+        assert_eq!(
+            AnalysisSettings::read(&conn, 8).unwrap(),
+            settings(
+                &["syncbox"],
+                &[("syncbox", Bitrate), ("syncbox", Fingerprint)],
+                2
+            )
+        );
+
+        // Only oximedia was on, in either format: Analyse is turned off.
+        let conn = synced_db(&[]);
+        store_old(
+            &conn,
+            r#"["oximedia"]"#,
+            r#"[{"engine":"oximedia","aspect":"loudness"}]"#,
+        );
+        let s = AnalysisSettings::read(&conn, 8).unwrap();
+        assert!(s.engines.is_empty());
+        assert_eq!(
+            s.nothing_to_analyse(),
+            Some("No Engine is turned on in Settings.")
+        );
+        let conn = synced_db(&[]);
+        write_setting(&conn, LEGACY_ENGINES_KEY, r#"["oximedia"]"#).unwrap();
+        write_setting(&conn, LEGACY_ASPECTS_KEY, r#"["bpm","dynamics"]"#).unwrap();
+        assert_eq!(
+            AnalysisSettings::read(&conn, 8)
+                .unwrap()
+                .nothing_to_analyse(),
+            Some("No Engine is turned on in Settings.")
         );
     }
 

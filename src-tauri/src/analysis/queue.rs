@@ -473,7 +473,7 @@ fn wake_if_idle(conn: &Connection) -> rusqlite::Result<()> {
 /// supports, leaving out an Engine that supports none. An Engine id not
 /// registered here keeps every listed Aspect, so the worker still answers
 /// that it doesn't know it.
-fn plan(item: &ClaimedItem) -> Vec<EngineAspects> {
+pub(crate) fn plan(item: &ClaimedItem) -> Vec<EngineAspects> {
     if let Some(plan) = &item.engine_aspects {
         return plan.clone();
     }
@@ -1820,16 +1820,16 @@ mod tests {
         let spawner = FakeSpawner::holding();
         let s = setup(&["t1"], spawner.clone());
         s.with_pairs(
-            &["oximedia", "syncbox"],
+            &["syncbox", "essentia"],
             &[
-                ("oximedia", Aspect::Bpm),
-                ("oximedia", Aspect::Key),
                 ("syncbox", Aspect::Fingerprint),
+                ("essentia", Aspect::Bpm),
+                ("essentia", Aspect::Key),
             ],
         );
-        let oximedia = current_version("oximedia");
-        store_engine_result(&s, "oximedia", "t1", "bpm", oximedia);
-        store_engine_result(&s, "oximedia", "t1", "key", oximedia);
+        let essentia = current_version("essentia");
+        store_engine_result(&s, "essentia", "t1", "bpm", essentia);
+        store_engine_result(&s, "essentia", "t1", "key", essentia);
         s.queue.enqueue(&ids(&["t1"]), false).unwrap();
         assert_eq!(
             job_aspects(&spawner),
@@ -1851,22 +1851,24 @@ mod tests {
         assert!(spawner.job_tracks().is_empty());
     }
 
-    /// Every oximedia Aspect but genre, plus essentia's genre.
-    const OXIMEDIA_BUT_GENRE: [(&str, Aspect); 6] = [
-        ("oximedia", Aspect::Bpm),
-        ("oximedia", Aspect::Key),
-        ("oximedia", Aspect::Energy),
-        ("oximedia", Aspect::Loudness),
-        ("oximedia", Aspect::Dynamics),
-        ("essentia", Aspect::Genre),
+    /// Every essentia Aspect but genre, plus syncbox's bitrate.
+    const ESSENTIA_BUT_GENRE: [(&str, Aspect); 4] = [
+        ("syncbox", Aspect::Bitrate),
+        ("essentia", Aspect::Bpm),
+        ("essentia", Aspect::Key),
+        ("essentia", Aspect::Energy),
     ];
-    const OXIMEDIA_OTHER_ASPECTS: [Aspect; 5] = [
-        Aspect::Bpm,
-        Aspect::Key,
-        Aspect::Energy,
-        Aspect::Loudness,
-        Aspect::Dynamics,
-    ];
+    const ESSENTIA_OTHER_ASPECTS: [Aspect; 3] = [Aspect::Bpm, Aspect::Key, Aspect::Energy];
+
+    /// What [`ESSENTIA_BUT_GENRE`] plans: essentia only where its model is
+    /// present.
+    fn essentia_but_genre_plan() -> Plan {
+        let mut expected = only("syncbox", &[Aspect::Bitrate]);
+        if essentia_available() {
+            expected.push(("essentia".into(), ESSENTIA_OTHER_ASPECTS.to_vec()));
+        }
+        expected
+    }
 
     fn essentia_available() -> bool {
         super::super::engine::engine("essentia")
@@ -1878,8 +1880,8 @@ mod tests {
     #[test]
     fn wanted_follows_each_engines_own_pairs() {
         let settings = AnalysisSettings {
-            engines: vec!["oximedia".into(), "essentia".into()],
-            pairs: OXIMEDIA_BUT_GENRE
+            engines: vec!["syncbox".into(), "essentia".into()],
+            pairs: ESSENTIA_BUT_GENRE
                 .iter()
                 .map(|(e, a)| AspectPair::new(e, *a))
                 .collect(),
@@ -1889,39 +1891,44 @@ mod tests {
             .into_iter()
             .map(|w| (w.id, w.aspects))
             .collect();
-        let mut expected = only("oximedia", &OXIMEDIA_OTHER_ASPECTS);
-        // essentia computes genre only where its model is present.
-        if essentia_available() {
-            expected.push(("essentia".into(), vec![Aspect::Genre]));
-        }
-        assert_eq!(plan, expected);
+        assert_eq!(plan, essentia_but_genre_plan());
 
-        // syncbox is on but has no pair turned on, so it's left out; an
-        // Engine turned off is left out whatever its pairs.
-        let settings = AnalysisSettings {
-            engines: vec!["syncbox".into(), "essentia".into()],
-            ..settings
+        // syncbox turned off is left out whatever its pairs.
+        let off = AnalysisSettings {
+            engines: vec!["essentia".into()],
+            ..settings.clone()
         };
-        let plan: Vec<String> = wanted(&settings).into_iter().map(|w| w.id).collect();
-        let expected: Vec<String> = if essentia_available() {
+        let plan: Vec<String> = wanted(&off).into_iter().map(|w| w.id).collect();
+        let essentia_only: Vec<String> = if essentia_available() {
             vec!["essentia".into()]
         } else {
             vec![]
         };
-        assert_eq!(plan, expected);
+        assert_eq!(plan, essentia_only);
+
+        // syncbox is on but has no pair turned on, so it's left out.
+        let no_pair = AnalysisSettings {
+            pairs: settings
+                .pairs
+                .into_iter()
+                .filter(|p| p.engine != "syncbox")
+                .collect(),
+            ..settings
+        };
+        let plan: Vec<String> = wanted(&no_pair).into_iter().map(|w| w.id).collect();
+        assert_eq!(plan, essentia_only);
     }
 
     #[test]
     fn turning_off_one_engines_aspect_leaves_its_others_running() {
         let spawner = FakeSpawner::holding();
         let s = setup(&["t1"], spawner.clone());
-        s.with_pairs(&["oximedia", "essentia"], &OXIMEDIA_BUT_GENRE);
+        s.with_pairs(&["syncbox", "essentia"], &ESSENTIA_BUT_GENRE);
         s.queue.enqueue(&ids(&["t1"]), false).unwrap();
-        let mut expected = only("oximedia", &OXIMEDIA_OTHER_ASPECTS);
-        if essentia_available() {
-            expected.push(("essentia".into(), vec![Aspect::Genre]));
-        }
-        assert_eq!(job_aspects(&spawner), [("t1".into(), expected)]);
+        assert_eq!(
+            job_aspects(&spawner),
+            [("t1".into(), essentia_but_genre_plan())]
+        );
     }
 
     #[test]

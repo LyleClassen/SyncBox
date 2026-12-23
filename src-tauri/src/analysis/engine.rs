@@ -5,7 +5,6 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use super::essentia::ESSENTIA;
-use super::oximedia::OXIMEDIA;
 use super::syncbox::SYNCBOX;
 use super::{Aspect, AspectValue};
 
@@ -49,7 +48,7 @@ pub struct Input<'a> {
 /// It may call `step` with the Aspects it is starting on, so the queue can
 /// show them; an Engine that never calls it shows every requested Aspect.
 pub trait Engine: Send + Sync {
-    /// Stable id, stored with every result (e.g. `oximedia`).
+    /// Stable id, stored with every result (e.g. `essentia`).
     fn id(&self) -> &'static str;
     /// The crate version plus the adapter's own version, stored with every
     /// result so a changed Engine's results can be told apart.
@@ -77,7 +76,7 @@ pub trait Engine: Send + Sync {
     ) -> Result<Vec<AspectResult>, EngineError>;
 }
 
-static ENGINES: [&dyn Engine; 3] = [&OXIMEDIA, &SYNCBOX, &ESSENTIA];
+static ENGINES: [&dyn Engine; 2] = [&SYNCBOX, &ESSENTIA];
 
 /// Every Engine SyncBox has. Adding a crate means adding its adapter here.
 pub fn engines() -> &'static [&'static dyn Engine] {
@@ -93,20 +92,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn registry_has_oximedia_syncbox_and_essentia() {
-        let e = engine("oximedia").expect("oximedia is registered");
-        assert_eq!(
-            e.aspects(),
-            &[
-                Aspect::Bpm,
-                Aspect::Key,
-                Aspect::Energy,
-                Aspect::Loudness,
-                Aspect::Dynamics,
-                Aspect::Genre
-            ]
-        );
-        assert!(e.version().starts_with("0.2.1+"));
+    fn registry_has_syncbox_and_essentia() {
+        assert_eq!(engines().len(), 2);
         let s = engine("syncbox").expect("syncbox is registered");
         assert_eq!(s.aspects(), &[Aspect::Bitrate, Aspect::Fingerprint]);
         assert_eq!(
@@ -127,6 +114,7 @@ mod tests {
         assert!(g.needs_pcm(&[Aspect::Energy]));
         assert!(g.needs_pcm(&[Aspect::Genre]));
         assert!(g.licence().is_some_and(|l| l.contains("CC BY-NC-SA 4.0")));
+        assert!(engine("oximedia").is_none());
         assert!(engine("nope").is_none());
     }
 

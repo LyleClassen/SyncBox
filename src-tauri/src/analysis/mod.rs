@@ -12,7 +12,6 @@ pub mod events;
 pub mod fingerprint;
 pub mod key;
 pub mod mel;
-pub mod oximedia;
 pub mod protocol;
 pub mod queue;
 pub mod settings;
@@ -38,10 +37,6 @@ pub enum Aspect {
     Bitrate,
     /// 0–1: how loud the Track is moment to moment.
     Energy,
-    /// Integrated loudness, in dBFS.
-    Loudness,
-    /// Dynamic range (the crest factor), in dB.
-    Dynamics,
     /// No Engine computes it yet, so Settings shows it as unavailable.
     Danceability,
     /// Up to five ranked labels, highest confidence first.
@@ -54,13 +49,11 @@ pub enum Aspect {
 
 impl Aspect {
     /// Every Aspect, in display order.
-    pub const ALL: [Aspect; 9] = [
+    pub const ALL: [Aspect; 7] = [
         Aspect::Bpm,
         Aspect::Key,
         Aspect::Bitrate,
         Aspect::Energy,
-        Aspect::Loudness,
-        Aspect::Dynamics,
         Aspect::Danceability,
         Aspect::Genre,
         Aspect::Fingerprint,
@@ -72,8 +65,6 @@ impl Aspect {
             Self::Key => "key",
             Self::Bitrate => "bitrate",
             Self::Energy => "energy",
-            Self::Loudness => "loudness",
-            Self::Dynamics => "dynamics",
             Self::Danceability => "danceability",
             Self::Genre => "genre",
             Self::Fingerprint => "fingerprint",

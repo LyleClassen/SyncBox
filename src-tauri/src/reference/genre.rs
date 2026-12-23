@@ -5,9 +5,9 @@
 //! `hip hop`; `Electronic---Drum n Bass`, `drum and bass`), so labels are
 //! compared once case, punctuation and spacing are gone. Labels that still
 //! differ are related when they share a broad [`Family`], from the small
-//! mapping below. It covers the oximedia labels, every Discogs genre that
-//! essentia's `Genre---Style` labels start with, and MusicBrainz's main
-//! genres; anything else is unmapped.
+//! mapping below. It covers every Discogs genre that essentia's
+//! `Genre---Style` labels start with, and MusicBrainz's main genres;
+//! anything else is unmapped.
 
 use super::accuracy::Outcome;
 use crate::analysis::MAX_RANKED;
@@ -101,7 +101,7 @@ const DISCOGS: &[(&str, Family)] = &[
     ("stageandscreen", StageScreen),
 ];
 
-/// The main MusicBrainz genres and the oximedia labels, normalised.
+/// The main MusicBrainz genres, normalised.
 const GENRES: &[(&str, &[Family])] = &[
     // Electronic.
     ("electronic", &[Electronic]),
@@ -320,16 +320,6 @@ pub fn families(label: &str) -> &'static [Family] {
         .map_or(&[], |(_, f)| f)
 }
 
-/// How many of an Engine's top labels are compared. `oximedia` ranks only six
-/// broad genres, so its top five would match nearly any Track; it is judged
-/// on its first one.
-pub fn labels_compared(engine: &str) -> usize {
-    match engine {
-        "oximedia" => 1,
-        _ => MAX_RANKED,
-    }
-}
-
 /// The Engine's top labels against the reference genres, or `None` when
 /// either side has none, so the Track isn't compared.
 pub fn genre_outcome(engine: &[&str], reference: &[&str]) -> Option<Outcome> {
@@ -461,13 +451,13 @@ mod tests {
     }
 
     #[test]
-    fn every_oximedia_label_maps() {
+    fn musicbrainz_main_genres_map() {
         for (label, family) in [
             ("electronic", Electronic),
             ("rock", Rock),
             ("classical", Classical),
             ("jazz", Jazz),
-            ("hip-hop", HipHop),
+            ("hip hop", HipHop),
             ("pop", Pop),
         ] {
             assert_eq!(families(label), &[family], "{label}");
