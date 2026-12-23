@@ -59,7 +59,7 @@ describe("phaseLabel", () => {
       phaseLabel(item({ status: "running", phase, engine }));
     expect(running(null)).toBe("Starting");
     expect(running("decoding")).toBe("Decoding");
-    expect(running("analysing", "oximedia")).toBe("Analysing with oximedia");
+    expect(running("analysing", "essentia")).toBe("Analysing with essentia");
     expect(running("analysing")).toBe("Analysing");
     expect(running("saving")).toBe("Saving");
   });
@@ -70,15 +70,15 @@ describe("phaseLabel", () => {
         item({
           status: "running",
           phase: "analysing",
-          engine: "oximedia",
+          engine: "essentia",
           aspects,
         }),
       );
     expect(analysing(["bpm", "key", "genre"])).toBe(
-      "Analysing BPM, Key, Genre with oximedia",
+      "Analysing BPM, Key, Genre with essentia",
     );
-    expect(analysing(["loudness"])).toBe("Analysing Loudness with oximedia");
-    expect(analysing([])).toBe("Analysing with oximedia");
+    expect(analysing(["loudness"])).toBe("Analysing Loudness with essentia");
+    expect(analysing([])).toBe("Analysing with essentia");
   });
 
   test("names the status of an item that isn't running", () => {

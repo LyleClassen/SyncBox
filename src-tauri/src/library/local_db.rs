@@ -1774,8 +1774,8 @@ mod tests {
              INSERT INTO sb_analysis_queue (track_id, status, queued_at)
                  VALUES ('t1', 'done', 1), ('t2', 'pending', 1);
              INSERT INTO sb_analysis_result (track_id, engine, aspect, value, engine_version, analysed_at)
-                 VALUES ('t1', 'oximedia', 'bpm', 128.0, 'v', 1),
-                        ('t2', 'oximedia', 'bpm', 90.0, 'v', 1);
+                 VALUES ('t1', 'essentia', 'bpm', 128.0, 'v', 1),
+                        ('t2', 'essentia', 'bpm', 90.0, 'v', 1);
              INSERT INTO sb_analysis_history (track_id, status, finished_at)
                  VALUES ('t1', 'done', 1), ('t2', 'done', 1);
              INSERT INTO sb_analysis_phase_timing (track_id, run_id, phase, ms)
@@ -2043,7 +2043,7 @@ mod tests {
         init(&conn).unwrap();
         init(&conn).unwrap();
         let phase = crate::analysis::Phase::Analysing {
-            engine: "oximedia".into(),
+            engine: "essentia".into(),
             aspects: vec![Aspect::Bpm],
         };
         set_analysis_phase(&conn, 1, &phase).unwrap();
@@ -2056,7 +2056,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             stored,
-            ("analysing".into(), "oximedia".into(), r#"["bpm"]"#.into())
+            ("analysing".into(), "essentia".into(), r#"["bpm"]"#.into())
         );
         reset_running_analysis(&conn).unwrap();
         assert_eq!(
@@ -2132,8 +2132,8 @@ mod tests {
         }
     }
 
-    fn all_engines() -> Vec<WantedEngine> {
-        vec![wanted("oximedia", &Aspect::ALL)]
+    fn any_engine() -> Vec<WantedEngine> {
+        vec![wanted("essentia", &Aspect::ALL)]
     }
 
     #[test]
@@ -2249,7 +2249,7 @@ mod tests {
             enqueue_analysis(
                 &mut conn,
                 &ids(&["t1", "gone", "t2"]),
-                &all_engines(),
+                &any_engine(),
                 false,
                 5
             )
@@ -2261,7 +2261,7 @@ mod tests {
             }
         );
         assert_eq!(
-            enqueue_analysis(&mut conn, &ids(&["t1"]), &all_engines(), false, 6).unwrap(),
+            enqueue_analysis(&mut conn, &ids(&["t1"]), &any_engine(), false, 6).unwrap(),
             Enqueued {
                 queued: 0,
                 skipped: 0,
@@ -2275,7 +2275,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            enqueue_analysis(&mut conn, &ids(&["t1"]), &all_engines(), false, 7)
+            enqueue_analysis(&mut conn, &ids(&["t1"]), &any_engine(), false, 7)
                 .unwrap()
                 .queued,
             1
@@ -2288,7 +2288,7 @@ mod tests {
         let mut snap = snapshot(&["t1", "t2"]);
         snap.tracks[1].file_path = Some("E:/b.mp3".into());
         sync(&mut conn, &snap);
-        enqueue_analysis(&mut conn, &ids(&["t2", "t1"]), &all_engines(), false, 1).unwrap();
+        enqueue_analysis(&mut conn, &ids(&["t2", "t1"]), &any_engine(), false, 1).unwrap();
 
         let first = claim_next_analysis(&mut conn, 2).unwrap().unwrap();
         assert_eq!(
@@ -2310,7 +2310,7 @@ mod tests {
     fn finish_writes_results_history_and_status() {
         let mut conn = db();
         sync(&mut conn, &snapshot(&["t1"]));
-        enqueue_analysis(&mut conn, &ids(&["t1"]), &all_engines(), false, 1).unwrap();
+        enqueue_analysis(&mut conn, &ids(&["t1"]), &any_engine(), false, 1).unwrap();
         let item = claim_next_analysis(&mut conn, 2).unwrap().unwrap();
         let finished = FinishedItem {
             item_id: item.item_id,
@@ -2319,14 +2319,14 @@ mod tests {
             error: None,
             results: vec![
                 NewResult {
-                    engine: "oximedia".into(),
+                    engine: "essentia".into(),
                     engine_version: "v1".into(),
                     aspect: "bpm",
                     value: rusqlite::types::Value::Real(124.0),
                     confidence: Some(0.9),
                 },
                 NewResult {
-                    engine: "oximedia".into(),
+                    engine: "essentia".into(),
                     engine_version: "v1".into(),
                     aspect: "key",
                     value: rusqlite::types::Value::Text("Am".into()),
@@ -2335,7 +2335,7 @@ mod tests {
             ],
             history: vec![
                 NewHistory {
-                    engine: Some("oximedia".into()),
+                    engine: Some("essentia".into()),
                     status: "done",
                     decode_ms: Some(10),
                     analyse_ms: Some(20),
@@ -2359,7 +2359,7 @@ mod tests {
                 },
                 NewPhaseTiming {
                     phase: "analysing",
-                    engine: Some("oximedia".into()),
+                    engine: Some("essentia".into()),
                     engine_version: Some("v1".into()),
                     aspects: Some(vec![Aspect::Bpm, Aspect::Key]),
                     ms: 20,
@@ -2421,7 +2421,7 @@ mod tests {
                 (
                     run_id,
                     "analysing".into(),
-                    Some("oximedia".into()),
+                    Some("essentia".into()),
                     Some("v1".into()),
                     Some(r#"["bpm","key"]"#.into()),
                     20,
@@ -2468,7 +2468,7 @@ mod tests {
         use crate::analysis::RankedLabel;
         let mut conn = db();
         sync(&mut conn, &snapshot(&["t1"]));
-        enqueue_analysis(&mut conn, &ids(&["t1"]), &all_engines(), false, 1).unwrap();
+        enqueue_analysis(&mut conn, &ids(&["t1"]), &any_engine(), false, 1).unwrap();
         let item = claim_next_analysis(&mut conn, 2).unwrap().unwrap();
         let labels = vec![
             RankedLabel {
@@ -2486,7 +2486,7 @@ mod tests {
             status: "done",
             error: None,
             results: vec![NewResult {
-                engine: "oximedia".into(),
+                engine: "essentia".into(),
                 engine_version: "v1".into(),
                 aspect: "genre",
                 value: AspectValue::Ranked(labels).into(),
@@ -2511,7 +2511,7 @@ mod tests {
     }
 
     #[test]
-    fn essentia_energy_sits_next_to_oximedia_energy() {
+    fn essentia_energy_sits_next_to_another_engines_energy() {
         let mut conn = db();
         sync(&mut conn, &snapshot(&["t1"]));
         let energy = |engine: &str, version: &str, value: f64| NewResult {
@@ -2522,7 +2522,7 @@ mod tests {
             confidence: None,
         };
         let finish = |conn: &mut Connection, now: i64, results: Vec<NewResult>| {
-            enqueue_analysis(conn, &ids(&["t1"]), &all_engines(), false, now).unwrap();
+            enqueue_analysis(conn, &ids(&["t1"]), &any_engine(), false, now).unwrap();
             let item = claim_next_analysis(conn, now).unwrap().unwrap();
             let finished = FinishedItem {
                 item_id: item.item_id,
@@ -2541,7 +2541,7 @@ mod tests {
             &mut conn,
             1,
             vec![
-                energy("oximedia", "0.2.1+sb1", 0.7),
+                energy("other", "1", 0.7),
                 energy("essentia", "discogs-effnet-bsdynamic-1+3", 0.4),
             ],
         );
@@ -2565,10 +2565,10 @@ mod tests {
                     "discogs-effnet-bsdynamic-1+3".to_string(),
                 ),
                 (
-                    "oximedia".to_string(),
+                    "other".to_string(),
                     "energy".to_string(),
                     0.7,
-                    "0.2.1+sb1".to_string(),
+                    "1".to_string(),
                 ),
             ]
         };
@@ -2596,13 +2596,13 @@ mod tests {
             read,
             [
                 ("essentia", "energy", serde_json::json!(0.5)),
-                ("oximedia", "energy", serde_json::json!(0.7)),
+                ("other", "energy", serde_json::json!(0.7)),
             ]
         );
     }
 
     #[test]
-    fn essentia_key_sits_next_to_oximedia_key() {
+    fn essentia_key_sits_next_to_another_engines_key() {
         let mut conn = db();
         sync(&mut conn, &snapshot(&["t1"]));
         let key = |engine: &str, version: &str, value: &str| NewResult {
@@ -2612,7 +2612,7 @@ mod tests {
             value: rusqlite::types::Value::Text(value.into()),
             confidence: Some(0.8),
         };
-        enqueue_analysis(&mut conn, &ids(&["t1"]), &all_engines(), false, 1).unwrap();
+        enqueue_analysis(&mut conn, &ids(&["t1"]), &any_engine(), false, 1).unwrap();
         let item = claim_next_analysis(&mut conn, 1).unwrap().unwrap();
         let finished = FinishedItem {
             item_id: item.item_id,
@@ -2620,7 +2620,7 @@ mod tests {
             status: "done",
             error: None,
             results: vec![
-                key("oximedia", "0.2.1+sb1", "Am"),
+                key("other", "1", "Am"),
                 key("essentia", "discogs-effnet-bsdynamic-1+5", "C"),
             ],
             history: Vec::new(),
@@ -2639,7 +2639,7 @@ mod tests {
             read,
             [
                 ("essentia", "key", serde_json::json!("C")),
-                ("oximedia", "key", serde_json::json!("Am")),
+                ("other", "key", serde_json::json!("Am")),
             ]
         );
     }
@@ -2650,8 +2650,8 @@ mod tests {
         sync(&mut conn, &snapshot(&["t1"]));
         conn.execute_batch(
             "INSERT INTO sb_analysis_result (track_id, engine, aspect, value, confidence, engine_version, analysed_at)
-                 VALUES ('t1', 'oximedia', 'genre', 'rock', 0.4, '0.2.1+sb1', 1),
-                        ('t1', 'oximedia', 'key', 'Am', 0.4, '0.2.1+sb1', 1);",
+                 VALUES ('t1', 'essentia', 'genre', 'rock', 0.4, 'v1', 1),
+                        ('t1', 'essentia', 'key', 'Am', 0.4, 'v1', 1);",
         )
         .unwrap();
         let results = analysis_results(&conn, &ids(&["t1"])).unwrap();
@@ -2666,7 +2666,7 @@ mod tests {
     fn finish_for_removed_track_writes_nothing() {
         let mut conn = db();
         sync(&mut conn, &snapshot(&["t1", "t2"]));
-        enqueue_analysis(&mut conn, &ids(&["t2"]), &all_engines(), false, 1).unwrap();
+        enqueue_analysis(&mut conn, &ids(&["t2"]), &any_engine(), false, 1).unwrap();
         let item = claim_next_analysis(&mut conn, 2).unwrap().unwrap();
         sync(&mut conn, &snapshot(&["t1"]));
         let finished = FinishedItem {
@@ -2675,7 +2675,7 @@ mod tests {
             status: "done",
             error: None,
             results: vec![NewResult {
-                engine: "oximedia".into(),
+                engine: "essentia".into(),
                 engine_version: "v1".into(),
                 aspect: "bpm",
                 value: rusqlite::types::Value::Real(124.0),
@@ -2715,7 +2715,7 @@ mod tests {
                  (1, 't1', 'done', NULL, NULL, NULL, 1, 10, 50),
                  (2, 't2', 'failed', NULL, NULL, 'Could not decode', 100, 110, 120),
                  (3, 't3', 'done', NULL, NULL, NULL, 100, 120, 140),
-                 (4, 't4', 'running', 'analysing', 'oximedia', NULL, 100, 140, NULL),
+                 (4, 't4', 'running', 'analysing', 'essentia', NULL, 100, 140, NULL),
                  (5, 't5', 'pending', NULL, NULL, NULL, 100, NULL, NULL),
                  (6, 't6', 'pending', NULL, NULL, NULL, 100, NULL, NULL);
              UPDATE sb_analysis_queue SET phase_aspects = '[\"bpm\",\"key\"]' WHERE id = 4;",
@@ -2796,7 +2796,7 @@ mod tests {
         enqueue_analysis(
             &mut conn,
             &ids(&["t1", "t2", "t3", "t4"]),
-            &all_engines(),
+            &any_engine(),
             false,
             1,
         )
@@ -2821,7 +2821,7 @@ mod tests {
         assert!(!move_pending_analysis(&mut conn, t4, QueueMove::Front).unwrap());
         assert!(!move_pending_analysis(&mut conn, t3, QueueMove::Down).unwrap());
         // New items join at the back.
-        enqueue_analysis(&mut conn, &ids(&["t1"]), &all_engines(), false, 1).unwrap();
+        enqueue_analysis(&mut conn, &ids(&["t1"]), &any_engine(), false, 1).unwrap();
         conn.execute(
             "UPDATE sb_analysis_queue SET status = 'done' WHERE id = ?1",
             [t1],
@@ -2843,7 +2843,7 @@ mod tests {
             "INSERT INTO sb_analysis_queue (id, track_id, status, error, queued_at, started_at, finished_at, engines)
              VALUES
                  (1, 't1', 'failed', 'old', 1, 2, 3, NULL),
-                 (2, 't2', 'failed', 'boom', 1, 2, 3, '[\"oximedia\"]'),
+                 (2, 't2', 'failed', 'boom', 1, 2, 3, '[\"essentia\"]'),
                  (3, 't1', 'failed', 'new', 1, 2, 3, NULL),
                  (4, 't3', 'failed', 'boom', 1, 2, 3, NULL),
                  (5, 't3', 'pending', NULL, 1, NULL, NULL, NULL),
@@ -2873,7 +2873,7 @@ mod tests {
                     "pending".into(),
                     None,
                     None,
-                    Some("[\"oximedia\"]".into())
+                    Some("[\"essentia\"]".into())
                 ),
                 (3, "pending".into(), None, None, None),
             ]
@@ -2942,7 +2942,7 @@ mod tests {
                 "Title t4",
                 "Artist",
                 Some("analysing"),
-                Some("oximedia"),
+                Some("essentia"),
                 Some(140)
             )
         );

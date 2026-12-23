@@ -24,7 +24,7 @@ const EMPTY: AnalysisStats = {
 
 function group(over: Partial<EngineGroupStats>): EngineGroupStats {
   return {
-    engine: "oximedia",
+    engine: "essentia",
     version: "1",
     isCurrent: true,
     aspects: ["bpm"],
@@ -43,7 +43,7 @@ function group(over: Partial<EngineGroupStats>): EngineGroupStats {
 
 function entry(over: Partial<AspectEntry>): AspectEntry {
   return {
-    engine: "oximedia",
+    engine: "essentia",
     version: "1",
     medianMsPerMin: 1000,
     perMinuteRuns: 4,
@@ -104,13 +104,13 @@ describe("formatting", () => {
       ...EMPTY,
       engines: [
         group({ engine: "syncbox", version: "1" }),
-        group({ engine: "oximedia", version: "2" }),
-        group({ engine: "oximedia", version: "10" }),
+        group({ engine: "essentia", version: "2" }),
+        group({ engine: "essentia", version: "10" }),
       ],
     });
     expect(rows.map((r) => `${r.engine} ${r.version}`)).toEqual([
-      "oximedia 10",
-      "oximedia 2",
+      "essentia 10",
+      "essentia 2",
       "syncbox 1",
     ]);
   });
