@@ -3,6 +3,7 @@ pub mod library;
 pub mod playback;
 pub mod reference;
 pub mod waveform;
+pub mod window;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -36,6 +37,13 @@ pub fn run() {
                 .build(),
         )
         .setup(|app| {
+            // First, so a later start-up error never leaves the window hidden.
+            if let Err(e) = window::place_main_window(app) {
+                log::warn!("Could not place the main window: {e}");
+                if let Some(w) = app.get_webview_window("main") {
+                    let _ = w.show();
+                }
+            }
             let data_dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&data_dir)?;
             let conn = local_db::open(&data_dir.join("library.db"))?;

@@ -438,16 +438,20 @@ body {
   color: var(--color-text-error);
 }
 
-/* Settings tab: groups of switches, scrolling if the window is short. */
+/* Settings tab: groups of switches, the full width of the window,
+   scrolling if the window is short. Long strings such as Engine versions
+   wrap rather than pushing the page sideways. */
 .sb-settings {
   flex: 1;
   min-height: 0;
+  min-width: 0;
   overflow-y: auto;
+  overflow-x: hidden;
+  overflow-wrap: anywhere;
   display: flex;
   flex-direction: column;
   gap: var(--spacing-6);
   padding: var(--spacing-4);
-  max-width: 640px;
 }
 
 .sb-settings-group {
@@ -456,13 +460,21 @@ body {
   gap: var(--spacing-3);
 }
 
+/* Single inputs keep a sensible width, shrinking in a narrow window. */
 .sb-settings-number {
-  width: 240px;
+  width: 100%;
+  max-width: 240px;
+}
+
+.sb-settings-field {
+  width: 100%;
+  max-width: 480px;
 }
 
 /* A row of buttons under a field. */
 .sb-settings-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: var(--spacing-2);
 }
 
