@@ -12,6 +12,8 @@ pub enum SyncError {
     Unreadable,
     #[error("A Sync is already running.")]
     AlreadyRunning,
+    #[error("The Local DB is being cleared.")]
+    Clearing,
     #[error("Could not write the Local DB: {0}")]
     LocalDb(#[from] rusqlite::Error),
 }
@@ -23,8 +25,40 @@ impl SyncError {
             Self::Locked => "locked",
             Self::Unreadable => "unreadable",
             Self::AlreadyRunning => "alreadyRunning",
+            Self::Clearing => "clearing",
             Self::LocalDb(_) => "localDb",
         }
+    }
+}
+
+/// Why Clear Local DB failed.
+#[derive(Debug, thiserror::Error)]
+pub enum ClearError {
+    #[error("A Sync is running. Try again when it has finished.")]
+    SyncRunning,
+    #[error("Could not clear the Local DB: {0}. Nothing was deleted.")]
+    LocalDb(#[from] rusqlite::Error),
+    #[error("Clearing the Local DB was interrupted.")]
+    Interrupted,
+}
+
+impl ClearError {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::SyncRunning => "syncRunning",
+            Self::LocalDb(_) => "localDb",
+            Self::Interrupted => "interrupted",
+        }
+    }
+}
+
+/// Sent to the UI as `{ kind, message }`.
+impl Serialize for ClearError {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let mut s = serializer.serialize_struct("ClearError", 2)?;
+        s.serialize_field("kind", self.kind())?;
+        s.serialize_field("message", &self.to_string())?;
+        s.end()
     }
 }
 

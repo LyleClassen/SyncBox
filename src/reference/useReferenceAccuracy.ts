@@ -1,8 +1,10 @@
 // The Accuracy view's figures: fetched on mount, and again as lookups and
-// Queue Items finish, at most once every STATS_REFRESH_MS.
+// Queue Items finish, at most once every STATS_REFRESH_MS, and after a Clear
+// Local DB.
 import { useEffect, useState } from "react";
 import { onAnalysisItemFinished } from "../analysis/api";
 import { refetchDelay } from "../analysis/statsView";
+import { onLocalDbCleared } from "../library/api";
 import {
   getReferenceAccuracy,
   onReferenceLookup,
@@ -55,6 +57,9 @@ export function useReferenceAccuracy() {
     const unlistenLookup = onReferenceLookup((event) => {
       if (event.kind === "track" || event.kind === "finished") schedule();
     });
+    const unlistenCleared = onLocalDbCleared(() => {
+      if (!disposed) fetchNow();
+    });
     fetchNow();
 
     return () => {
@@ -62,6 +67,7 @@ export function useReferenceAccuracy() {
       if (timer !== null) window.clearTimeout(timer);
       unlistenAnalysis.then((u) => u());
       unlistenLookup.then((u) => u());
+      unlistenCleared.then((u) => u());
     };
   }, []);
 

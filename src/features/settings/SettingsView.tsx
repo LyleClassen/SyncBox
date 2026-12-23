@@ -1,5 +1,5 @@
 // The Settings tab: which Engines run, which Analysis Aspects each computes,
-// and the Parallelism of the Analysis Queue.
+// the Parallelism of the Analysis Queue, Reference Lookup, and Clear Local DB.
 import { Banner } from "@astryxdesign/core/Banner";
 import { Heading } from "@astryxdesign/core/Heading";
 import { NumberInput } from "@astryxdesign/core/NumberInput";
@@ -14,6 +14,7 @@ import {
   withPair,
 } from "../../analysis/settingsView";
 import type { ReferenceStatus } from "../../reference/api";
+import { ClearLocalDbSettings } from "./ClearLocalDbSettings";
 import { ReferenceSettings } from "./ReferenceSettings";
 
 interface Props {
@@ -25,6 +26,9 @@ interface Props {
   onChange: (settings: AnalysisSettings) => void;
   referenceStatus: ReferenceStatus | null;
   onSaveUserKey: (key: string) => Promise<boolean>;
+  isSyncing: boolean;
+  isClearing: boolean;
+  onClearLocalDb: () => Promise<string | null>;
 }
 
 export function SettingsView({
@@ -35,6 +39,9 @@ export function SettingsView({
   onChange,
   referenceStatus,
   onSaveUserKey,
+  isSyncing,
+  isClearing,
+  onClearLocalDb,
 }: Props) {
   return (
     <div className="sb-main">
@@ -63,6 +70,11 @@ export function SettingsView({
         <ReferenceSettings
           status={referenceStatus}
           onSaveUserKey={onSaveUserKey}
+        />
+        <ClearLocalDbSettings
+          isSyncing={isSyncing}
+          isClearing={isClearing}
+          onClearLocalDb={onClearLocalDb}
         />
       </div>
     </div>

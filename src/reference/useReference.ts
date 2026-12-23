@@ -2,7 +2,7 @@
 // Tracks' matches (kept current as a lookup runs), and starting one.
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { EnqueueTarget } from "../analysis/api";
-import type { Track } from "../library/api";
+import { onLocalDbCleared, type Track } from "../library/api";
 import {
   confirmReferenceLookup,
   getReferenceMatches,
@@ -54,6 +54,8 @@ export function useReference({
   const [progress, setProgress] = useState<LookupProgress | null>(null);
   const finished = useRef(onFinished);
   finished.current = onFinished;
+  const shown = useRef(tracks);
+  shown.current = tracks;
 
   useEffect(() => {
     getReferenceStatus()
@@ -64,6 +66,41 @@ export function useReference({
       })
       .catch((e) => onError(String(e)));
   }, [onError]);
+
+  // A Clear Local DB deletes every match and stops a running lookup. The
+  // event also comes after a failed clear, which deleted nothing, so the
+  // shown Tracks' matches are read again.
+  useEffect(() => {
+    let disposed = false;
+    const unlisten = onLocalDbCleared(() => {
+      if (disposed) return;
+      setMatches({});
+      const reloading = shown.current;
+      if (reloading.length > 0) {
+        getReferenceMatches(reloading.map((t) => t.id))
+          .then((found) => {
+            // Another list loads its own.
+            if (disposed || shown.current !== reloading) return;
+            setMatches((newer) => ({
+              ...Object.fromEntries(found.map((m) => [m.trackId, m])),
+              ...newer,
+            }));
+          })
+          .catch(() => {});
+      }
+      getReferenceStatus()
+        .then((s) => {
+          if (disposed) return;
+          setStatus(s);
+          setProgress(s.progress);
+        })
+        .catch(() => {});
+    });
+    return () => {
+      disposed = true;
+      unlisten.then((u) => u());
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;

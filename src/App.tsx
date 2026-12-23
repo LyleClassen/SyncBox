@@ -284,6 +284,7 @@ export default function App() {
             variant="secondary"
             size="sm"
             isLoading={isSyncing}
+            isDisabled={library.isClearing}
             onClick={library.startSync}
           />
         }
@@ -384,6 +385,9 @@ export default function App() {
           onChange={analysisSettings.update}
           referenceStatus={reference.status}
           onSaveUserKey={reference.saveUserKey}
+          isSyncing={isSyncing}
+          isClearing={library.isClearing}
+          onClearLocalDb={library.clearLocalDb}
         />
       )}
       <div className="sb-main" hidden={tab !== "library"}>

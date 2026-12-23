@@ -96,6 +96,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::sync_from_rekordbox,
             commands::sync_if_empty,
+            commands::clear_local_db,
             commands::get_playlist_tree,
             commands::get_playlist_tracks,
             commands::get_all_tracks,

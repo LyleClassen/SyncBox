@@ -19,6 +19,11 @@
 //!   them, ADR-0011), and `sb_reference_fetch` how fetching them last ended.
 //! - `sb_settings` holds Settings as key/value pairs. It has no `track_id`,
 //!   so a Sync leaves it alone.
+//!
+//! Both rules are applied by name, never from a list ([`copied_tables`],
+//! [`local_tables`]). Clear Local DB ([`clear_local_db`]) empties every table
+//! either rule picks up, so only `sb_settings` (and SQLite's own
+//! `sqlite_sequence`) survive it.
 
 use std::path::Path;
 
@@ -173,16 +178,6 @@ CREATE TABLE IF NOT EXISTS sb_settings (
 );
 "#;
 
-const COPIED_TABLES: [&str; 7] = [
-    "rb_playlist",
-    "rb_playlist_entry",
-    "rb_track",
-    "rb_artist",
-    "rb_album",
-    "rb_key",
-    "rb_cue",
-];
-
 /// Send progress at most this many times per phase.
 const PROGRESS_STEPS: usize = 100;
 
@@ -286,8 +281,8 @@ pub fn replace_library(
     progress: &mut dyn FnMut(Progress),
 ) -> rusqlite::Result<()> {
     let tx = conn.transaction()?;
-    for table in COPIED_TABLES {
-        tx.execute(&format!("DELETE FROM {table}"), [])?;
+    for table in copied_tables(&tx)? {
+        tx.execute(&format!("DELETE FROM \"{table}\""), [])?;
     }
 
     insert_all(
@@ -367,6 +362,47 @@ pub fn local_tables(conn: &Connection) -> rusqlite::Result<Vec<String>> {
          ORDER BY m.name",
     )?;
     stmt.query_map([], |r| r.get(0))?.collect()
+}
+
+/// The tables copied from the Rekordbox Library: every `rb_*` table.
+pub fn copied_tables(conn: &Connection) -> rusqlite::Result<Vec<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT name FROM sqlite_master
+         WHERE type = 'table' AND name LIKE 'rb\\_%' ESCAPE '\\'
+         ORDER BY name",
+    )?;
+    stmt.query_map([], |r| r.get(0))?.collect()
+}
+
+/// Clear Local DB: empties every table copied from the Rekordbox Library
+/// ([`copied_tables`]) and every table SyncBox computes ([`local_tables`]),
+/// in one transaction. Settings are kept; only the stored queue pause is
+/// lifted. On error the transaction rolls back and nothing is deleted.
+///
+/// `sqlite_sequence` matches neither rule, so it is kept: Queue Item ids
+/// (`AUTOINCREMENT`) are never reused, so work started before the clear
+/// can't report as a new item.
+pub fn clear_local_db(conn: &mut Connection) -> rusqlite::Result<()> {
+    let tx = conn.transaction()?;
+    let mut tables = copied_tables(&tx)?;
+    tables.extend(local_tables(&tx)?);
+    for table in tables {
+        tx.execute(&format!("DELETE FROM \"{table}\""), [])?;
+    }
+    crate::analysis::settings::set_paused(&tx, false)?;
+    tx.commit()
+}
+
+/// Gives the space a [`clear_local_db`] freed back to the disk. Must run
+/// outside a transaction. A failure is only logged: the Local DB is fine
+/// either way, just bigger than it needs to be.
+pub fn reclaim_space(conn: &Connection) {
+    let reclaimed = conn
+        .execute_batch("VACUUM")
+        .and_then(|()| conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(())));
+    if let Err(e) = reclaimed {
+        log::warn!("Could not give the cleared Local DB's space back to the disk: {e}");
+    }
 }
 
 /// Remove SyncBox-only rows whose Track is no longer in the Rekordbox Library.
@@ -2978,5 +3014,169 @@ mod tests {
         let conn = queue_db();
         let items = analysis_items_by_id(&conn, &[5, 99, 2, 5]).unwrap();
         assert_eq!(items.iter().map(|i| i.id).collect::<Vec<_>>(), [2, 5]);
+    }
+
+    // ── Clear Local DB ───────────────────────────────────────────────────────
+
+    /// Every table either naming rule picks up.
+    fn cleared_tables(conn: &Connection) -> Vec<String> {
+        let mut tables = copied_tables(conn).unwrap();
+        tables.extend(local_tables(conn).unwrap());
+        tables
+    }
+
+    fn rows(conn: &Connection, table: &str) -> i64 {
+        count(conn, &format!("SELECT COUNT(*) FROM \"{table}\""))
+    }
+
+    /// A synced Local DB with a row in every table and every Setting stored,
+    /// the queue paused.
+    fn full_db() -> Connection {
+        let mut conn = db();
+        sync(&mut conn, &snapshot(&["t1", "t2"]));
+        conn.execute_batch(
+            "INSERT INTO rb_album VALUES ('al1', 'Album');
+             INSERT INTO sb_peaks VALUES ('t1', x'00', 1.0, 1);
+             INSERT INTO sb_beat_grid VALUES ('t1', 'a.DAT', 1, x'');
+             INSERT INTO sb_analysis_queue (track_id, status, queued_at) VALUES ('t1', 'done', 1);
+             INSERT INTO sb_analysis_result VALUES ('t1', 'syncbox', 'bitrate', 320, NULL, 'v1', 1);
+             INSERT INTO sb_analysis_history (track_id, status, finished_at, run_id) VALUES ('t1', 'done', 1, 1);
+             INSERT INTO sb_analysis_phase_timing (track_id, run_id, phase, ms) VALUES ('t1', 1, 'checking', 1);
+             INSERT INTO sb_reference_match (track_id, status, fingerprint, looked_up_at) VALUES ('t1', 'noMatch', 'fp', 1);
+             INSERT INTO sb_reference_value VALUES ('t1', 'acousticbrainz', 'bpm', 128.0, 'r1', 3, 1);
+             INSERT INTO sb_reference_fetch (track_id, source, recording_id, status, fetched_at) VALUES ('t1', 'acousticbrainz', 'r1', 'found', 1);",
+        )
+        .unwrap();
+        crate::analysis::settings::AnalysisSettings {
+            engines: vec!["syncbox".into()],
+            pairs: vec![crate::analysis::settings::AspectPair::new(
+                "syncbox",
+                Aspect::Bitrate,
+            )],
+            parallelism: 3,
+        }
+        .write(&conn)
+        .unwrap();
+        crate::reference::store::set_user_key(&conn, "user-key").unwrap();
+        crate::reference::store::set_consented(&conn).unwrap();
+        crate::analysis::settings::set_paused(&conn, true).unwrap();
+        conn
+    }
+
+    fn settings_without_pause(conn: &Connection) -> Vec<(String, String)> {
+        conn.prepare("SELECT key, value FROM sb_settings WHERE key != ?1 ORDER BY key")
+            .unwrap()
+            .query_map([crate::analysis::settings::PAUSED_KEY], |r| {
+                Ok((r.get(0)?, r.get(1)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn finds_every_rb_table() {
+        assert_eq!(
+            copied_tables(&db()).unwrap(),
+            [
+                "rb_album",
+                "rb_artist",
+                "rb_cue",
+                "rb_key",
+                "rb_playlist",
+                "rb_playlist_entry",
+                "rb_track"
+            ]
+        );
+    }
+
+    #[test]
+    fn clear_empties_every_table_and_keeps_settings() {
+        let mut conn = full_db();
+        for table in cleared_tables(&conn) {
+            assert!(rows(&conn, &table) > 0, "{table} should start with rows");
+        }
+        let settings = settings_without_pause(&conn);
+        // Engines, pairs, pairs known, Parallelism, user key and consent.
+        assert_eq!(settings.len(), 6, "{settings:?}");
+
+        clear_local_db(&mut conn).unwrap();
+
+        for table in cleared_tables(&conn) {
+            assert_eq!(rows(&conn, &table), 0, "{table} should be empty");
+        }
+        assert!(is_empty(&conn).unwrap());
+        assert_eq!(settings_without_pause(&conn), settings);
+        assert!(!crate::analysis::settings::paused(&conn));
+        assert_eq!(
+            crate::reference::store::user_key(&conn).unwrap().as_deref(),
+            Some("user-key")
+        );
+        assert!(crate::reference::store::consented(&conn).unwrap());
+    }
+
+    #[test]
+    fn clear_finds_new_tables_by_the_naming_rule() {
+        let mut conn = full_db();
+        conn.execute_batch(
+            "CREATE TABLE sb_future (track_id TEXT, v INTEGER);
+             CREATE TABLE rb_future (id TEXT);
+             CREATE TABLE other (track_id TEXT);
+             INSERT INTO sb_future VALUES ('t1', 1);
+             INSERT INTO rb_future VALUES ('x');
+             INSERT INTO other VALUES ('t1');",
+        )
+        .unwrap();
+        clear_local_db(&mut conn).unwrap();
+        assert_eq!(rows(&conn, "sb_future"), 0);
+        assert_eq!(rows(&conn, "rb_future"), 0);
+        assert_eq!(rows(&conn, "other"), 1);
+    }
+
+    #[test]
+    fn failed_clear_leaves_the_local_db_as_it_was() {
+        let mut conn = full_db();
+        let before: Vec<(String, i64)> = cleared_tables(&conn)
+            .into_iter()
+            .map(|t| {
+                let n = rows(&conn, &t);
+                (t, n)
+            })
+            .collect();
+        // Fails once some tables are already emptied (they're cleared in
+        // name order, rb_* first).
+        conn.execute_batch(
+            "CREATE TRIGGER no_delete BEFORE DELETE ON sb_peaks
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .unwrap();
+
+        assert!(clear_local_db(&mut conn).is_err());
+
+        for (table, n) in before {
+            assert_eq!(rows(&conn, &table), n, "{table}");
+        }
+        assert!(crate::analysis::settings::paused(&conn));
+    }
+
+    #[test]
+    fn queue_item_ids_are_not_reused_after_a_clear() {
+        let mut conn = full_db();
+        let old_max = count(&conn, "SELECT MAX(id) FROM sb_analysis_queue");
+        clear_local_db(&mut conn).unwrap();
+        reclaim_space(&conn);
+        sync(&mut conn, &snapshot(&["t1"]));
+        enqueue_analysis(&mut conn, &ids(&["t1"]), &any_engine(), true, 2).unwrap();
+        let new_id = count(&conn, "SELECT MAX(id) FROM sb_analysis_queue");
+        assert!(new_id > old_max, "{new_id} should be after {old_max}");
+    }
+
+    #[test]
+    fn reclaiming_space_never_fails() {
+        let conn = db();
+        reclaim_space(&conn);
+        // Inside a transaction VACUUM can't run; that is logged, not raised.
+        conn.execute_batch("BEGIN").unwrap();
+        reclaim_space(&conn);
     }
 }

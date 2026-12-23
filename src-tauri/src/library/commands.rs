@@ -1,18 +1,24 @@
 //! Tauri commands for Sync and reading the Local DB.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager, State};
 
-use super::error::{LocalDbError, SyncError};
+use super::error::{ClearError, LocalDbError, SyncError};
 use super::local_db::{self, PlaylistNode, TrackRow};
 use super::rekordbox;
 use super::sync::{Library, SyncSummary};
 use super::track_file::{FileCheck, UnplayableReason};
+use crate::analysis::AnalysisQueue;
+use crate::reference::ReferenceLookup;
+use crate::waveform::PeaksWorker;
 
 /// Event sent with a [`super::sync::Progress`] payload while a Sync runs.
 pub const SYNC_PROGRESS_EVENT: &str = "sync-progress";
+/// Event sent once a Clear Local DB has ended, whether or not it cleared.
+pub const LOCAL_DB_CLEARED_EVENT: &str = "local-db-cleared";
 
 #[derive(Debug, Serialize)]
 pub struct SyncOutcome {
@@ -42,6 +48,41 @@ async fn blocking<T: Send + 'static>(
 #[tauri::command]
 pub async fn sync_from_rekordbox(app: AppHandle) -> Result<SyncOutcome, SyncError> {
     blocking(move || run_sync(&app)).await
+}
+
+/// Clear Local DB: stops a running Reference Lookup, the Analysis Queue's
+/// workers and Peaks work, then empties the Local DB but for Settings. The
+/// Rekordbox Library is never touched. Doesn't run the Sync: the UI does
+/// that next, the usual way, so its progress and errors show as always.
+/// Sends [`LOCAL_DB_CLEARED_EVENT`] when done, and also after a failed clear,
+/// so views read their data again.
+#[tauri::command]
+pub async fn clear_local_db(app: AppHandle) -> Result<(), ClearError> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let library = app.state::<Library>();
+        let queue = app.state::<Arc<AnalysisQueue>>();
+        let result = library.clear(
+            || {
+                app.state::<Arc<ReferenceLookup>>().abandon();
+                queue.abandon();
+                app.state::<PeaksWorker>().abandon();
+            },
+            || queue.resume_after_clear(),
+        );
+        match &result {
+            Ok(()) => {}
+            // Refused before anything was stopped.
+            Err(ClearError::SyncRunning) => return result,
+            Err(e) => {
+                log::warn!("{e}");
+                queue.recover_after_failed_clear();
+            }
+        }
+        let _ = app.emit(LOCAL_DB_CLEARED_EVENT, ());
+        result
+    })
+    .await
+    .unwrap_or(Err(ClearError::Interrupted))
 }
 
 /// Sync only if the Local DB is empty. The UI calls this once on launch.

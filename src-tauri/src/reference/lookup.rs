@@ -3,6 +3,7 @@
 //! run can be stopped, or SyncBox closed, and the next run carries on.
 
 use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -221,6 +222,9 @@ pub struct ReferenceLookup {
     stop: Condvar,
     /// Called with `state` locked, so events arrive in order.
     on_event: Box<dyn Fn(LookupEvent) + Send + Sync>,
+    /// Bumped, with `state` locked, by [`Self::abandon`]. A run remembers the
+    /// epoch it started in and touches nothing once it has changed.
+    epoch: AtomicU64,
 }
 
 /// How asking a service ended.
@@ -238,6 +242,8 @@ struct RunState {
     /// Value sources whose fetch used up its retries, so the rest of the run
     /// skips them and leaves their values for the next run.
     values_down: HashSet<&'static str>,
+    /// The [`ReferenceLookup::epoch`] the run started in.
+    epoch: u64,
 }
 
 /// A poisoned lock is safe to reuse: no update leaves the data half changed.
@@ -261,6 +267,7 @@ impl ReferenceLookup {
             state: Mutex::default(),
             stop: Condvar::new(),
             on_event: Box::new(on_event),
+            epoch: AtomicU64::new(0),
         })
     }
 
@@ -419,7 +426,8 @@ impl ReferenceLookup {
             if !state.is_running {
                 state.is_running = true;
                 let this = self.clone();
-                std::thread::spawn(move || this.run());
+                let epoch = self.epoch.load(Ordering::Acquire);
+                std::thread::spawn(move || this.run(epoch));
             }
             self.send_progress(&state);
         }
@@ -440,17 +448,48 @@ impl ReferenceLookup {
         self.stop.notify_all();
     }
 
+    /// For Clear Local DB, before the Local DB is cleared: ends the run at
+    /// once, without waiting for a request on its way. Its thread is left to
+    /// finish that request, and then stores, sends and changes nothing, even
+    /// if a Sync has brought the Track back meanwhile. A new run can start
+    /// straight away.
+    pub fn abandon(&self) {
+        let mut state = lock(&self.state);
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        let old = std::mem::take(&mut *state);
+        self.stop.notify_all();
+        if old.is_running {
+            let mut summary = old.summary;
+            summary.left += old.pending.len() + usize::from(old.current.is_some());
+            summary.is_canceled = true;
+            (self.on_event)(LookupEvent::Finished { summary });
+        }
+    }
+
+    /// The run state, if a run started in `epoch` may still use it: not
+    /// once [`Self::abandon`] has run. Everything a run stores is stored
+    /// while holding this, so nothing lands after a Clear Local DB.
+    fn live(&self, epoch: u64) -> Option<MutexGuard<'_, State>> {
+        let state = lock(&self.state);
+        (self.epoch.load(Ordering::Acquire) == epoch).then_some(state)
+    }
+
     fn send_progress(&self, state: &State) {
         (self.on_event)(LookupEvent::Progress {
             progress: state.progress(),
         });
     }
 
-    fn run(&self) {
-        let mut run = RunState::default();
+    fn run(&self, epoch: u64) {
+        let mut run = RunState {
+            epoch,
+            ..RunState::default()
+        };
         loop {
             let (track_id, again) = {
-                let mut state = lock(&self.state);
+                let Some(mut state) = self.live(epoch) else {
+                    return;
+                };
                 let was_stopped = std::mem::take(&mut state.is_stopping);
                 match state.pending.pop_front() {
                     Some((id, again)) => {
@@ -472,7 +511,9 @@ impl ReferenceLookup {
                 }
             };
             let ended = self.look_up(&track_id, again, &mut run);
-            let mut state = lock(&self.state);
+            let Some(mut state) = self.live(epoch) else {
+                return;
+            };
             state.current = None;
             if let Err(e) = ended {
                 log::warn!("Reference Lookup stopped: {e}");
@@ -487,11 +528,15 @@ impl ReferenceLookup {
     /// Looks one Track up and stores how it ended, then fetches a match's
     /// Reference Values. A Track matched before only has its values fetched.
     /// With `again`, it is looked up even if it has an answer. An `Err` ends
-    /// the run.
+    /// the run. Once the run is abandoned it returns `Ok`, having stored
+    /// nothing more.
     fn look_up(&self, track_id: &str, again: bool, run: &mut RunState) -> Result<(), String> {
+        let epoch = run.epoch;
         let db_error = |e: rusqlite::Error| ReferenceError::LocalDb(e).to_string();
         let not_done = |e: String| {
-            lock(&self.state).summary.left += 1;
+            if let Some(mut state) = self.live(epoch) {
+                state.summary.left += 1;
+            }
             e
         };
         // Read now, as analysis or a Sync may have changed it since the start.
@@ -508,7 +553,9 @@ impl ReferenceLookup {
                 ..
             } if !self.values.is_empty() => {
                 if missing.iter().all(|s| run.values_down.contains(s)) {
-                    let mut state = lock(&self.state);
+                    let Some(mut state) = self.live(epoch) else {
+                        return Ok(());
+                    };
                     for source in missing {
                         state.summary.count_failed(source);
                     }
@@ -518,7 +565,9 @@ impl ReferenceLookup {
                 let fetched = self
                     .fetch_values(track_id, &recording_id, Some(&missing), run)
                     .map_err(not_done)?;
-                let mut state = lock(&self.state);
+                let Some(mut state) = self.live(epoch) else {
+                    return Ok(());
+                };
                 if fetched {
                     state.done += 1;
                     (self.on_event)(LookupEvent::Track {
@@ -530,7 +579,9 @@ impl ReferenceLookup {
                 return Ok(());
             }
             Need::Answered(_) | Need::Values { .. } | Need::NoFingerprint => {
-                lock(&self.state).done += 1;
+                if let Some(mut state) = self.live(epoch) {
+                    state.done += 1;
+                }
                 return Ok(());
             }
         };
@@ -539,7 +590,7 @@ impl ReferenceLookup {
             .as_ref()
             .ok_or_else(|| ReferenceError::NoAppKey.to_string())
             .map_err(not_done)?;
-        let asked = self.ask(run.gave_up, || {
+        let asked = self.ask(epoch, run.gave_up, || {
             // Read each time, as the user may change it during a run.
             let user_key = store::user_key(&lock(&self.db))
                 .map_err(|e| ReferenceError::LocalDb(e).to_string())?
@@ -554,7 +605,9 @@ impl ReferenceLookup {
         let answer = match asked.map_err(not_done)? {
             Ended::Answer(answer) => answer,
             Ended::Stopped => {
-                lock(&self.state).summary.left += 1;
+                if let Some(mut state) = self.live(epoch) {
+                    state.summary.left += 1;
+                }
                 return Ok(());
             }
         };
@@ -567,7 +620,9 @@ impl ReferenceLookup {
             Err(e) => Outcome::Failed(e.to_string()),
         };
         let saved = {
-            let mut state = lock(&self.state);
+            let Some(mut state) = self.live(epoch) else {
+                return Ok(());
+            };
             if again && state.is_current_rejected {
                 // The user has just answered for this Track, so that stands.
                 state.done += 1;
@@ -583,7 +638,9 @@ impl ReferenceLookup {
         };
         saved.map_err(db_error).map_err(not_done)?;
         {
-            let mut state = lock(&self.state);
+            let Some(mut state) = self.live(epoch) else {
+                return Ok(());
+            };
             match &outcome {
                 Outcome::Matched(_) => state.summary.matched += 1,
                 Outcome::NoMatch => state.summary.no_match += 1,
@@ -595,7 +652,9 @@ impl ReferenceLookup {
             // Values not fetched now are tried again on the next run.
             self.fetch_values(track_id, &m.recording_id, None, run)?;
         }
-        let mut state = lock(&self.state);
+        let Some(mut state) = self.live(epoch) else {
+            return Ok(());
+        };
         state.done += 1;
         (self.on_event)(LookupEvent::Track {
             track_id: track_id.into(),
@@ -611,7 +670,8 @@ impl ReferenceLookup {
     /// source, or only those in `only`, skipping any down in this run. Each
     /// source is stored on its own, so one failing keeps the others. Returns
     /// `false` if the user stopped the run first, leaving the rest for the
-    /// next one. An `Err` means the Local DB could not be used.
+    /// next one, or if the run was abandoned. An `Err` means the Local DB
+    /// could not be used.
     fn fetch_values(
         &self,
         track_id: &str,
@@ -619,16 +679,20 @@ impl ReferenceLookup {
         only: Option<&[&'static str]>,
         run: &mut RunState,
     ) -> Result<bool, String> {
+        let epoch = run.epoch;
         for values in &self.values {
             let source = values.source();
             if only.is_some_and(|o| !o.contains(&source)) {
                 continue;
             }
             if run.values_down.contains(source) {
-                lock(&self.state).summary.count_failed(source);
+                let Some(mut state) = self.live(epoch) else {
+                    return Ok(false);
+                };
+                state.summary.count_failed(source);
                 continue;
             }
-            let answer = match self.ask(false, || Ok(values.values(recording_id)))? {
+            let answer = match self.ask(epoch, false, || Ok(values.values(recording_id)))? {
                 Ended::Answer(answer) => answer,
                 Ended::Stopped => return Ok(false),
             };
@@ -637,6 +701,9 @@ impl ReferenceLookup {
                 run.values_down.insert(source);
             }
             let result: Result<Option<ReferenceValues>, String> = answer.map_err(|e| e.to_string());
+            let Some(mut state) = self.live(epoch) else {
+                return Ok(false);
+            };
             store::save_values(
                 &lock(&self.db),
                 track_id,
@@ -646,7 +713,6 @@ impl ReferenceLookup {
                 now_ms(),
             )
             .map_err(|e| ReferenceError::LocalDb(e).to_string())?;
-            let mut state = lock(&self.state);
             let s = &mut state.summary;
             let (with, without) = if source == musicbrainz::SOURCE {
                 (&mut s.with_genres, &mut s.without_genres)
@@ -666,6 +732,7 @@ impl ReferenceLookup {
     /// tries only once. An `Err` means nothing could be asked.
     fn ask<T>(
         &self,
+        epoch: u64,
         once: bool,
         mut request: impl FnMut() -> Result<Result<T, LookupError>, String>,
     ) -> Result<Ended<T>, String> {
@@ -681,15 +748,18 @@ impl ReferenceLookup {
                 return Ok(Ended::Answer(answer));
             };
             log::info!("Reference Lookup waits {wait:?}: {reason}");
-            if self.wait(wait, reason) {
+            if self.wait(epoch, wait, reason) {
                 return Ok(Ended::Stopped);
             }
         }
     }
 
-    /// Waits before a retry. Returns early, with `true`, if the user stops.
-    fn wait(&self, wait: Duration, reason: &str) -> bool {
-        let mut state = lock(&self.state);
+    /// Waits before a retry. Returns early, with `true`, if the user stops
+    /// or the run is abandoned.
+    fn wait(&self, epoch: u64, wait: Duration, reason: &str) -> bool {
+        let Some(mut state) = self.live(epoch) else {
+            return true;
+        };
         state.waiting = Some(Waiting {
             reason: reason.into(),
             seconds: wait.as_secs(),
@@ -697,8 +767,13 @@ impl ReferenceLookup {
         self.send_progress(&state);
         let (mut state, _) = self
             .stop
-            .wait_timeout_while(state, wait, |s| !s.is_stopping)
+            .wait_timeout_while(state, wait, |s| {
+                !s.is_stopping && self.epoch.load(Ordering::Acquire) == epoch
+            })
             .unwrap_or_else(|e| e.into_inner());
+        if self.epoch.load(Ordering::Acquire) != epoch {
+            return true;
+        }
         state.waiting = None;
         self.send_progress(&state);
         state.is_stopping
@@ -1738,5 +1813,179 @@ mod tests {
         assert_eq!(s.reject(&["t1"]).rejected, 1);
         assert!(s.sent().is_empty());
         assert_eq!(s.status("t1").as_deref(), Some("rejected"));
+    }
+
+    // ── Clear Local DB ───────────────────────────────────────────────────────
+
+    /// Waits until only the test holds the lookup: every run thread is over.
+    fn threads_done(s: &Setup) {
+        for _ in 0..10_000 {
+            if Arc::strong_count(&s.lookup) == 1 {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        panic!("a run thread is still going");
+    }
+
+    /// Clears the Local DB and syncs `t1` back with the same Fingerprint, as
+    /// the app does for Clear Local DB.
+    fn clear_and_resync(s: &Setup) {
+        let mut conn = lock(&s.db);
+        crate::library::local_db::clear_local_db(&mut conn).unwrap();
+        crate::library::local_db::test_support::resync(&mut conn, &["t1"]);
+        store_fingerprint(&conn, "t1", "known");
+    }
+
+    fn reference_rows(s: &Setup) -> i64 {
+        crate::library::local_db::test_support::count(
+            &lock(&s.db),
+            "SELECT (SELECT COUNT(*) FROM sb_reference_match)
+                  + (SELECT COUNT(*) FROM sb_reference_value)
+                  + (SELECT COUNT(*) FROM sb_reference_fetch)",
+        )
+    }
+
+    #[test]
+    fn abandoning_ends_the_run_without_waiting_for_the_request() {
+        let s = setup(&[("t1", Some("known")), ("t2", Some("known"))]);
+        let (release, gate): (Sender<()>, _) = channel();
+        let s = over(s.db, FAST, Some(gate));
+        s.start(&["t1", "t2"]);
+        while s.sent().is_empty() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+
+        // The request is still held, and abandon returns anyway.
+        s.lookup.abandon();
+
+        assert_eq!(s.lookup.status().unwrap().progress, None);
+        let (summary, tracks) = s.finish();
+        assert_eq!(
+            summary,
+            Summary {
+                left: 2,
+                is_canceled: true,
+                ..Summary::default()
+            }
+        );
+        assert!(tracks.is_empty());
+        release.send(()).unwrap();
+        threads_done(&s);
+    }
+
+    #[test]
+    fn a_late_lookup_answer_is_dropped_after_a_clear() {
+        let s = setup(&[("t1", Some("known"))]);
+        let (release, gate): (Sender<()>, _) = channel();
+        let s = over(s.db, FAST, Some(gate));
+        s.start(&["t1"]);
+        while s.sent().is_empty() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        s.lookup.abandon();
+        clear_and_resync(&s);
+        let _ = s.finish();
+
+        release.send(()).unwrap();
+        threads_done(&s);
+
+        assert_eq!(reference_rows(&s), 0);
+        assert_eq!(s.status("t1"), None);
+        assert!(s.events.try_recv().is_err(), "the old run sends nothing");
+        assert!(s.asked().is_empty(), "no values were fetched");
+    }
+
+    #[test]
+    fn a_late_values_answer_is_dropped_after_a_clear() {
+        // The match was stored before the clear; its values come back after.
+        let s = setup(&[("t1", Some("bare"))]);
+        let (release, gate) = channel::<()>();
+        let gated = Arc::new(Mutex::new(gate));
+        let lookup = ReferenceLookup::new(
+            s.db.clone(),
+            Some(Box::new(Fake::default())),
+            vec![Box::new(GatedValues(gated))],
+            FAST,
+            |_| {},
+        );
+        lookup.start(&strings(&["t1"]), false).unwrap();
+        while status(&lock(&s.db), "t1").is_none() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        lookup.abandon();
+        {
+            let mut conn = lock(&s.db);
+            crate::library::local_db::clear_local_db(&mut conn).unwrap();
+            crate::library::local_db::test_support::resync(&mut conn, &["t1"]);
+            store_fingerprint(&conn, "t1", "bare");
+        }
+        release.send(()).unwrap();
+        for _ in 0..10_000 {
+            if Arc::strong_count(&lookup) == 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(Arc::strong_count(&lookup), 1);
+        assert_eq!(reference_rows(&s), 0);
+    }
+
+    /// AcousticBrainz values that wait for one message first.
+    struct GatedValues(Arc<Mutex<Receiver<()>>>);
+
+    impl ValueSource for GatedValues {
+        fn source(&self) -> &'static str {
+            super::super::acousticbrainz::SOURCE
+        }
+
+        fn values(&self, _: &str) -> Result<Option<ReferenceValues>, LookupError> {
+            let _ = lock(&self.0).recv_timeout(Duration::from_secs(10));
+            Ok(None)
+        }
+    }
+
+    #[test]
+    fn a_wait_before_a_retry_ends_when_abandoned() {
+        let s = setup(&[("t1", Some("known"))]);
+        let s = over(
+            s.db,
+            Backoff {
+                first: Duration::from_secs(60),
+                waits: 1,
+            },
+            None,
+        );
+        *lock(&s.busy) = 1;
+        s.start(&["t1"]);
+        s.progress(|p| p.waiting.is_some());
+        s.lookup.abandon();
+        threads_done(&s);
+        assert_eq!(reference_rows(&s), 0);
+    }
+
+    #[test]
+    fn lookups_work_normally_after_a_clear() {
+        let s = setup(&[("t1", Some("known"))]);
+        let (release, gate): (Sender<()>, _) = channel();
+        let s = over(s.db, FAST, Some(gate));
+        s.start(&["t1"]);
+        while s.sent().is_empty() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        s.lookup.abandon();
+        clear_and_resync(&s);
+        let _ = s.finish();
+
+        // A new run starts while the old thread is still held.
+        let started = s.start(&["t1"]);
+        assert_eq!(started.queued, 1);
+        release.send(()).unwrap();
+        release.send(()).unwrap();
+        let (summary, tracks) = s.finish();
+        assert_eq!((summary.matched, summary.with_values), (1, 1));
+        assert_eq!(tracks, ["t1"]);
+        assert_eq!(s.status("t1").as_deref(), Some("matched"));
+        threads_done(&s);
     }
 }
