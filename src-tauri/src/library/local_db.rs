@@ -781,6 +781,29 @@ pub fn enqueue_analysis(
     force: bool,
     now: i64,
 ) -> rusqlite::Result<Enqueued> {
+    enqueue_analysis_items(conn, track_ids, wanted, force, now).map(|(counts, _)| counts)
+}
+
+/// A Track that has a pending or running Queue Item after
+/// [`enqueue_analysis_items`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QueuedTrack {
+    pub track_id: String,
+    pub item_id: i64,
+    /// Queued just now, rather than already pending or running.
+    pub is_new: bool,
+}
+
+/// [`enqueue_analysis`], also returning each Track that now has a pending or
+/// running Queue Item, with that item's id: the new ones and those that
+/// were already active.
+pub fn enqueue_analysis_items(
+    conn: &mut Connection,
+    track_ids: &[String],
+    wanted: &[WantedEngine],
+    force: bool,
+    now: i64,
+) -> rusqlite::Result<(Enqueued, Vec<QueuedTrack>)> {
     use std::collections::{HashMap, HashSet};
     let tx = conn.transaction()?;
     let mut counts = Enqueued {
@@ -788,6 +811,7 @@ pub fn enqueue_analysis(
         skipped: 0,
         already: 0,
     };
+    let mut items = Vec::new();
     {
         // One read of each table rather than three lookups per Track: a
         // bulk queue lists thousands.
@@ -795,11 +819,11 @@ pub fn enqueue_analysis(
             .prepare("SELECT id FROM rb_track")?
             .query_map([], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
-        let active: HashSet<String> = tx
+        let active: HashMap<String, i64> = tx
             .prepare(
-                "SELECT track_id FROM sb_analysis_queue WHERE status IN ('pending', 'running')",
+                "SELECT track_id, id FROM sb_analysis_queue WHERE status IN ('pending', 'running')",
             )?
-            .query_map([], |r| r.get(0))?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
         // Each Track's stored (Engine, Aspect) pairs at the wanted version.
         let mut stored: HashMap<String, HashSet<(String, String)>> = HashMap::new();
@@ -834,8 +858,13 @@ pub fn enqueue_analysis(
             if !seen.insert(id.as_str()) || !known.contains(id) {
                 continue;
             }
-            if active.contains(id) {
+            if let Some(&item_id) = active.get(id) {
                 counts.already += 1;
+                items.push(QueuedTrack {
+                    track_id: id.clone(),
+                    item_id,
+                    is_new: false,
+                });
                 continue;
             }
             let have = stored.get(id).unwrap_or(&none);
@@ -872,12 +901,17 @@ pub fn enqueue_analysis(
                 position,
                 to_json(&plan)
             ])?;
+            items.push(QueuedTrack {
+                track_id: id.clone(),
+                item_id: tx.last_insert_rowid(),
+                is_new: true,
+            });
             position += 1;
             counts.queued += 1;
         }
     }
     tx.commit()?;
-    Ok(counts)
+    Ok((counts, items))
 }
 
 /// The ids of a Playlist's Tracks, in Playlist order. Folders have none.
@@ -998,6 +1032,47 @@ pub fn cancel_pending_analysis(conn: &Connection, now: i64) -> rusqlite::Result<
         [now],
     )
 }
+
+/// Marks these Queue Items canceled, those still pending. Running and
+/// finished ones are left alone. Returns how many.
+pub fn cancel_pending_items(conn: &Connection, ids: &[i64], now: i64) -> rusqlite::Result<usize> {
+    let mut canceled = 0;
+    for chunk in ids.chunks(ID_CHUNK) {
+        let marks = vec!["?"; chunk.len()].join(", ");
+        let sql = format!(
+            "UPDATE sb_analysis_queue SET status = 'canceled', finished_at = ?
+             WHERE status = 'pending' AND id IN ({marks})"
+        );
+        let values = std::iter::once(now).chain(chunk.iter().copied());
+        canceled += conn.execute(&sql, rusqlite::params_from_iter(values))?;
+    }
+    Ok(canceled)
+}
+
+/// These Queue Items' statuses. An id with no row was removed from the
+/// queue, so it is missing from the map.
+pub fn analysis_item_statuses(
+    conn: &Connection,
+    ids: &[i64],
+) -> rusqlite::Result<std::collections::HashMap<i64, String>> {
+    let mut statuses = std::collections::HashMap::new();
+    for chunk in ids.chunks(ID_CHUNK) {
+        let marks = vec!["?"; chunk.len()].join(", ");
+        let sql = format!("SELECT id, status FROM sb_analysis_queue WHERE id IN ({marks})");
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(chunk), |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })?;
+        for row in rows {
+            let (id, status) = row?;
+            statuses.insert(id, status);
+        }
+    }
+    Ok(statuses)
+}
+
+/// Queue Item ids per statement, well under SQLite's limit on parameters.
+const ID_CHUNK: usize = 500;
 
 /// Removes every pending Queue Item. Returns how many.
 pub fn clear_pending_analysis(conn: &Connection) -> rusqlite::Result<usize> {

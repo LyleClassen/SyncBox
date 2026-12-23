@@ -111,7 +111,7 @@ _Avoid_: Metrics, dashboard
 What SyncBox learns about a Track from public databases. It never changes an Analysis Result or the Rekordbox Library.
 
 **Reference Lookup**:
-Finding out online which recording a Track is, from its Fingerprint. Only the user starts one, and it is never part of analysis, which works offline (ADR-0010). For each Track it ends in a match, no match, or a failure. A Track without a Fingerprint is skipped, and so is one that already has an answer for its current Fingerprint. A failure isn't an answer, so the next lookup tries that Track again. The user can also look selected Tracks up again, whatever their answer: the new answer replaces the old one, but a failure keeps the old one. A Match then fetches its Reference Values in the same run; if they can't be fetched, the Match is kept and the next lookup fetches only the values.
+Finding out online which recording a Track is, from its Fingerprint. Only the user starts one, and it is never part of analysis, which works offline (ADR-0010). For each Track it ends in a match, no match, or a failure. A Track without a Fingerprint is fingerprinted by the Analysis Queue first, in the same run; if its Fingerprint doesn't arrive, it is counted and the next lookup tries again. A Track that already has an answer for its current Fingerprint is skipped. A failure isn't an answer, so the next lookup tries that Track again. The user can also look selected Tracks up again, whatever their answer: the new answer replaces the old one, but a failure keeps the old one. A Match then fetches its Reference Values in the same run; if they can't be fetched, the Match is kept and the next lookup fetches only the values.
 _Avoid_: Search, scan, identify, tagging
 
 **Match**:

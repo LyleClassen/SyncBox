@@ -21,3 +21,14 @@ Both are sent as headers, so they stay out of URLs. AcoustID's own error message
 - A busy service or a lost connection makes the run wait 5 seconds, then twice as long each time, up to 160. After that the Track is marked as failed. If the next Track fails too, the run ends and leaves the rest as they were. Tracks that failed before go last, so they can't hold up the others.
 - An answer, a rejected Match included, is only replaced when the user looks the Track up again or its Fingerprint changes. A failure never replaces an answer, even when looking up again.
 - Lookups are only as available as AcoustID, whose free service is for non-commercial use.
+
+## Amendment: fingerprinting first
+
+A lookup used to skip a Track without a Fingerprint, and the user had to analyse it first. Now the lookup asks the Analysis Queue for that Track's `syncbox` Fingerprint and waits for it in the same run, looking up the Tracks that already have one meanwhile. The lookup is still not a Queue Item: it only adds Queue Items for the Fingerprint alone, whatever the Analysis Settings say, and doesn't change them. Analysis still works offline and never starts a lookup.
+
+- A Track already queued or running is waited for, not queued again.
+- If a Track's Fingerprint doesn't arrive (its Queue Item failed, or was killed, removed or canceled), it is counted, nothing is stored for it, and the next lookup tries again.
+- Stopping the lookup, or a run ending early, cancels the pending Queue Items it created. A running item finishes and keeps its Fingerprint; items the user queued are left alone.
+- Clear Local DB drops a run that is waiting.
+- After a restart, any items left over are ordinary Queue Items, paused like the rest, and no lookup resumes.
+- The two sides never call each other while holding their own lock: the queue tells the lookup only that an item ended, and the lookup reads item statuses from the Local DB.

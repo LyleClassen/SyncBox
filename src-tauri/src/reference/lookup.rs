@@ -1,8 +1,16 @@
 //! Running a Reference Lookup: one background thread that looks Tracks up one
 //! at a time and stores how each ended. Each answer is stored at once, so a
 //! run can be stopped, or SyncBox closed, and the next run carries on.
+//!
+//! A Track without a Fingerprint is fingerprinted first: the run asks the
+//! Analysis Queue for the `syncbox` Fingerprint alone, waits for those Queue
+//! Items while it looks up the Tracks that are ready, and looks each one up
+//! once its Fingerprint is stored. The queue tells the lookup only that an
+//! item may have ended ([`AnalysisQueue::on_item_ended`]); the run reads the
+//! items' statuses itself. Neither side calls the other while holding its
+//! own lock.
 
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -11,10 +19,15 @@ use serde::Serialize;
 
 use super::store::{self, Need, Outcome};
 use super::{LookupError, Query, ReferenceSource, ReferenceValues, ValueSource, musicbrainz};
-use crate::analysis::queue::SharedDb;
+use crate::analysis::queue::{AnalysisQueue, QueueError, SharedDb};
+use crate::library::local_db;
 
 /// Tracks checked before letting others use the Local DB.
 const CHECK_CHUNK: usize = 200;
+
+/// How long a run waiting for Fingerprints goes without reading their Queue
+/// Items, if the queue says nothing.
+const FINGERPRINT_POLL: Duration = Duration::from_secs(1);
 
 /// Why a lookup can't start or go on.
 #[derive(Debug, thiserror::Error)]
@@ -29,6 +42,8 @@ pub enum ReferenceError {
     BadUserKey,
     #[error("Could not use the Local DB: {0}")]
     LocalDb(#[from] rusqlite::Error),
+    #[error("{0}")]
+    Queue(#[from] QueueError),
     #[error("The request was interrupted.")]
     Interrupted,
 }
@@ -56,9 +71,10 @@ pub struct Status {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Started {
+    /// To be looked up now.
     pub queued: usize,
-    /// Left out: they have to be analysed first.
-    pub without_fingerprint: usize,
+    /// To be looked up once the Analysis Queue has fingerprinted them.
+    pub fingerprint_first: usize,
     /// Already waiting in the current run.
     pub already: usize,
     /// Left out: looked up before, with an answer.
@@ -79,7 +95,10 @@ pub struct Rejected {
 #[serde(rename_all = "camelCase")]
 pub struct Progress {
     pub done: usize,
+    /// Includes those waiting for a Fingerprint.
     pub left: usize,
+    /// Tracks waiting for the Analysis Queue to fingerprint them.
+    pub fingerprinting: usize,
     /// Set while waiting to try a Track again.
     pub waiting: Option<Waiting>,
     /// The user stopped it, and the last request is still ending.
@@ -117,6 +136,10 @@ pub struct Summary {
     /// MusicBrainz was down; tried again next run. Never counted as failed:
     /// the match is kept.
     pub genres_failed: usize,
+    /// Not looked up because their Fingerprint didn't arrive: its Queue Item
+    /// failed, or was killed, removed or canceled. Nothing is stored for
+    /// them, so the next run tries again.
+    pub not_fingerprinted: usize,
     /// Not looked up because the run ended early.
     pub left: usize,
     /// The user stopped it.
@@ -196,21 +219,51 @@ struct State {
     /// The user asked to stop, and the run hasn't noticed yet.
     is_stopping: bool,
     summary: Summary,
+    /// Tracks waiting for a Fingerprint, by the Queue Item computing it.
+    awaiting: HashMap<i64, Awaited>,
+    /// The queue said an item may have ended since the run last looked.
+    poked: bool,
+}
+
+/// A Track waiting for the Analysis Queue to fingerprint it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Awaited {
+    track_id: String,
+    /// Look it up again even if it has an answer.
+    again: bool,
+    /// This run queued the item, so ending the run early cancels it. An item
+    /// the user queued is only waited for.
+    created: bool,
 }
 
 impl State {
     fn progress(&self) -> Progress {
         Progress {
             done: self.done,
-            left: self.pending.len() + usize::from(self.current.is_some()),
+            left: self.pending.len() + usize::from(self.current.is_some()) + self.awaiting.len(),
+            fingerprinting: self.awaiting.len(),
             waiting: self.waiting.clone(),
             is_stopping: self.is_stopping,
         }
+    }
+
+    /// Stops waiting for every Fingerprint, counting those Tracks as left.
+    /// Returns the Queue Items this run created, for the caller to cancel
+    /// once it has let go of the state.
+    fn take_created(&mut self) -> Vec<i64> {
+        self.summary.left += self.awaiting.len();
+        self.awaiting
+            .drain()
+            .filter(|(_, a)| a.created)
+            .map(|(id, _)| id)
+            .collect()
     }
 }
 
 pub struct ReferenceLookup {
     db: SharedDb,
+    /// Fingerprints the Tracks that have none.
+    queue: Arc<AnalysisQueue>,
     /// `None` in a build without an application key.
     source: Option<Box<dyn ReferenceSource>>,
     /// Where a match's Reference Values come from, asked in this order.
@@ -218,7 +271,7 @@ pub struct ReferenceLookup {
     values: Vec<Box<dyn ValueSource>>,
     backoff: Backoff,
     state: Mutex<State>,
-    /// Wakes a run that is waiting to try again.
+    /// Wakes a run that is waiting to try again or for Fingerprints.
     stop: Condvar,
     /// Called with `state` locked, so events arrive in order.
     on_event: Box<dyn Fn(LookupEvent) + Send + Sync>,
@@ -252,15 +305,19 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl ReferenceLookup {
+    /// Listens to `queue` for Queue Items that end, so it must be the only
+    /// lookup over it.
     pub fn new(
         db: SharedDb,
+        queue: Arc<AnalysisQueue>,
         source: Option<Box<dyn ReferenceSource>>,
         values: Vec<Box<dyn ValueSource>>,
         backoff: Backoff,
         on_event: impl Fn(LookupEvent) + Send + Sync + 'static,
     ) -> Arc<Self> {
-        Arc::new(Self {
+        let lookup = Arc::new(Self {
             db,
+            queue: queue.clone(),
             source,
             values,
             backoff,
@@ -268,7 +325,30 @@ impl ReferenceLookup {
             stop: Condvar::new(),
             on_event: Box::new(on_event),
             epoch: AtomicU64::new(0),
-        })
+        });
+        // Weak, so the queue doesn't keep the lookup alive.
+        let weak = Arc::downgrade(&lookup);
+        queue.on_item_ended(move || {
+            if let Some(lookup) = weak.upgrade() {
+                lookup.poke();
+            }
+        });
+        lookup
+    }
+
+    /// Wakes a run waiting for Fingerprints, to read its Queue Items again.
+    /// The queue calls it with none of its own locks held.
+    fn poke(&self) {
+        let mut state = lock(&self.state);
+        state.poked = true;
+        self.stop.notify_all();
+    }
+
+    /// Cancels Queue Items a run created. Call with no lock held.
+    fn cancel(&self, items: &[i64]) {
+        if let Err(e) = self.queue.cancel_items(items) {
+            log::warn!("Could not cancel the Fingerprints a lookup queued: {e}");
+        }
     }
 
     /// The names of the value sources, as their fetches are stored.
@@ -326,6 +406,9 @@ impl ReferenceLookup {
         for (id, again) in &mut state.pending {
             *again &= !rejected.contains(id);
         }
+        for awaited in state.awaiting.values_mut() {
+            awaited.again &= !rejected.contains(&awaited.track_id);
+        }
         if state
             .current
             .as_ref()
@@ -360,9 +443,10 @@ impl ReferenceLookup {
                 return Err(ReferenceError::NotConfirmed);
             }
         }
+        let epoch = self.epoch.load(Ordering::Acquire);
         let mut started = Started {
             queued: 0,
-            without_fingerprint: 0,
+            fingerprint_first: 0,
             already: 0,
             answered: 0,
         };
@@ -370,6 +454,7 @@ impl ReferenceLookup {
         let mut seen = HashSet::new();
         let ids: Vec<&String> = track_ids.iter().filter(|id| seen.insert(*id)).collect();
         let mut found = Vec::new();
+        let mut to_fingerprint = Vec::new();
         // Last, so Tracks that always fail can't keep a run from the others.
         let mut failed_before_ids = Vec::new();
         let sources = self.value_sources();
@@ -389,13 +474,69 @@ impl ReferenceLookup {
                         }
                     }
                     Need::Answered(_) | Need::Values { .. } => started.answered += 1,
-                    Need::NoFingerprint => started.without_fingerprint += 1,
+                    Need::NoFingerprint => to_fingerprint.push((*id).clone()),
                 }
             }
         }
         found.append(&mut failed_before_ids);
 
+        // Those already waiting for a Fingerprint in this run stay as they are.
+        let to_queue: Vec<String> = {
+            let mut state = lock(&self.state);
+            let mut rest: HashSet<&String> = to_fingerprint.iter().collect();
+            for awaited in state.awaiting.values_mut() {
+                if rest.remove(&awaited.track_id) {
+                    started.already += 1;
+                    awaited.again |= again;
+                }
+            }
+            to_fingerprint
+                .iter()
+                .filter(|id| rest.contains(id))
+                .cloned()
+                .collect()
+        };
+        // No lock is held: the queue may tell the lookup an item ended.
+        let queued = if to_queue.is_empty() {
+            Vec::new()
+        } else {
+            self.queue.fingerprint(&to_queue)?
+        };
+
         let mut state = lock(&self.state);
+        if self.epoch.load(Ordering::Acquire) != epoch {
+            // A Clear Local DB took the items just queued.
+            return Err(ReferenceError::Interrupted);
+        }
+        for item in queued {
+            match state.awaiting.get_mut(&item.item_id) {
+                // Another start queued it meanwhile.
+                Some(awaited) => {
+                    started.already += 1;
+                    awaited.again |= again;
+                    awaited.created |= item.is_new;
+                }
+                None => {
+                    started.fingerprint_first += 1;
+                    state.awaiting.insert(
+                        item.item_id,
+                        Awaited {
+                            track_id: item.track_id,
+                            again,
+                            created: item.is_new,
+                        },
+                    );
+                }
+            }
+        }
+        // Its items may have ended before they were waited for.
+        state.poked = true;
+        self.stop.notify_all();
+        let awaiting_ids: HashSet<String> = state
+            .awaiting
+            .values()
+            .map(|a| a.track_id.clone())
+            .collect();
         let waiting: HashSet<String> = state
             .pending
             .iter()
@@ -403,6 +544,7 @@ impl ReferenceLookup {
             // One being stopped may end without an answer, so it can be added.
             .chain(state.current.as_ref().filter(|_| !state.is_stopping))
             .cloned()
+            .chain(awaiting_ids)
             .collect();
         // Waiting already, but now to be looked up again whatever its answer.
         let mut upgrade = HashSet::new();
@@ -421,12 +563,14 @@ impl ReferenceLookup {
             for (id, pending_again) in &mut state.pending {
                 *pending_again |= upgrade.contains(id);
             }
+            for awaited in state.awaiting.values_mut() {
+                awaited.again |= upgrade.contains(&awaited.track_id);
+            }
         }
-        if started.queued > 0 {
+        if started.queued > 0 || started.fingerprint_first > 0 {
             if !state.is_running {
                 state.is_running = true;
                 let this = self.clone();
-                let epoch = self.epoch.load(Ordering::Acquire);
                 std::thread::spawn(move || this.run(epoch));
             }
             self.send_progress(&state);
@@ -435,24 +579,34 @@ impl ReferenceLookup {
     }
 
     /// Ends the run, keeping every answer so far. A request already sent is
-    /// allowed to finish, and its answer is kept too.
+    /// allowed to finish, and its answer is kept too. Fingerprints this run
+    /// queued that haven't started are canceled; those running finish and
+    /// keep their Fingerprint, but aren't looked up. Items the user queued
+    /// are left alone.
     pub fn stop(&self) {
-        let mut state = lock(&self.state);
-        if !state.is_running {
-            return;
-        }
-        state.summary.left += state.pending.len();
-        state.pending.clear();
-        state.is_stopping = true;
-        self.send_progress(&state);
-        self.stop.notify_all();
+        let created = {
+            let mut state = lock(&self.state);
+            if !state.is_running {
+                return;
+            }
+            state.summary.left += state.pending.len();
+            state.pending.clear();
+            let created = state.take_created();
+            state.is_stopping = true;
+            self.send_progress(&state);
+            self.stop.notify_all();
+            created
+        };
+        self.cancel(&created);
     }
 
     /// For Clear Local DB, before the Local DB is cleared: ends the run at
     /// once, without waiting for a request on its way. Its thread is left to
     /// finish that request, and then stores, sends and changes nothing, even
     /// if a Sync has brought the Track back meanwhile. A new run can start
-    /// straight away.
+    /// straight away. A run waiting for Fingerprints stops waiting; their
+    /// Queue Items are left to [`AnalysisQueue::abandon`] and the clear, so
+    /// the queue isn't called here.
     pub fn abandon(&self) {
         let mut state = lock(&self.state);
         self.epoch.fetch_add(1, Ordering::AcqRel);
@@ -460,7 +614,8 @@ impl ReferenceLookup {
         self.stop.notify_all();
         if old.is_running {
             let mut summary = old.summary;
-            summary.left += old.pending.len() + usize::from(old.current.is_some());
+            summary.left +=
+                old.pending.len() + usize::from(old.current.is_some()) + old.awaiting.len();
             summary.is_canceled = true;
             (self.on_event)(LookupEvent::Finished { summary });
         }
@@ -501,6 +656,23 @@ impl ReferenceLookup {
                         state.is_current_rejected = false;
                         (id, again)
                     }
+                    // Nothing is ready, but some are being fingerprinted.
+                    None if !state.awaiting.is_empty() => {
+                        if was_stopped {
+                            state.summary.left = 0;
+                        }
+                        drop(state);
+                        let waited = self.await_fingerprints(epoch);
+                        let Some(state) = self.live(epoch) else {
+                            return;
+                        };
+                        match waited {
+                            Err(e) => self.end_early(state, e),
+                            Ok(true) => self.send_progress(&state),
+                            Ok(false) => {}
+                        }
+                        continue;
+                    }
                     None => {
                         let mut summary = std::mem::take(&mut *state).summary;
                         // Stopping during the last Track leaves nothing out.
@@ -515,14 +687,91 @@ impl ReferenceLookup {
                 return;
             };
             state.current = None;
-            if let Err(e) = ended {
-                log::warn!("Reference Lookup stopped: {e}");
-                state.summary.left += state.pending.len();
-                state.pending.clear();
-                state.summary.stopped = Some(e);
+            match ended {
+                Err(e) => self.end_early(state, e),
+                Ok(()) => self.send_progress(&state),
             }
-            self.send_progress(&state);
         }
+    }
+
+    /// Ends the run for this problem: what is left isn't looked up, and the
+    /// Fingerprints it queued that haven't started are canceled, once the
+    /// state is let go.
+    fn end_early(&self, mut state: MutexGuard<'_, State>, e: String) {
+        log::warn!("Reference Lookup stopped: {e}");
+        state.summary.left += state.pending.len();
+        state.pending.clear();
+        let created = state.take_created();
+        state.summary.stopped = Some(e);
+        self.send_progress(&state);
+        drop(state);
+        self.cancel(&created);
+    }
+
+    /// Waits until the queue may have ended an item the run is waiting for,
+    /// or a Track is ready, or the run is stopped, then reads the awaited
+    /// Queue Items. A Track whose item has ended is ready if its Fingerprint
+    /// is now stored, and is otherwise counted as not fingerprinted, with
+    /// nothing stored for it. Returns `Ok` without changing anything once
+    /// the run is abandoned. An `Err` means the Local DB could not be used.
+    fn await_fingerprints(&self, epoch: u64) -> Result<bool, String> {
+        let ids: Vec<i64> = {
+            let Some(state) = self.live(epoch) else {
+                return Ok(false);
+            };
+            let (mut state, _) = self
+                .stop
+                .wait_timeout_while(state, FINGERPRINT_POLL, |s| {
+                    s.pending.is_empty()
+                        && !s.poked
+                        && !s.is_stopping
+                        && self.epoch.load(Ordering::Acquire) == epoch
+                })
+                .unwrap_or_else(|e| e.into_inner());
+            if self.epoch.load(Ordering::Acquire) != epoch {
+                return Ok(false);
+            }
+            state.poked = false;
+            state.awaiting.keys().copied().collect()
+        };
+        if ids.is_empty() {
+            return Ok(false);
+        }
+        let db_error = |e: rusqlite::Error| ReferenceError::LocalDb(e).to_string();
+        // Only the Local DB is locked: the queue may be writing to it.
+        let statuses = local_db::analysis_item_statuses(&lock(&self.db), &ids).map_err(db_error)?;
+        let Some(mut state) = self.live(epoch) else {
+            return Ok(false);
+        };
+        let ended: Vec<Awaited> = ids
+            .into_iter()
+            .filter(|id| {
+                statuses
+                    .get(id)
+                    .is_none_or(|s| s != "pending" && s != "running")
+            })
+            // Stopping may have taken it meanwhile.
+            .filter_map(|id| state.awaiting.remove(&id))
+            .collect();
+        if ended.is_empty() {
+            return Ok(false);
+        }
+        let conn = lock(&self.db);
+        let mut ended = ended.into_iter();
+        while let Some(awaited) = ended.next() {
+            match store::fingerprint(&conn, &awaited.track_id) {
+                Ok(Some(_)) => state.pending.push_back((awaited.track_id, awaited.again)),
+                Ok(None) => {
+                    state.summary.not_fingerprinted += 1;
+                    state.done += 1;
+                }
+                Err(e) => {
+                    state.summary.left += 1 + ended.len();
+                    return Err(db_error(e));
+                }
+            }
+        }
+        Ok(true)
     }
 
     /// Looks one Track up and stores how it ended, then fetches a match's
@@ -793,7 +1042,65 @@ mod tests {
     use super::super::Match;
     use super::super::store::tests::{a_match, status, store_fingerprint};
     use super::*;
+    use crate::analysis::queue::test_support::FakeSpawner;
+    use crate::analysis::queue::{QueueAction, WorkerSpawner};
+    use crate::analysis::worker::{AspectSplit, EngineRun, Job};
+    use crate::analysis::{Aspect, AspectValue, engine::AspectResult, fingerprint::Fingerprint};
     use crate::library::local_db::test_support::synced_db;
+
+    /// What the fake Analysis Worker answers: the `syncbox` Fingerprint,
+    /// named after the Track with its digits left off ("unknown2" gets
+    /// "unknown"), or "known" when that isn't one the fake source knows. A
+    /// `broken` Track fails.
+    fn fingerprinted(job: &Job) -> crate::analysis::worker::Outcome {
+        use crate::analysis::worker::Outcome;
+        if job.track_id.starts_with("broken") {
+            return crate::analysis::subprocess::worker_failed("Unreadable file");
+        }
+        let name = job.track_id.trim_end_matches(|c: char| c.is_ascii_digit());
+        let text = match name {
+            "unknown" | "unreadable" | "refused" | "offline" | "bare" | "gone" => name,
+            _ => "known",
+        };
+        let value = serde_json::to_string(&Fingerprint {
+            fingerprint: text.into(),
+            duration_sec: 200.0,
+        })
+        .unwrap();
+        let syncbox = crate::analysis::engine::engine("syncbox").unwrap();
+        Outcome::Ran {
+            decode_ms: 1,
+            runs: vec![EngineRun {
+                engine: "syncbox".into(),
+                version: syncbox.version().into(),
+                analyse_ms: 1,
+                result: Ok(vec![AspectResult {
+                    aspect: Aspect::Fingerprint,
+                    value: AspectValue::Text(value),
+                    confidence: None,
+                }]),
+                splits: vec![AspectSplit {
+                    aspects: vec![Aspect::Fingerprint],
+                    ms: 1,
+                }],
+            }],
+            total_ms: 2,
+            audio_sec: Some(200.0),
+        }
+    }
+
+    /// A queue over `db` that runs its jobs with `spawner`, finding every
+    /// file.
+    fn queue_over(db: &SharedDb, spawner: Arc<FakeSpawner>) -> Arc<AnalysisQueue> {
+        AnalysisQueue::with_cores(
+            db.clone(),
+            spawner as Arc<dyn WorkerSpawner>,
+            |_: &std::path::Path| true,
+            |_| {},
+            |_| {},
+            8,
+        )
+    }
 
     /// Each query's Fingerprint, length and user key.
     type Sent = Arc<Mutex<Vec<(String, f64, String)>>>;
@@ -884,6 +1191,9 @@ mod tests {
         genres_asked: Arc<Mutex<Vec<String>>>,
         genres_down: Arc<Mutex<bool>>,
         events: Receiver<LookupEvent>,
+        /// The real Analysis Queue the lookup fingerprints with.
+        queue: Arc<AnalysisQueue>,
+        spawner: Arc<FakeSpawner>,
     }
 
     /// Answers genres by recording id, as MusicBrainz would.
@@ -926,7 +1236,17 @@ mod tests {
     };
 
     /// A Local DB with these `(Track, Fingerprint)`s, a user key and consent.
+    /// Its Analysis Queue fingerprints a Track as soon as it is queued.
     fn setup(tracks: &[(&str, Option<&str>)]) -> Setup {
+        setup_using(tracks, FakeSpawner::new(fingerprinted))
+    }
+
+    /// Its Analysis Queue holds each job until the test releases it.
+    fn setup_held(tracks: &[(&str, Option<&str>)]) -> Setup {
+        setup_using(tracks, FakeSpawner::holding_with(fingerprinted))
+    }
+
+    fn setup_using(tracks: &[(&str, Option<&str>)], spawner: Arc<FakeSpawner>) -> Setup {
         let ids: Vec<&str> = tracks.iter().map(|(id, _)| *id).collect();
         let conn = synced_db(&ids);
         for (id, fingerprint) in tracks {
@@ -936,26 +1256,35 @@ mod tests {
         }
         store::set_user_key(&conn, "my-key").unwrap();
         store::set_consented(&conn).unwrap();
-        over(Arc::new(Mutex::new(conn)), FAST, None)
+        over_with(Arc::new(Mutex::new(conn)), FAST, None, false, spawner)
     }
 
     /// As after a restart: a new lookup over a Local DB that may hold answers.
     fn over(db: SharedDb, backoff: Backoff, gate: Option<Receiver<()>>) -> Setup {
-        over_with(db, backoff, gate, false)
+        over_with(db, backoff, gate, false, FakeSpawner::new(fingerprinted))
     }
 
     /// As [`setup`], with MusicBrainz genres too.
     fn setup_with_genres(tracks: &[(&str, Option<&str>)]) -> Setup {
-        over_with(setup(tracks).db, FAST, None, true)
+        over_with(
+            setup(tracks).db,
+            FAST,
+            None,
+            true,
+            FakeSpawner::new(fingerprinted),
+        )
     }
 
-    /// With `genres`, MusicBrainz is asked after AcousticBrainz.
+    /// With `genres`, MusicBrainz is asked after AcousticBrainz. A new
+    /// Analysis Queue over `db` runs its jobs with `spawner`.
     fn over_with(
         db: SharedDb,
         backoff: Backoff,
         gate: Option<Receiver<()>>,
         genres: bool,
+        spawner: Arc<FakeSpawner>,
     ) -> Setup {
+        let queue = queue_over(&db, spawner.clone());
         let fake = Fake {
             gate: gate.map(Mutex::new),
             ..Fake::default()
@@ -973,6 +1302,7 @@ mod tests {
         let tx = Mutex::new(tx);
         let lookup = ReferenceLookup::new(
             db.clone(),
+            queue.clone(),
             Some(Box::new(fake)),
             sources,
             backoff,
@@ -991,12 +1321,17 @@ mod tests {
             genres_asked,
             genres_down,
             events,
+            queue,
+            spawner,
         }
     }
 
     fn strings(ids: &[&str]) -> Vec<String> {
         ids.iter().map(|s| (*s).into()).collect()
     }
+
+    /// What a job computed: each Engine and its Aspects.
+    type Plan = Vec<(String, Vec<Aspect>)>;
 
     impl Setup {
         fn start(&self, ids: &[&str]) -> Started {
@@ -1103,6 +1438,89 @@ mod tests {
             lock(&self.asked).clone()
         }
 
+        /// How many Queue Items there are, whatever their status.
+        fn queue_items(&self) -> i64 {
+            crate::library::local_db::test_support::count(
+                &lock(&self.db),
+                "SELECT COUNT(*) FROM sb_analysis_queue",
+            )
+        }
+
+        /// This Track's Queue Items' statuses, oldest first.
+        fn items(&self, id: &str) -> Vec<String> {
+            lock(&self.db)
+                .prepare("SELECT status FROM sb_analysis_queue WHERE track_id = ?1 ORDER BY id")
+                .unwrap()
+                .query_map([id], |r| r.get(0))
+                .unwrap()
+                .collect::<rusqlite::Result<_>>()
+                .unwrap()
+        }
+
+        /// This Track's newest Queue Item.
+        fn item(&self, id: &str) -> i64 {
+            lock(&self.db)
+                .query_row(
+                    "SELECT id FROM sb_analysis_queue WHERE track_id = ?1 ORDER BY id DESC",
+                    [id],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        }
+
+        /// Each job the Analysis Queue ran: its Track and what it computed.
+        fn jobs(&self) -> Vec<(String, Plan)> {
+            lock(&self.spawner.jobs)
+                .iter()
+                .map(|j| {
+                    let plan = j
+                        .engines
+                        .iter()
+                        .map(|e| (e.engine.clone(), e.aspects.clone()))
+                        .collect();
+                    (j.track_id.clone(), plan)
+                })
+                .collect()
+        }
+
+        /// Stores Analysis Settings with these Engines and pairs.
+        fn analysis_settings(
+            &self,
+            engines: &[&str],
+            pairs: &[(&str, Aspect)],
+            parallelism: usize,
+        ) {
+            use crate::analysis::settings::{AnalysisSettings, AspectPair};
+            self.queue
+                .set_settings(AnalysisSettings {
+                    engines: engines.iter().map(|e| (*e).into()).collect(),
+                    pairs: pairs.iter().map(|(e, a)| AspectPair::new(e, *a)).collect(),
+                    parallelism,
+                })
+                .unwrap();
+        }
+
+        /// One item at a time, with the user's analysis computing the
+        /// `syncbox` Fingerprint.
+        fn one_at_a_time(&self) {
+            self.analysis_settings(&["syncbox"], &[("syncbox", Aspect::Fingerprint)], 1);
+        }
+
+        fn fingerprint(&self, id: &str) -> Option<String> {
+            store::fingerprint(&lock(&self.db), id)
+                .unwrap()
+                .map(|f| f.fingerprint)
+        }
+
+        /// Every event until none comes for a while.
+        fn quiet(&self) -> Vec<LookupEvent> {
+            let mut events = Vec::new();
+            while let Ok(e) = self.events.recv_timeout(Duration::from_millis(200)) {
+                events.push(e);
+            }
+            events
+        }
+
         fn genres_asked(&self) -> Vec<String> {
             lock(&self.genres_asked).clone()
         }
@@ -1142,7 +1560,7 @@ mod tests {
             started,
             Started {
                 queued: 3,
-                without_fingerprint: 1,
+                fingerprint_first: 1,
                 already: 0,
                 answered: 0
             }
@@ -1150,18 +1568,19 @@ mod tests {
         assert_eq!(
             summary,
             Summary {
-                matched: 1,
+                matched: 2,
                 no_match: 1,
                 failed: 1,
-                with_values: 1,
+                with_values: 2,
                 ..Summary::default()
             }
         );
-        assert_eq!(tracks, ["t1", "t2", "t3"]);
+        // t4 is fingerprinted first, so it comes last.
+        assert_eq!(tracks, ["t1", "t2", "t3", "t4"]);
         assert_eq!(s.status("t1").as_deref(), Some("matched"));
         assert_eq!(s.status("t2").as_deref(), Some("noMatch"));
         assert_eq!(s.status("t3").as_deref(), Some("failed"));
-        assert_eq!(s.status("t4"), None);
+        assert_eq!(s.status("t4").as_deref(), Some("matched"));
         assert_eq!(lock(&s.sent)[0], ("known".into(), 200.0, "my-key".into()));
     }
 
@@ -1209,13 +1628,19 @@ mod tests {
     #[test]
     fn a_build_without_an_application_key_says_so() {
         let db: SharedDb = Arc::new(Mutex::new(synced_db(&["t1"])));
-        let lookup = ReferenceLookup::new(db, None, Vec::new(), FAST, |_| {});
+        let queue = queue_over(&db, FakeSpawner::new(fingerprinted));
+        let lookup = ReferenceLookup::new(db.clone(), queue, None, Vec::new(), FAST, |_| {});
         let reason = lookup.status().unwrap().unavailable_reason.unwrap();
         assert!(reason.contains("application key"), "{reason}");
         assert!(matches!(
             lookup.start(&["t1".into()], false),
             Err(ReferenceError::NoAppKey)
         ));
+        let queued = crate::library::local_db::test_support::count(
+            &lock(&db),
+            "SELECT COUNT(*) FROM sb_analysis_queue",
+        );
+        assert_eq!(queued, 0, "nothing was queued");
     }
 
     #[test]
@@ -1230,10 +1655,15 @@ mod tests {
 
     #[test]
     fn nothing_to_look_up_starts_no_run() {
-        let s = setup(&[("t1", None)]);
+        let s = setup(&[("t1", Some("known"))]);
+        s.run(&["t1"]);
         let started = s.lookup.start(&["t1".into()], false).unwrap();
-        assert_eq!((started.queued, started.without_fingerprint), (0, 1));
+        assert_eq!(
+            (started.queued, started.fingerprint_first, started.answered),
+            (0, 0, 1)
+        );
         assert!(s.events.try_recv().is_err());
+        assert_eq!(s.queue_items(), 0);
         assert!(!lock(&s.lookup.state).is_running);
     }
 
@@ -1429,14 +1859,14 @@ mod tests {
             started,
             Started {
                 queued: 3,
-                without_fingerprint: 1,
+                fingerprint_first: 1,
                 already: 0,
                 answered: 0
             }
         );
-        assert_eq!(tracks, ["t1", "t2", "t3"]);
-        assert_eq!(summary.no_match, 3);
-        assert_eq!(s.sent().len(), 6);
+        assert_eq!(tracks, ["t1", "t2", "t3", "t4"]);
+        assert_eq!(summary.no_match, 4);
+        assert_eq!(s.sent().len(), 7);
         for id in ["t1", "t2", "t3"] {
             assert_eq!(s.status(id).as_deref(), Some("noMatch"), "{id}");
         }
@@ -1713,7 +2143,7 @@ mod tests {
         // Matched, with BPM and key, before genres existed.
         s.run(&["t1"]);
         assert_eq!(s.sent().len(), 1);
-        let s = over_with(s.db, FAST, None, true);
+        let s = over_with(s.db, FAST, None, true, FakeSpawner::new(fingerprinted));
         let (started, summary, tracks) = s.run(&["t1"]);
         assert_eq!(started.queued, 1);
         assert!(s.sent().is_empty(), "no AcoustID request");
@@ -1904,6 +2334,7 @@ mod tests {
         let gated = Arc::new(Mutex::new(gate));
         let lookup = ReferenceLookup::new(
             s.db.clone(),
+            queue_over(&s.db, FakeSpawner::new(fingerprinted)),
             Some(Box::new(Fake::default())),
             vec![Box::new(GatedValues(gated))],
             FAST,
@@ -1987,5 +2418,396 @@ mod tests {
         assert_eq!(tracks, ["t1"]);
         assert_eq!(s.status("t1").as_deref(), Some("matched"));
         threads_done(&s);
+    }
+
+    // ── Fingerprinting first ─────────────────────────────────────────────────
+
+    /// Just the `syncbox` Fingerprint.
+    fn fingerprint_only() -> Plan {
+        vec![("syncbox".into(), vec![Aspect::Fingerprint])]
+    }
+
+    #[test]
+    fn a_track_without_a_fingerprint_is_fingerprinted_then_looked_up() {
+        let s = setup(&[("t1", None)]);
+        let (started, summary, tracks) = s.run(&["t1"]);
+        assert_eq!(
+            started,
+            Started {
+                queued: 0,
+                fingerprint_first: 1,
+                already: 0,
+                answered: 0
+            }
+        );
+        assert_eq!(
+            summary,
+            Summary {
+                matched: 1,
+                with_values: 1,
+                ..Summary::default()
+            }
+        );
+        assert_eq!(tracks, ["t1"]);
+        assert_eq!(s.status("t1").as_deref(), Some("matched"));
+        assert_eq!(s.jobs(), [("t1".to_owned(), fingerprint_only())]);
+        assert_eq!(s.sent(), ["known"]);
+
+        // Looking up again: the Fingerprint is gone, so it is computed again.
+        lock(&s.db)
+            .execute("DELETE FROM sb_analysis_result", [])
+            .unwrap();
+        let (started, summary, tracks) = s.run_again(&["t1"]);
+        assert_eq!((started.queued, started.fingerprint_first), (0, 1));
+        assert_eq!((summary.matched, tracks), (1, vec!["t1".to_owned()]));
+        assert_eq!(s.jobs().len(), 2);
+        assert!(s.jobs().iter().all(|(_, plan)| *plan == fingerprint_only()));
+        assert_eq!(s.sent().len(), 2);
+    }
+
+    #[test]
+    fn a_playlist_and_all_tracks_are_fingerprinted_and_looked_up() {
+        use crate::library::local_db::{self, test_support::snapshot_of};
+        use crate::library::snapshot::{Playlist, PlaylistEntry, PlaylistKind};
+        let s = setup(&[]);
+        {
+            let mut conn = lock(&s.db);
+            let mut snapshot = snapshot_of(&["t1", "unknown2", "t3"]);
+            snapshot.playlists.push(Playlist {
+                id: "p".into(),
+                name: "Playlist".into(),
+                kind: PlaylistKind::Playlist,
+                parent_id: None,
+                seq: 1,
+            });
+            for (seq, track_id) in [(1, "t1"), (2, "unknown2"), (3, "t1")] {
+                snapshot.entries.push(PlaylistEntry {
+                    playlist_id: "p".into(),
+                    track_id: track_id.into(),
+                    seq,
+                });
+            }
+            local_db::replace_library(&mut conn, &snapshot, &mut |_| {}).unwrap();
+        }
+        let playlist = local_db::playlist_track_ids(&lock(&s.db), "p").unwrap();
+        let started = s.lookup.start(&playlist, false).unwrap();
+        assert_eq!(started.fingerprint_first, 2, "t1 is in it twice");
+        let (summary, _) = s.finish();
+        assert_eq!((summary.matched, summary.no_match), (1, 1));
+
+        let all = local_db::all_track_ids(&lock(&s.db)).unwrap();
+        let started = s.lookup.start(&all, false).unwrap();
+        assert_eq!((started.fingerprint_first, started.answered), (1, 2));
+        let (summary, tracks) = s.finish();
+        assert_eq!((summary.matched, tracks), (1, vec!["t3".to_owned()]));
+        assert_eq!(s.jobs().len(), 3);
+        for id in ["t1", "unknown2", "t3"] {
+            assert!(s.status(id).is_some(), "{id}");
+        }
+    }
+
+    #[test]
+    fn a_fingerprint_stored_at_an_older_version_is_used_as_it_is() {
+        // `store_fingerprint` stores it at an old syncbox version.
+        let s = setup(&[("t1", Some("known"))]);
+        let (started, summary, _) = s.run(&["t1"]);
+        assert_eq!((started.queued, started.fingerprint_first), (1, 0));
+        assert_eq!(summary.matched, 1);
+        assert_eq!(s.queue_items(), 0);
+    }
+
+    #[test]
+    fn the_fingerprint_is_computed_whatever_settings_say_and_they_stay() {
+        let s = setup(&[("t1", None), ("unknown2", None)]);
+        // syncbox off.
+        s.analysis_settings(&[], &[], 2);
+        let before = s.queue.settings().unwrap();
+        let (_, summary, _) = s.run(&["t1"]);
+        assert_eq!(summary.matched, 1);
+        assert_eq!(s.queue.settings().unwrap(), before);
+        // syncbox on, but not its Fingerprint.
+        s.analysis_settings(&["syncbox"], &[("syncbox", Aspect::Bitrate)], 2);
+        let before = s.queue.settings().unwrap();
+        let (_, summary, _) = s.run(&["unknown2"]);
+        assert_eq!(summary.no_match, 1);
+        assert_eq!(s.queue.settings().unwrap(), before);
+        assert_eq!(
+            s.jobs(),
+            [
+                ("t1".to_owned(), fingerprint_only()),
+                ("unknown2".to_owned(), fingerprint_only())
+            ]
+        );
+    }
+
+    #[test]
+    fn nothing_is_queued_without_a_user_key_or_consent() {
+        let s = setup(&[("t1", None)]);
+        let ids = strings(&["t1"]);
+        s.lookup.set_user_key("").unwrap();
+        assert!(matches!(
+            s.lookup.start(&ids, false),
+            Err(ReferenceError::NoUserKey)
+        ));
+        assert_eq!(s.queue_items(), 0);
+        s.lookup.set_user_key("my-key").unwrap();
+        lock(&s.db)
+            .execute(
+                "DELETE FROM sb_settings WHERE key = 'reference.consent'",
+                [],
+            )
+            .unwrap();
+        assert!(matches!(
+            s.lookup.start(&ids, true),
+            Err(ReferenceError::NotConfirmed)
+        ));
+        assert_eq!(s.queue_items(), 0);
+        assert!(s.spawner.job_tracks().is_empty());
+    }
+
+    #[test]
+    fn tracks_with_a_fingerprint_are_looked_up_while_others_are_fingerprinted() {
+        let s = setup_held(&[("t1", None), ("t2", Some("known"))]);
+        let started = s.start(&["t1", "t2"]);
+        assert_eq!((started.queued, started.fingerprint_first), (1, 1));
+        let first = s.progress(|_| true);
+        assert_eq!((first.left, first.fingerprinting), (2, 1));
+        // t2 is done while t1's Fingerprint is still being computed.
+        loop {
+            match s.next() {
+                LookupEvent::Track { track_id } => {
+                    assert_eq!(track_id, "t2");
+                    break;
+                }
+                LookupEvent::Finished { .. } => panic!("finished first"),
+                LookupEvent::Progress { .. } => {}
+            }
+        }
+        assert_eq!(s.spawner.running(), 1);
+        let events = s.quiet();
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, LookupEvent::Finished { .. })),
+            "the run waits for t1: {events:?}"
+        );
+        let progress = s.lookup.status().unwrap().progress.unwrap();
+        assert_eq!((progress.done, progress.fingerprinting), (1, 1));
+
+        s.spawner.release();
+        let (summary, tracks) = s.finish();
+        assert_eq!((summary.matched, tracks), (2, vec!["t1".to_owned()]));
+    }
+
+    #[test]
+    fn a_fingerprint_that_never_arrives_is_counted_and_the_rest_carry_on() {
+        let s = setup_held(&[
+            ("broken1", None),
+            ("t1", None),
+            ("t2", None),
+            ("t3", None),
+            ("t4", None),
+            ("t5", Some("known")),
+        ]);
+        s.one_at_a_time();
+        s.start(&["t5", "broken1", "t1", "t2", "t3", "t4"]);
+        assert_eq!(s.spawner.job_tracks(), ["broken1"]);
+        // Removed while queued.
+        s.queue
+            .control(QueueAction::RemoveItem {
+                item_id: s.item("t3"),
+            })
+            .unwrap();
+        // Fails.
+        s.spawner.release();
+        // Killed.
+        s.queue
+            .control(QueueAction::KillItem {
+                item_id: s.item("t1"),
+            })
+            .unwrap();
+        assert_eq!(s.spawner.job_tracks(), ["broken1", "t1", "t2"]);
+        // Canceled from the Processing tab.
+        s.queue.control(QueueAction::Stop).unwrap();
+        // Fingerprinted.
+        s.spawner.release();
+
+        let (summary, tracks) = s.finish();
+        assert_eq!(
+            summary,
+            Summary {
+                matched: 2,
+                with_values: 2,
+                not_fingerprinted: 4,
+                ..Summary::default()
+            }
+        );
+        assert_eq!(tracks.len(), 2);
+        assert!(tracks.contains(&"t2".to_owned()) && tracks.contains(&"t5".to_owned()));
+        for id in ["broken1", "t1", "t3", "t4"] {
+            assert_eq!(s.status(id), None, "{id}: no lookup failure is stored");
+        }
+        assert_eq!(s.sent().len(), 2);
+
+        // The next lookup tries them again.
+        let started = s.start(&["broken1", "t1", "t3", "t4"]);
+        assert_eq!(started.fingerprint_first, 4);
+        assert_eq!(s.items("t1"), ["killed", "pending"]);
+        s.lookup.stop();
+        s.finish();
+    }
+
+    #[test]
+    fn stopping_cancels_only_the_queued_fingerprints_the_run_created() {
+        let s = setup_held(&[("t1", None), ("t2", None), ("t3", None), ("user1", None)]);
+        s.one_at_a_time();
+        s.start(&["t1", "t2", "t3"]);
+        // The user queues their own analysis behind it.
+        s.queue.enqueue(&strings(&["user1"]), false).unwrap();
+        assert_eq!(s.spawner.job_tracks(), ["t1"]);
+
+        s.lookup.stop();
+        assert_eq!(s.items("t2"), ["canceled"]);
+        assert_eq!(s.items("t3"), ["canceled"]);
+        assert_eq!(s.items("t1"), ["running"], "a running item finishes");
+        assert_eq!(s.items("user1"), ["pending"], "the user's item stays");
+        let (summary, tracks) = s.finish();
+        assert_eq!((summary.left, summary.is_canceled), (3, true));
+        assert!(tracks.is_empty());
+
+        s.spawner.release();
+        assert_eq!(s.items("t1"), ["done"]);
+        assert_eq!(s.fingerprint("t1").as_deref(), Some("known"), "it keeps it");
+        assert_eq!(s.spawner.job_tracks(), ["t1", "user1"]);
+        assert!(s.quiet().is_empty(), "the ended run does nothing more");
+        assert!(s.sent().is_empty());
+        assert_eq!(s.status("t1"), None);
+        s.spawner.release();
+    }
+
+    #[test]
+    fn a_refused_key_cancels_the_queued_fingerprints_the_run_created() {
+        let s = setup_held(&[
+            ("t0", Some("refused")),
+            ("t1", None),
+            ("t2", None),
+            ("t3", None),
+        ]);
+        s.one_at_a_time();
+        s.start(&["t0", "t1", "t2", "t3"]);
+        let (summary, _) = s.finish();
+        assert_eq!(summary.stopped.as_deref(), Some("Key refused"));
+        assert_eq!(summary.left, 4);
+        assert_eq!(s.items("t1"), ["running"]);
+        assert_eq!(s.items("t2"), ["canceled"]);
+        assert_eq!(s.items("t3"), ["canceled"]);
+        s.spawner.release();
+        assert_eq!(s.items("t1"), ["done"]);
+        assert_eq!(s.sent(), ["refused"]);
+    }
+
+    #[test]
+    fn clear_local_db_ends_a_run_waiting_for_fingerprints() {
+        let s = setup_held(&[("t1", None)]);
+        s.start(&["t1"]);
+        // A worker the kill doesn't reach in time: it still reports.
+        let (job, on_phase, done) = lock(&s.spawner.held).remove(0);
+        s.lookup.abandon();
+        s.queue.abandon();
+        {
+            let mut conn = lock(&s.db);
+            crate::library::local_db::clear_local_db(&mut conn).unwrap();
+            crate::library::local_db::test_support::resync(&mut conn, &["t1"]);
+        }
+        s.queue.resume_after_clear();
+        s.spawner.run(&job, on_phase, done);
+        threads_done(&s);
+
+        assert_eq!(reference_rows(&s), 0);
+        assert_eq!(
+            s.fingerprint("t1"),
+            None,
+            "the late Fingerprint isn't stored"
+        );
+        assert_eq!(s.queue_items(), 0);
+        let finished: Vec<Summary> = s
+            .quiet()
+            .into_iter()
+            .filter_map(|e| match e {
+                LookupEvent::Finished { summary } => Some(summary),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(finished.len(), 1);
+        assert!(finished[0].is_canceled);
+        assert!(s.sent().is_empty());
+    }
+
+    #[test]
+    fn after_a_restart_a_lookup_does_not_resume_by_itself() {
+        let s = setup_held(&[("t1", None), ("t2", None)]);
+        s.one_at_a_time();
+        s.start(&["t1", "t2"]);
+        // SyncBox quits mid-run.
+        s.lookup.abandon();
+
+        let r = over_with(
+            s.db.clone(),
+            FAST,
+            None,
+            false,
+            FakeSpawner::new(fingerprinted),
+        );
+        r.queue.restore().unwrap();
+        assert_eq!(r.lookup.status().unwrap().progress, None);
+        // The leftover items are ordinary Queue Items.
+        r.queue.control(QueueAction::Resume).unwrap();
+        assert_eq!(r.spawner.job_tracks(), ["t1", "t2"]);
+        assert_eq!(r.fingerprint("t2").as_deref(), Some("known"));
+        assert!(r.quiet().is_empty(), "no lookup event");
+        assert!(r.sent().is_empty() && s.sent().is_empty(), "nothing sent");
+        assert_eq!((r.status("t1"), r.status("t2")), (None, None));
+    }
+
+    #[test]
+    fn ordinary_analysis_never_starts_a_lookup() {
+        let s = setup(&[("t1", None)]);
+        s.one_at_a_time();
+        s.queue.enqueue(&strings(&["t1"]), false).unwrap();
+        assert_eq!(s.fingerprint("t1").as_deref(), Some("known"));
+        assert!(s.quiet().is_empty());
+        assert!(s.sent().is_empty());
+        assert_eq!(s.lookup.status().unwrap().progress, None);
+    }
+
+    #[test]
+    fn a_track_the_user_already_queued_is_waited_for_not_queued_again() {
+        let s = setup_held(&[("user0", None), ("t1", None)]);
+        s.one_at_a_time();
+        s.queue.enqueue(&strings(&["user0", "t1"]), false).unwrap();
+        let started = s.start(&["t1"]);
+        assert_eq!(started.fingerprint_first, 1);
+        assert_eq!(s.items("t1"), ["pending"], "no second item");
+        s.spawner.release();
+        s.spawner.release();
+        let (summary, tracks) = s.finish();
+        assert_eq!((summary.matched, tracks), (1, vec!["t1".to_owned()]));
+        assert_eq!(s.items("t1"), ["done"]);
+        assert_eq!(s.queue_items(), 2);
+    }
+
+    #[test]
+    fn stopping_leaves_a_user_queued_item_the_run_waits_for() {
+        let s = setup_held(&[("user0", None), ("t1", None)]);
+        s.one_at_a_time();
+        s.queue.enqueue(&strings(&["user0", "t1"]), false).unwrap();
+        s.start(&["t1"]);
+        s.lookup.stop();
+        let (summary, _) = s.finish();
+        assert_eq!((summary.left, summary.is_canceled), (1, true));
+        assert_eq!(s.items("t1"), ["pending"]);
+        s.spawner.release();
+        s.spawner.release();
+        assert_eq!(s.items("t1"), ["done"]);
     }
 }

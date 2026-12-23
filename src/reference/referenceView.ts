@@ -22,18 +22,18 @@ export function lookupBlockedReason(
 }
 
 export function startedMessage(
-  { queued, withoutFingerprint, already, answered }: LookupStarted,
+  { queued, fingerprintFirst, already, answered }: LookupStarted,
   again = false,
 ): string {
   const notes = [
+    fingerprintFirst > 0 && `${count(fingerprintFirst)} fingerprinted first`,
     answered > 0 && `skipped ${tracks(answered)} already looked up`,
-    withoutFingerprint > 0 &&
-      `skipped ${tracks(withoutFingerprint)} without a Fingerprint (analyse ${withoutFingerprint === 1 ? "it" : "them"} first)`,
     already > 0 && `${tracks(already)} already waiting`,
   ].filter(Boolean);
+  const looking = queued + fingerprintFirst;
   const head =
-    queued > 0
-      ? `Looking up ${tracks(queued)}${again ? " again" : ""}`
+    looking > 0
+      ? `Looking up ${tracks(looking)}${again ? " again" : ""}`
       : "Nothing to look up";
   return [head, ...notes].join("; ");
 }
@@ -85,11 +85,21 @@ function genresMessage({
 }
 
 export function finishedMessage(summary: LookupSummary): string {
-  const { matched, noMatch, failed, left, isCanceled, stopped } = summary;
+  const {
+    matched,
+    noMatch,
+    failed,
+    notFingerprinted,
+    left,
+    isCanceled,
+    stopped,
+  } = summary;
   const counts = [
     `${count(matched)} matched`,
     `${count(noMatch)} without a match`,
     failed > 0 && `${count(failed)} failed`,
+    notFingerprinted > 0 &&
+      `${count(notFingerprinted)} couldn't be fingerprinted`,
   ]
     .filter(Boolean)
     .join(", ");
@@ -104,7 +114,8 @@ export function finishedMessage(summary: LookupSummary): string {
   }
   return [
     stopped ? `Lookup stopped: ${stopped}` : "Lookup stopped.",
-    matched + noMatch + failed > 0 && `Before that: ${counts}.`,
+    matched + noMatch + failed + notFingerprinted > 0 &&
+      `Before that: ${counts}.`,
     values,
     left > 0 && `${tracks(left)} left.`,
   ]
@@ -116,10 +127,15 @@ export function finishedMessage(summary: LookupSummary): string {
 export function lookupProgressLabel({
   done,
   left,
+  fingerprinting,
   waiting,
   isStopping,
 }: LookupProgress): string {
-  const head = `Looking up recordings: ${count(done)} done, ${count(left)} left`;
+  const head = `Looking up recordings: ${count(done)} done, ${count(left)} left${
+    fingerprinting > 0
+      ? `, ${count(fingerprinting)} waiting for a Fingerprint`
+      : ""
+  }`;
   if (isStopping) return `${head}. Stopping…`;
   return waiting
     ? `${head}. ${waiting.reason} Waiting ${count(waiting.seconds)} seconds before the next try.`

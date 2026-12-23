@@ -22,7 +22,7 @@
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Instant;
 
 use rusqlite::Connection;
@@ -36,7 +36,7 @@ use super::worker::{EngineAspects, Job, Outcome};
 use super::{Aspect, Phase, now_ms};
 use crate::library::local_db::{
     self, ClaimedItem, Enqueued, FinishedItem, NewHistory, NewPhaseTiming, NewResult, QueueMove,
-    WantedEngine,
+    QueuedTrack, WantedEngine,
 };
 use crate::library::track_file::FileCheck;
 
@@ -145,6 +145,9 @@ pub struct AnalysisQueue {
     /// Set between [`Self::abandon`] and [`Self::resume_after_clear`]:
     /// nothing new is claimed.
     suspended: AtomicBool,
+    /// Told that a Queue Item may have ended, with no queue lock held. See
+    /// [`Self::on_item_ended`].
+    item_ended: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
 impl AnalysisQueue {
@@ -188,7 +191,71 @@ impl AnalysisQueue {
             killing: Mutex::default(),
             epoch: AtomicU64::new(0),
             suspended: AtomicBool::new(false),
+            item_ended: OnceLock::new(),
         })
+    }
+
+    /// Calls `f` whenever a Queue Item may have ended: done, failed, killed,
+    /// canceled or removed. It says nothing about which, so the listener
+    /// reads the queue itself. It is called with no queue lock held, so it
+    /// may lock its own state, but it must not wait on anything that calls
+    /// into the queue. Only the first listener set is kept.
+    pub fn on_item_ended(&self, f: impl Fn() + Send + Sync + 'static) {
+        if self.item_ended.set(Box::new(f)).is_err() {
+            log::warn!("The Analysis Queue already has an item-ended listener");
+        }
+    }
+
+    /// Tells the listener a Queue Item may have ended. Call with no queue
+    /// lock held.
+    fn ended(&self) {
+        if let Some(f) = self.item_ended.get() {
+            f();
+        }
+    }
+
+    /// Queues the `syncbox` Fingerprint alone for these Tracks, whatever
+    /// Settings say, and starts what Parallelism allows. Settings are
+    /// neither read for Engines nor changed. A Track already pending or
+    /// running keeps its item, which is returned with `is_new: false`.
+    /// Results already stored are ignored, so pass only Tracks without a
+    /// Fingerprint.
+    pub fn fingerprint(
+        self: &Arc<Self>,
+        track_ids: &[String],
+    ) -> Result<Vec<QueuedTrack>, QueueError> {
+        let Some(syncbox) = super::engine::engine("syncbox") else {
+            return Ok(Vec::new());
+        };
+        let wanted = [WantedEngine {
+            id: syncbox.id().into(),
+            version: syncbox.version().into(),
+            aspects: vec![Aspect::Fingerprint],
+        }];
+        let (enqueued, items) = {
+            let mut conn = lock(&self.db);
+            wake_if_idle(&conn)?;
+            local_db::enqueue_analysis_items(&mut conn, track_ids, &wanted, true, now_ms())?
+        };
+        if enqueued.queued > 0 {
+            (self.on_changed)(QueueChange::All);
+        }
+        self.pump();
+        Ok(items)
+    }
+
+    /// Cancels those of these Queue Items still pending. Running ones carry
+    /// on and save. Returns how many were canceled.
+    pub fn cancel_items(&self, ids: &[i64]) -> Result<usize, QueueError> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let canceled = local_db::cancel_pending_items(&lock(&self.db), ids, now_ms())?;
+        if canceled > 0 {
+            (self.on_changed)(QueueChange::All);
+        }
+        self.ended();
+        Ok(canceled)
     }
 
     /// Whether work claimed in `epoch` may still write.
@@ -322,6 +389,7 @@ impl AnalysisQueue {
                     let canceled = local_db::cancel_pending_analysis(&conn, now_ms())?;
                     drop(conn);
                     (self.on_changed)(QueueChange::All);
+                    self.ended();
                     let running: Vec<i64> = lock(&self.running).iter().copied().collect();
                     return Ok(canceled + running.into_iter().filter(|&id| self.kill(id)).count());
                 }
@@ -345,6 +413,12 @@ impl AnalysisQueue {
         };
         if changed > 0 {
             (self.on_changed)(QueueChange::All);
+            if matches!(
+                action,
+                QueueAction::Stop | QueueAction::RemoveItem { .. } | QueueAction::ClearQueue
+            ) {
+                self.ended();
+            }
         }
         Ok(changed)
     }
@@ -407,6 +481,10 @@ impl AnalysisQueue {
                         decode_ms: None,
                         total_ms: 0,
                     };
+                    // Never held while recording, which tells the listener
+                    // the item ended. This item never joined `running`, and
+                    // the next pass checks Parallelism again.
+                    drop(running);
                     // No worker ran, so there is no saving to time.
                     self.record(epoch, item.item_id, &item.track_id, outcome, check_ms, None);
                 }
@@ -509,6 +587,7 @@ impl AnalysisQueue {
             }
         }
         (self.on_changed)(QueueChange::Items(vec![item_id]));
+        self.ended();
     }
 
     fn set_phase(&self, epoch: u64, item_id: i64, phase: &Phase) {
@@ -558,6 +637,7 @@ impl AnalysisQueue {
             Ok(false) => {}
             Err(e) => log::warn!("Could not store the analysis of {track_id}: {e}"),
         }
+        self.ended();
     }
 }
 
@@ -758,30 +838,42 @@ fn finished_item(
     item
 }
 
+/// Fakes for tests here and in other modules that use a real queue.
 #[cfg(test)]
-mod tests {
-    use std::sync::atomic::{AtomicBool, Ordering};
-
+pub(crate) mod test_support {
     use super::*;
     use crate::analysis::AspectValue;
     use crate::analysis::engine::AspectResult;
     use crate::analysis::settings::AspectPair;
     use crate::analysis::worker::{AspectSplit, EngineRun};
-    use crate::library::local_db::test_support::{count, resync, synced_db};
+
+    /// Stores Settings with syncbox computing bitrate and fingerprint.
+    pub(crate) fn syncbox_settings(conn: &Connection) {
+        AnalysisSettings {
+            engines: vec!["syncbox".into()],
+            pairs: vec![
+                AspectPair::new("syncbox", Aspect::Bitrate),
+                AspectPair::new("syncbox", Aspect::Fingerprint),
+            ],
+            parallelism: crate::analysis::settings::DEFAULT_PARALLELISM,
+        }
+        .write(conn)
+        .unwrap();
+    }
 
     /// Records jobs. Runs them at once with `outcome`, or holds them until
     /// [`FakeSpawner::release`] when `hold` is set.
-    struct FakeSpawner {
-        outcome: fn(&Job) -> Outcome,
-        hold: bool,
-        jobs: Mutex<Vec<Job>>,
-        held: Mutex<Vec<(Job, PhaseFn, DoneFn)>>,
+    pub(crate) struct FakeSpawner {
+        pub(crate) outcome: fn(&Job) -> Outcome,
+        pub(crate) hold: bool,
+        pub(crate) jobs: Mutex<Vec<Job>>,
+        pub(crate) held: Mutex<Vec<(Job, PhaseFn, DoneFn)>>,
         /// The item ids asked to be killed, in order.
-        kills: Mutex<Vec<i64>>,
+        pub(crate) kills: Mutex<Vec<i64>>,
     }
 
     impl FakeSpawner {
-        fn new(outcome: fn(&Job) -> Outcome) -> Arc<Self> {
+        pub(crate) fn new(outcome: fn(&Job) -> Outcome) -> Arc<Self> {
             Arc::new(Self {
                 outcome,
                 hold: false,
@@ -791,9 +883,14 @@ mod tests {
             })
         }
 
-        fn holding() -> Arc<Self> {
+        pub(crate) fn holding() -> Arc<Self> {
+            Self::holding_with(ran)
+        }
+
+        /// Holds each job, then finishes it with `outcome` on release.
+        pub(crate) fn holding_with(outcome: fn(&Job) -> Outcome) -> Arc<Self> {
             Arc::new(Self {
-                outcome: ran,
+                outcome,
                 hold: true,
                 jobs: Mutex::default(),
                 held: Mutex::default(),
@@ -801,7 +898,7 @@ mod tests {
             })
         }
 
-        fn job_tracks(&self) -> Vec<String> {
+        pub(crate) fn job_tracks(&self) -> Vec<String> {
             lock(&self.jobs)
                 .iter()
                 .map(|j| j.track_id.clone())
@@ -809,18 +906,18 @@ mod tests {
         }
 
         /// Finishes the oldest held job.
-        fn release(&self) {
+        pub(crate) fn release(&self) {
             let (job, on_phase, done) = lock(&self.held).remove(0);
             self.run(&job, on_phase, done);
         }
 
         /// How many held jobs are still running.
-        fn running(&self) -> usize {
+        pub(crate) fn running(&self) -> usize {
             lock(&self.held).len()
         }
 
         /// Reports the Phases a real worker would, then the outcome.
-        fn run(&self, job: &Job, mut on_phase: PhaseFn, done: DoneFn) {
+        pub(crate) fn run(&self, job: &Job, mut on_phase: PhaseFn, done: DoneFn) {
             on_phase(Phase::Decoding);
             for e in &job.engines {
                 on_phase(Phase::Analysing {
@@ -857,7 +954,7 @@ mod tests {
         }
     }
 
-    fn result(aspect: Aspect, value: AspectValue) -> AspectResult {
+    pub(crate) fn result(aspect: Aspect, value: AspectValue) -> AspectResult {
         AspectResult {
             aspect,
             value,
@@ -867,7 +964,7 @@ mod tests {
 
     /// Two Engines: syncbox with bitrate and fingerprint, and a fake with
     /// BPM.
-    fn ran(_: &Job) -> Outcome {
+    pub(crate) fn ran(_: &Job) -> Outcome {
         Outcome::Ran {
             decode_ms: 10,
             runs: vec![
@@ -905,6 +1002,16 @@ mod tests {
             audio_sec: Some(2.5),
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::test_support::*;
+    use super::*;
+    use crate::analysis::settings::AspectPair;
+    use crate::library::local_db::test_support::{count, resync, synced_db};
 
     /// `ran`, without a decode: nothing needed the audio.
     fn ran_without_pcm(job: &Job) -> Outcome {
@@ -932,16 +1039,7 @@ mod tests {
     /// other. The tests below don't depend on the other Engines and Aspects.
     fn setup(tracks: &[&str], spawner: Arc<FakeSpawner>) -> Setup {
         let conn = synced_db(tracks);
-        AnalysisSettings {
-            engines: vec!["syncbox".into()],
-            pairs: vec![
-                AspectPair::new("syncbox", Aspect::Bitrate),
-                AspectPair::new("syncbox", Aspect::Fingerprint),
-            ],
-            parallelism: crate::analysis::settings::DEFAULT_PARALLELISM,
-        }
-        .write(&conn)
-        .unwrap();
+        syncbox_settings(&conn);
         let db: SharedDb = Arc::new(Mutex::new(conn));
         let events = Arc::new(Mutex::new(Vec::new()));
         let changes = Arc::new(Mutex::new(Vec::new()));
@@ -2571,5 +2669,86 @@ mod tests {
         assert_eq!(s.status("t1"), "pending");
         assert_eq!(s.summary().state, "paused");
         assert_eq!(spawner.job_tracks(), ["t1"], "nothing restarted");
+    }
+
+    // ── Item-ended listener ──────────────────────────────────────────────────
+
+    #[test]
+    fn the_item_ended_listener_hears_each_ending_with_no_queue_lock_held() {
+        let spawner = FakeSpawner::holding();
+        let s = setup_n(6, spawner.clone());
+        // For each call, whether every queue lock was free.
+        let calls: Arc<Mutex<Vec<bool>>> = Arc::default();
+        {
+            let calls = calls.clone();
+            let queue = Arc::downgrade(&s.queue);
+            let db = s.db.clone();
+            s.queue.on_item_ended(move || {
+                let q = queue.upgrade().unwrap();
+                let free = q.running.try_lock().is_ok()
+                    && q.killing.try_lock().is_ok()
+                    && db.try_lock().is_ok();
+                lock(&calls).push(free);
+            });
+        }
+        let heard = || {
+            let calls = lock(&calls);
+            assert!(calls.iter().all(|free| *free), "a queue lock was held");
+            calls.len()
+        };
+        // t1 and t2 run.
+        s.queue.enqueue(&tracks(6), false).unwrap();
+        assert_eq!(heard(), 0);
+        spawner.release();
+        assert_eq!((s.status("t1").as_str(), heard()), ("done", 1));
+        let t2 = s.item("t2");
+        s.queue
+            .control(QueueAction::KillItem { item_id: t2 })
+            .unwrap();
+        assert_eq!((s.status("t2").as_str(), heard()), ("killed", 2));
+        s.queue
+            .control(QueueAction::RemoveItem {
+                item_id: s.item("t5"),
+            })
+            .unwrap();
+        assert_eq!(heard(), 3, "removed");
+        s.queue.control(QueueAction::Stop).unwrap();
+        assert_eq!((s.status("t6").as_str(), heard()), ("canceled", 4));
+        spawner.release();
+        spawner.release();
+        assert_eq!(heard(), 6);
+        // Failed without a worker: the file can't be reached.
+        s.online.store(false, Ordering::Relaxed);
+        s.queue.enqueue(&ids(&["t1"]), true).unwrap();
+        assert_eq!((s.status("t1").as_str(), heard()), ("failed", 7));
+        // Canceling items by id.
+        // Stored without starting, so it is still pending.
+        s.queue.store(&ids(&["t2"]), true).unwrap();
+        assert_eq!(s.queue.cancel_items(&[s.item("t2")]).unwrap(), 1);
+        assert_eq!((s.status("t2").as_str(), heard()), ("canceled", 8));
+    }
+
+    #[test]
+    fn fingerprinting_queues_only_the_syncbox_fingerprint_and_leaves_settings_alone() {
+        let spawner = FakeSpawner::holding();
+        let s = setup(&["t1", "t2"], spawner.clone());
+        s.with_pairs(&[], &[]);
+        let before = s.queue.settings().unwrap();
+        s.queue.enqueue(&ids(&["t2"]), false).unwrap_err();
+        let items = s.queue.fingerprint(&ids(&["t1", "t1"])).unwrap();
+        assert_eq!(items.len(), 1);
+        assert!(items[0].is_new);
+        assert_eq!(items[0].item_id, s.item("t1"));
+        assert_eq!(
+            job_aspects(&spawner),
+            [("t1".into(), syncbox(&[Aspect::Fingerprint]))]
+        );
+        assert_eq!(s.queue.settings().unwrap(), before);
+        // Already running: the same item comes back.
+        let again = s.queue.fingerprint(&ids(&["t1"])).unwrap();
+        assert_eq!(
+            (again[0].item_id, again[0].is_new),
+            (items[0].item_id, false)
+        );
     }
 }
