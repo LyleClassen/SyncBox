@@ -291,10 +291,11 @@ impl AnalysisQueue {
     /// [`Self::abandon`] killed go back to queued, and the queue comes back
     /// paused, as after a restart ([`Self::restore`]).
     pub fn recover_after_failed_clear(self: &Arc<Self>) {
-        self.suspended.store(false, Ordering::Release);
+        // Nothing is claimed until the queue is restored and paused.
         if let Err(e) = self.restore() {
             log::warn!("Could not restore the Analysis Queue: {e}");
         }
+        self.suspended.store(false, Ordering::Release);
         self.pump();
     }
 
@@ -450,6 +451,11 @@ impl AnalysisQueue {
             let mut running = lock(&self.running);
             let (item, epoch) = {
                 let mut conn = lock(&self.db);
+                // Read before `suspended`: `abandon` sets that first, so one
+                // overtaking this claim is either seen below or leaves the
+                // item with a stale epoch. The other way round, the item
+                // could be claimed in the new epoch and outlive the clear.
+                let epoch = self.epoch.load(Ordering::Acquire);
                 let parallelism =
                     AnalysisSettings::read(&conn, self.cores).map_or(1, |s| s.parallelism);
                 if running.len() >= parallelism
@@ -458,7 +464,6 @@ impl AnalysisQueue {
                 {
                     return;
                 }
-                let epoch = self.epoch.load(Ordering::Acquire);
                 match local_db::claim_next_analysis(&mut conn, now_ms()) {
                     Ok(Some(item)) => (item, epoch),
                     Ok(None) => return,
