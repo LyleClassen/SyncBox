@@ -146,8 +146,7 @@ pub struct AnalysisQueue {
     /// nothing new is claimed.
     suspended: AtomicBool,
     /// Told that a Queue Item may have ended, or the queue was paused or
-    /// resumed, with no queue lock held. See
-    /// [`Self::on_item_ended`].
+    /// resumed, with no queue lock held. See [`Self::on_item_ended`].
     item_ended: OnceLock<Box<dyn Fn() + Send + Sync>>,
 }
 
@@ -198,9 +197,10 @@ impl AnalysisQueue {
 
     /// Calls `f` whenever a Queue Item may have ended (done, failed, killed,
     /// canceled or removed), or the queue was paused or resumed. It says
-    /// nothing about which, so the listener reads the queue itself. It is called with no queue lock held, so it
-    /// may lock its own state, but it must not wait on anything that calls
-    /// into the queue. Only the first listener set is kept.
+    /// nothing about which, so the listener reads the queue itself. It is
+    /// called with no queue lock held, so it may lock its own state, but it
+    /// must not wait on anything that calls into the queue. Only the first
+    /// listener set is kept.
     pub fn on_item_ended(&self, f: impl Fn() + Send + Sync + 'static) {
         if self.item_ended.set(Box::new(f)).is_err() {
             log::warn!("The Analysis Queue already has an item-ended listener");
@@ -259,6 +259,7 @@ impl AnalysisQueue {
                 };
                 by_track.entry(item.track_id.clone()).or_insert(item);
             }
+            let ahead: HashSet<i64> = ahead.iter().copied().collect();
             // The lookup's own items keep their order among themselves.
             let mut first: Vec<(Option<i64>, i64)> = pending
                 .values()

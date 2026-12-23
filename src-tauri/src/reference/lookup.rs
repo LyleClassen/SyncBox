@@ -20,7 +20,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
@@ -713,6 +713,19 @@ impl ReferenceLookup {
                 return;
             };
             state.current = None;
+            let ended = match ended {
+                // The queue may have moved on while other Tracks are ready.
+                Ok(()) if state.poked && !state.awaiting.is_empty() => {
+                    drop(state);
+                    let checked = self.check_fingerprints(epoch);
+                    let Some(live) = self.live(epoch) else {
+                        return;
+                    };
+                    state = live;
+                    checked.map(|_| ())
+                }
+                ended => ended,
+            };
             match ended {
                 Err(e) => self.end_early(state, e),
                 Ok(()) => self.send_progress(&state),
@@ -735,30 +748,37 @@ impl ReferenceLookup {
     }
 
     /// Waits until the queue may have ended an item the run is waiting for,
-    /// or a Track is ready, or the run is stopped, then reads the awaited
-    /// Queue Items and whether the queue is paused. A Track whose item has
-    /// ended is ready if its Fingerprint is now stored, and is otherwise
-    /// counted as not fingerprinted, with nothing stored for it. Returns
-    /// whether progress changed: an item ended, or the queue was paused or
-    /// resumed. Returns `Ok` without changing anything once the run is
-    /// abandoned. An `Err` means the Local DB could not be used.
+    /// or a Track is ready, or the run is stopped, then checks them: see
+    /// [`Self::check_fingerprints`].
     fn await_fingerprints(&self, epoch: u64) -> Result<bool, String> {
-        let ids: Vec<i64> = {
-            let Some(state) = self.live(epoch) else {
-                return Ok(false);
-            };
-            let (mut state, _) = self
-                .stop
+        let Some(state) = self.live(epoch) else {
+            return Ok(false);
+        };
+        drop(
+            self.stop
                 .wait_timeout_while(state, FINGERPRINT_POLL, |s| {
                     s.pending.is_empty()
                         && !s.poked
                         && !s.is_stopping
                         && self.epoch.load(Ordering::Acquire) == epoch
                 })
-                .unwrap_or_else(|e| e.into_inner());
-            if self.epoch.load(Ordering::Acquire) != epoch {
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        self.check_fingerprints(epoch)
+    }
+
+    /// Reads the awaited Queue Items and whether the queue is paused, without
+    /// waiting. A Track whose item has ended is ready if its Fingerprint is
+    /// now stored, and is otherwise counted as not fingerprinted, with
+    /// nothing stored for it. Returns whether progress changed: an item
+    /// ended, or the queue was paused or resumed. Returns `Ok` without
+    /// changing anything once the run is abandoned. An `Err` means the Local
+    /// DB could not be used. Call with no lock held.
+    fn check_fingerprints(&self, epoch: u64) -> Result<bool, String> {
+        let ids: Vec<i64> = {
+            let Some(mut state) = self.live(epoch) else {
                 return Ok(false);
-            }
+            };
             state.poked = false;
             state.awaiting.keys().copied().collect()
         };
@@ -1031,35 +1051,58 @@ impl ReferenceLookup {
                 return Ok(Ended::Answer(answer));
             };
             log::info!("Reference Lookup waits {wait:?}: {reason}");
-            if self.wait(epoch, wait, reason) {
+            if self.wait(epoch, wait, reason)? {
                 return Ok(Ended::Stopped);
             }
         }
     }
 
-    /// Waits before a retry. Returns early, with `true`, if the user stops
-    /// or the run is abandoned.
-    fn wait(&self, epoch: u64, wait: Duration, reason: &str) -> bool {
+    /// Waits before a retry, keeping progress current as the Analysis Queue
+    /// goes on. Returns early, with `true`, if the user stops or the run is
+    /// abandoned. An `Err` means the Local DB could not be used.
+    fn wait(&self, epoch: u64, wait: Duration, reason: &str) -> Result<bool, String> {
+        let until = Instant::now() + wait;
         let Some(mut state) = self.live(epoch) else {
-            return true;
+            return Ok(true);
         };
         state.waiting = Some(Waiting {
             reason: reason.into(),
             seconds: wait.as_secs(),
         });
         self.send_progress(&state);
-        let (mut state, _) = self
-            .stop
-            .wait_timeout_while(state, wait, |s| {
-                !s.is_stopping && self.epoch.load(Ordering::Acquire) == epoch
-            })
-            .unwrap_or_else(|e| e.into_inner());
-        if self.epoch.load(Ordering::Acquire) != epoch {
-            return true;
+        let mut checked = Ok(false);
+        loop {
+            let left = until.saturating_duration_since(Instant::now());
+            let (woken, timeout) = self
+                .stop
+                .wait_timeout_while(state, left, |s| {
+                    !s.is_stopping
+                        && !(s.poked && !s.awaiting.is_empty())
+                        && self.epoch.load(Ordering::Acquire) == epoch
+                })
+                .unwrap_or_else(|e| e.into_inner());
+            state = woken;
+            if self.epoch.load(Ordering::Acquire) != epoch {
+                return Ok(true);
+            }
+            if state.is_stopping || timeout.timed_out() {
+                break;
+            }
+            drop(state);
+            checked = self.check_fingerprints(epoch);
+            let Some(live) = self.live(epoch) else {
+                return Ok(true);
+            };
+            state = live;
+            match checked {
+                Ok(true) => self.send_progress(&state),
+                Ok(false) => {}
+                Err(_) => break,
+            }
         }
         state.waiting = None;
         self.send_progress(&state);
-        state.is_stopping
+        checked.map(|_| state.is_stopping)
     }
 }
 
@@ -3176,6 +3219,71 @@ mod tests {
         s.spawner.release();
         let (summary, _) = s.finish();
         assert_eq!(summary.matched, 1);
+    }
+
+    #[test]
+    fn progress_follows_the_queue_while_ready_tracks_are_looked_up() {
+        let s = setup(&[
+            ("u1", None),
+            ("t1", None),
+            ("t2", Some("known")),
+            ("t3", Some("known")),
+            ("t4", Some("known")),
+        ]);
+        let (release, gate): (Sender<()>, _) = channel();
+        let s = over_with(
+            s.db,
+            FAST,
+            Some(gate),
+            false,
+            FakeSpawner::new(fingerprinted),
+        );
+        s.queue.store(&strings(&["u1"]), false).unwrap();
+        s.queue.control(QueueAction::Pause).unwrap();
+        s.start(&["t1", "t2", "t3", "t4"]);
+        assert!(s.progress(|_| true).queue_paused);
+        while s.sent().is_empty() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // Resumed during t2's request, with t3 and t4 still ready.
+        s.queue.control(QueueAction::Resume).unwrap();
+        release.send(()).unwrap();
+        let after_t2 = s.progress(|p| p.done == 1);
+        assert_eq!(
+            (
+                after_t2.queue_paused,
+                after_t2.fingerprinting,
+                after_t2.left
+            ),
+            (false, 0, 3)
+        );
+        for _ in 0..3 {
+            release.send(()).unwrap();
+        }
+        let (summary, tracks) = s.finish();
+        assert_eq!(summary.matched, 4);
+        assert_eq!(tracks, ["t3", "t4", "t1"], "t1 goes after those ready");
+    }
+
+    #[test]
+    fn progress_follows_the_queue_while_waiting_to_try_again() {
+        let s = setup(&[("u1", None), ("t1", None), ("t2", Some("offline"))]);
+        let slow = Backoff {
+            first: Duration::from_secs(60),
+            waits: 3,
+        };
+        let s = over(s.db, slow, None);
+        s.queue.store(&strings(&["u1"]), false).unwrap();
+        s.queue.control(QueueAction::Pause).unwrap();
+        s.start(&["t1", "t2"]);
+        assert!(s.progress(|p| p.waiting.is_some()).queue_paused);
+        s.queue.control(QueueAction::Resume).unwrap();
+        let resumed = s.progress(|p| !p.queue_paused && p.fingerprinting == 0);
+        assert!(resumed.waiting.is_some(), "the wait goes on");
+        assert_eq!(s.sent(), ["offline"], "and nothing is sent early");
+        s.lookup.stop();
+        let (summary, _) = s.finish();
+        assert_eq!((summary.left, summary.is_canceled), (2, true));
     }
 
     #[test]
