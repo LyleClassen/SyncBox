@@ -45,17 +45,19 @@ export function ReferenceSettings({ status, onSaveUserKey }: Props) {
         />
       ) : (
         <>
-          <TextInput
-            label="AcoustID user key"
-            type="password"
-            description={
-              status?.hasUserKey
-                ? "A key is saved. Paste another to replace it."
-                : "Free, and your own: sign in to AcoustID and copy it from the API key page."
-            }
-            value={key}
-            onChange={setKey}
-          />
+          <div className="sb-settings-field">
+            <TextInput
+              label="AcoustID user key"
+              type="password"
+              description={
+                status?.hasUserKey
+                  ? "A key is saved. Paste another to replace it."
+                  : "Free, and your own: sign in to AcoustID and copy it from the API key page."
+              }
+              value={key}
+              onChange={setKey}
+            />
+          </div>
           <div className="sb-settings-actions">
             <Button
               label="Save key"
