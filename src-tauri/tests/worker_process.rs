@@ -69,7 +69,7 @@ fn job(item_id: i64, path: PathBuf) -> Job {
         item_id,
         track_id: format!("t{item_id}"),
         path,
-        engines: vec![plan("oximedia", &Aspect::ALL)],
+        engines: vec![plan("syncbox", &Aspect::ALL)],
         model_dir: None,
     }
 }
@@ -89,26 +89,22 @@ fn start(spawner: &ProcessSpawner, job: Job) -> (Arc<Mutex<Vec<Phase>>>, mpsc::R
     (phases, rx)
 }
 
-/// oximedia's Aspects at once, or just `step`.
-fn oximedia(step: &[Aspect]) -> Phase {
+/// syncbox's Aspects at once, or just `step`.
+fn syncbox(step: &[Aspect]) -> Phase {
     Phase::Analysing {
-        engine: "oximedia".into(),
+        engine: "syncbox".into(),
         aspects: step.to_vec(),
     }
 }
 
-/// The first Analysing Phase: every Aspect oximedia was asked for.
+/// The first Analysing Phase: every Aspect syncbox was asked for.
 fn analysing() -> Phase {
-    use Aspect::*;
-    oximedia(&[Bpm, Key, Energy, Loudness, Dynamics, Genre])
+    syncbox(&[Aspect::Bitrate, Aspect::Fingerprint])
 }
 
 #[test]
 fn a_worker_fingerprints_a_file() {
-    let job = Job {
-        engines: vec![plan("syncbox", &Aspect::ALL)],
-        ..job(20, long_tone_wav("fingerprint.wav", 5))
-    };
+    let job = job(20, long_tone_wav("fingerprint.wav", 5));
     let (phases, rx) = start(&spawner(), job);
     let outcome = rx.recv_timeout(TIMEOUT).unwrap();
     let Outcome::Ran { runs, .. } = &outcome else {
@@ -132,7 +128,8 @@ fn a_worker_fingerprints_a_file() {
 #[test]
 fn a_worker_analyses_a_file_and_exits() {
     let spawner = spawner();
-    let (phases, rx) = start(&spawner, job(1, tone_wav("ok.wav")));
+    // Long enough for a Fingerprint.
+    let (phases, rx) = start(&spawner, job(1, long_tone_wav("ok.wav", 5)));
     let outcome = rx.recv_timeout(TIMEOUT).unwrap();
     let Outcome::Ran {
         runs, audio_sec, ..
@@ -141,25 +138,23 @@ fn a_worker_analyses_a_file_and_exits() {
         panic!("{outcome:?}")
     };
     assert_eq!(runs.len(), 1);
-    assert_eq!(runs[0].engine, "oximedia");
+    assert_eq!(runs[0].engine, "syncbox");
     use Aspect::*;
-    // One Phase Timing for the shared MIR pass, then one per later step.
+    let results = runs[0].result.as_ref().unwrap();
+    let aspects: Vec<_> = results.iter().map(|r| r.aspect).collect();
+    assert_eq!(aspects, [Bitrate, Fingerprint]);
+    // One Phase Timing per step.
     let splits: Vec<&[Aspect]> = runs[0].splits.iter().map(|s| &s.aspects[..]).collect();
-    assert_eq!(
-        splits,
-        [&[Bpm, Key, Genre][..], &[Energy], &[Loudness], &[Dynamics]]
-    );
+    assert_eq!(splits, [&[Bitrate][..], &[Fingerprint]]);
     let audio_sec = audio_sec.expect("the file was decoded");
-    assert!((audio_sec - 2.0).abs() < 0.01, "{audio_sec}");
+    assert!((audio_sec - 5.0).abs() < 0.01, "{audio_sec}");
     assert_eq!(
         *phases.lock().unwrap(),
         [
             Phase::Decoding,
             analysing(),
-            oximedia(&[Bpm, Key, Genre]),
-            oximedia(&[Energy]),
-            oximedia(&[Loudness]),
-            oximedia(&[Dynamics]),
+            syncbox(&[Bitrate]),
+            syncbox(&[Fingerprint]),
         ]
     );
     // `done` comes after the process has been waited on: nothing to kill.

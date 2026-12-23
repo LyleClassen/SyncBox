@@ -312,7 +312,11 @@ mod tests {
     #[test]
     fn round_trips_through_the_local_db() {
         let conn = synced_db(&[]);
-        let s = settings(&["essentia"], &[("oximedia", Key), ("essentia", Genre)], 5);
+        let s = settings(
+            &["essentia"],
+            &[("syncbox", Bitrate), ("essentia", Genre)],
+            5,
+        );
         s.write(&conn).unwrap();
         assert_eq!(AnalysisSettings::read(&conn, 8).unwrap(), s);
         // The Parallelism is clamped to this machine's cores when read.
@@ -334,16 +338,16 @@ mod tests {
         let conn = synced_db(&[]);
         store_old(
             &conn,
-            r#"["oximedia","syncbox"]"#,
-            r#"[{"engine":"oximedia","aspect":"key"}]"#,
+            r#"["essentia","syncbox"]"#,
+            r#"[{"engine":"essentia","aspect":"key"}]"#,
         );
         // On without the user doing anything, and nothing else changes.
         let mut s = AnalysisSettings::read(&conn, 8).unwrap();
         assert_eq!(
             s,
             settings(
-                &["oximedia", "syncbox"],
-                &[("oximedia", Key), ("syncbox", Fingerprint)],
+                &["syncbox", "essentia"],
+                &[("syncbox", Fingerprint), ("essentia", Key)],
                 2
             )
         );
@@ -358,30 +362,30 @@ mod tests {
         let conn = synced_db(&[]);
         store_old(
             &conn,
-            r#"["oximedia"]"#,
-            r#"[{"engine":"oximedia","aspect":"key"}]"#,
+            r#"["essentia"]"#,
+            r#"[{"engine":"essentia","aspect":"key"}]"#,
         );
         let s = AnalysisSettings::read(&conn, 8).unwrap();
         assert!(!s.engine_on("syncbox"));
-        assert!(s.active_pairs().all(|p| p.engine == "oximedia"));
+        assert!(s.active_pairs().all(|p| p.engine == "essentia"));
     }
 
     #[test]
     fn stores_pairs_as_engine_and_aspect() {
         let conn = synced_db(&[]);
-        settings(&["oximedia"], &[("oximedia", Genre)], 1)
+        settings(&["essentia"], &[("essentia", Genre)], 1)
             .write(&conn)
             .unwrap();
         assert_eq!(
             read_setting(&conn, PAIRS_KEY).unwrap().as_deref(),
-            Some(r#"[{"engine":"oximedia","aspect":"genre"}]"#)
+            Some(r#"[{"engine":"essentia","aspect":"genre"}]"#)
         );
     }
 
     #[test]
     fn an_engine_turned_off_keeps_its_pairs() {
         let conn = synced_db(&[]);
-        let s = settings(&["syncbox"], &[("oximedia", Bpm), ("syncbox", Bitrate)], 2);
+        let s = settings(&["syncbox"], &[("syncbox", Bitrate), ("essentia", Bpm)], 2);
         s.write(&conn).unwrap();
         let read = AnalysisSettings::read(&conn, 8).unwrap();
         assert_eq!(read.pairs, s.pairs);
@@ -394,22 +398,22 @@ mod tests {
     #[test]
     fn normalising_drops_unknown_and_unsupported_and_orders_pairs() {
         let s = settings(
-            &["essentia", "nope", "oximedia", "oximedia"],
+            &["essentia", "nope", "syncbox", "syncbox"],
             &[
                 ("essentia", Genre),
-                ("oximedia", Genre),
+                ("syncbox", Genre),
                 ("nope", Bpm),
-                ("oximedia", Bitrate),
-                ("oximedia", Bpm),
-                ("oximedia", Genre),
+                ("syncbox", Bitrate),
+                ("essentia", Bpm),
+                ("essentia", Genre),
             ],
             0,
         );
         assert_eq!(
             s.normalised(4),
             settings(
-                &["oximedia", "essentia"],
-                &[("oximedia", Bpm), ("oximedia", Genre), ("essentia", Genre)],
+                &["syncbox", "essentia"],
+                &[("syncbox", Bitrate), ("essentia", Bpm), ("essentia", Genre)],
                 1
             )
         );
@@ -423,8 +427,8 @@ mod tests {
         write_setting(
             &conn,
             PAIRS_KEY,
-            r#"[{"engine":"oximedia","aspect":"key"},
-                {"engine":"oximedia","aspect":"valence"},
+            r#"[{"engine":"essentia","aspect":"key"},
+                {"engine":"essentia","aspect":"valence"},
                 {"engine":"nope","aspect":"bpm"},
                 {"aspect":"bpm"},
                 "junk"]"#,
@@ -435,7 +439,7 @@ mod tests {
             AnalysisSettings::read(&conn, 8).unwrap(),
             settings(
                 &ALL_ENGINES,
-                &[("oximedia", Key), ("syncbox", Fingerprint)],
+                &[("syncbox", Fingerprint), ("essentia", Key)],
                 2
             )
         );
@@ -450,16 +454,14 @@ mod tests {
     #[test]
     fn migrates_old_settings_with_every_previously_on_combination() {
         let conn = synced_db(&[]);
-        write_setting(&conn, LEGACY_ENGINES_KEY, r#"["oximedia","essentia"]"#).unwrap();
+        write_setting(&conn, LEGACY_ENGINES_KEY, r#"["essentia"]"#).unwrap();
         write_setting(&conn, LEGACY_ASPECTS_KEY, r#"["genre","bpm","bitrate"]"#).unwrap();
         write_setting(&conn, PARALLELISM_KEY, "3").unwrap();
         // syncbox was off, so it gets no bitrate pair; its Fingerprint pair is
         // new, and waits for the Engine to be turned on.
         let migrated = settings(
-            &["oximedia", "essentia"],
+            &["essentia"],
             &[
-                ("oximedia", Bpm),
-                ("oximedia", Genre),
                 ("syncbox", Fingerprint),
                 ("essentia", Bpm),
                 ("essentia", Genre),
@@ -511,7 +513,7 @@ mod tests {
         write_setting(
             &conn,
             PAIRS_KEY,
-            r#"[{"engine":"oximedia","aspect":"bpm"}]"#,
+            r#"[{"engine":"essentia","aspect":"bpm"}]"#,
         )
         .unwrap();
         // The Engines key is missing, so it falls back to its default.
@@ -519,7 +521,7 @@ mod tests {
             AnalysisSettings::read(&conn, 8).unwrap(),
             settings(
                 &ALL_ENGINES,
-                &[("oximedia", Bpm), ("syncbox", Fingerprint)],
+                &[("syncbox", Fingerprint), ("essentia", Bpm)],
                 2
             )
         );
@@ -528,26 +530,26 @@ mod tests {
     #[test]
     fn says_why_there_is_nothing_to_analyse() {
         assert_eq!(
-            settings(&["oximedia"], &[("oximedia", Bpm)], 1).nothing_to_analyse(),
+            settings(&["syncbox"], &[("syncbox", Bitrate)], 1).nothing_to_analyse(),
             None
         );
         assert_eq!(
-            settings(&[], &[("oximedia", Bpm)], 1).nothing_to_analyse(),
+            settings(&[], &[("syncbox", Bitrate)], 1).nothing_to_analyse(),
             Some("No Engine is turned on in Settings.")
         );
         assert_eq!(
-            settings(&["oximedia"], &[], 1).nothing_to_analyse(),
+            settings(&["syncbox"], &[], 1).nothing_to_analyse(),
             Some("No Aspect is turned on in Settings.")
         );
         // Pairs only for an Engine that is off.
         assert_eq!(
-            settings(&["oximedia"], &[("syncbox", Bitrate)], 1).nothing_to_analyse(),
+            settings(&["syncbox"], &[("essentia", Genre)], 1).nothing_to_analyse(),
             Some("No Aspect is turned on in Settings.")
         );
         let unsupported = Some("No enabled Engine supports the Aspects turned on in Settings.");
-        // Not normalised: oximedia doesn't compute bitrate.
+        // Not normalised: syncbox doesn't compute BPM.
         assert_eq!(
-            settings(&["oximedia"], &[("oximedia", Bitrate)], 1).nothing_to_analyse(),
+            settings(&["syncbox"], &[("syncbox", Bpm)], 1).nothing_to_analyse(),
             unsupported
         );
         // An unavailable Engine computes nothing.

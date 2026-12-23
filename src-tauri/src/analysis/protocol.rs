@@ -89,7 +89,7 @@ mod tests {
             track_id: "t1".into(),
             path: "E:\\Music\\Ünïcødé\ntrack.flac".into(),
             engines: vec![EngineAspects {
-                engine: "oximedia".into(),
+                engine: "essentia".into(),
                 aspects: vec![Aspect::Bpm, Aspect::Key],
             }],
             model_dir: Some("C:\\Program Files\\SyncBox\\models".into()),
@@ -102,7 +102,7 @@ mod tests {
         for phase in [
             Phase::Decoding,
             Phase::Analysing {
-                engine: "oximedia".into(),
+                engine: "essentia".into(),
                 aspects: vec![Aspect::Bpm, Aspect::Key],
             },
         ] {
@@ -121,7 +121,7 @@ mod tests {
             &mut buf,
             &WorkerMessage::Phase {
                 phase: Phase::Analysing {
-                    engine: "oximedia".into(),
+                    engine: "essentia".into(),
                     aspects: vec![Aspect::Bpm],
                 },
                 elapsed_ms: 5,
@@ -130,7 +130,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             String::from_utf8(buf).unwrap(),
-            "{\"type\":\"phase\",\"phase\":{\"phase\":\"analysing\",\"engine\":\"oximedia\",\"aspects\":[\"bpm\"]},\"elapsedMs\":5}\n"
+            "{\"type\":\"phase\",\"phase\":{\"phase\":\"analysing\",\"engine\":\"essentia\",\"aspects\":[\"bpm\"]},\"elapsedMs\":5}\n"
         );
     }
 
@@ -141,7 +141,7 @@ mod tests {
                 decode_ms: 10,
                 runs: vec![
                     EngineRun {
-                        engine: "oximedia".into(),
+                        engine: "essentia".into(),
                         version: "0.2.1+sb1".into(),
                         analyse_ms: 20,
                         result: Ok(vec![

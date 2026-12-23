@@ -247,6 +247,7 @@ describe("More Aspects", () => {
       "oximedia:loudness": -20,
       "oximedia:dynamics": 14,
       "oximedia:genre": [{ label: "Rock", confidence: 0.5 }],
+      "essentia:genre": [{ label: "Rock", confidence: 0.5 }],
     },
   };
   const rows = toTableRows(
@@ -273,7 +274,8 @@ describe("More Aspects", () => {
   test("genre shows ranked labels with whole percentages, styles only", () => {
     expect(rows[0].oximediaGenre).toBe("Drum n Bass 62%, Jungle 21%");
     expect(rows[0].essentiaGenre).toBe("Liquid Funk 48%, Drum n Bass 31%");
-    expect(rows[1].essentiaGenre).toBe("");
+    expect(rows[1].essentiaGenre).toBe("Rock 50%");
+    expect(rows[2].essentiaGenre).toBe("");
   });
 
   test("a legacy single genre label still shows", () => {
@@ -282,13 +284,13 @@ describe("More Aspects", () => {
       {},
       {
         // A bare string has no confidence to show.
-        x: { "oximedia:genre": "rock" },
+        x: { "essentia:genre": "rock" },
         // The backend turns a legacy row into a one-label list.
-        y: { "oximedia:genre": [{ label: "rock", confidence: 0.4 }] },
+        y: { "essentia:genre": [{ label: "rock", confidence: 0.4 }] },
       },
     );
-    expect(bare.oximediaGenre).toBe("rock");
-    expect(one.oximediaGenre).toBe("rock 40%");
+    expect(bare.essentiaGenre).toBe("rock");
+    expect(one.essentiaGenre).toBe("rock 40%");
   });
 
   test("numbers sort as numbers and genre by its top label", () => {
@@ -300,8 +302,8 @@ describe("More Aspects", () => {
     // The reverse of oximedia's energy, with no result last.
     expect(ids("oximediaEnergy")).toEqual(["b", "a", "c"]);
     expect(ids("essentiaEnergy")).toEqual(["a", "b", "c"]);
-    // "Drum n Bass" (the style shown), then "Rock", then no genre.
-    expect(ids("oximediaGenre")).toEqual(["a", "b", "c"]);
+    // "Liquid Funk" (the style shown), then "Rock", then no genre.
+    expect(ids("essentiaGenre")).toEqual(["a", "b", "c"]);
   });
 
   test("genre ties on the top label sort by its confidence", () => {
@@ -310,13 +312,13 @@ describe("More Aspects", () => {
       {},
       {
         hi: {
-          "oximedia:genre": [
+          "essentia:genre": [
             { label: "House", confidence: 0.9 },
             { label: "Acid", confidence: 0.05 },
           ],
         },
         lo: {
-          "oximedia:genre": [
+          "essentia:genre": [
             { label: "Electronic---House", confidence: 0.3 },
             { label: "Zouk", confidence: 0.2 },
           ],
@@ -324,7 +326,7 @@ describe("More Aspects", () => {
       },
     );
     const ids = (direction: "ascending" | "descending") =>
-      sortRows(same, [{ sortKey: "oximediaGenre", direction }]).map(
+      sortRows(same, [{ sortKey: "essentiaGenre", direction }]).map(
         (r) => r.id,
       );
     expect(ids("ascending")).toEqual(["lo", "hi", "none"]);

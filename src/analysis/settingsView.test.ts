@@ -9,11 +9,13 @@ import {
   withPair,
 } from "./settingsView";
 
+/** `fake` stands in for any Engine that shares an Aspect (genre) with
+ * essentia, which can become unavailable. */
 const withEssentia = (unavailableReason: string | null): EngineCatalog => ({
   engines: [
     {
-      id: "oximedia",
-      version: "0.2.1+sb2",
+      id: "fake",
+      version: "1",
       aspects: ["bpm", "key", "genre"],
       unavailableReason: null,
       licence: null,
@@ -50,7 +52,7 @@ const settings = (engines: string[], pairs: string[]): AnalysisSettings => ({
   parallelism: 2,
 });
 
-const ALL = ["oximedia", "syncbox", "essentia"];
+const ALL = ["fake", "syncbox", "essentia"];
 
 const aspect = (
   c: EngineCatalog,
@@ -67,11 +69,11 @@ describe("aspectAvailability", () => {
     const shown = aspectAvailability(catalog, settings(ALL, []));
     expect(shown.map((a) => [a.label, a.engines.map((s) => s.engine)])).toEqual(
       [
-        ["BPM", ["oximedia"]],
-        ["Key", ["oximedia"]],
+        ["BPM", ["fake"]],
+        ["Key", ["fake"]],
         ["Bitrate", ["syncbox"]],
         ["Danceability", []],
-        ["Genre", ["oximedia", "essentia"]],
+        ["Genre", ["fake", "essentia"]],
         ["Fingerprint", ["syncbox"]],
       ],
     );
@@ -82,22 +84,22 @@ describe("aspectAvailability", () => {
     expect(genre.isAvailable).toBe(true);
     expect(genre.reason).toBeNull();
     expect(genre.engines.map((s) => [s.engine, s.isOn, s.isDisabled])).toEqual([
-      ["oximedia", false, false],
+      ["fake", false, false],
       ["essentia", true, false],
     ]);
   });
 
   test("an Aspect with every pair off names the Engines that compute it", () => {
     expect(
-      aspect(catalog, settings(ALL, ["oximedia/bpm"]), "genre"),
+      aspect(catalog, settings(ALL, ["fake/bpm"]), "genre"),
     ).toMatchObject({
       isAvailable: false,
-      reason: "Turn on an Engine that computes it: oximedia, essentia.",
+      reason: "Turn on an Engine that computes it: fake, essentia.",
     });
     expect(
       aspect(withEssentia(missing), settings(ALL, []), "genre").reason,
     ).toBe(
-      "Turn on an Engine that computes it: oximedia, essentia (unavailable).",
+      "Turn on an Engine that computes it: fake, essentia (unavailable).",
     );
   });
 
@@ -125,13 +127,13 @@ describe("aspectAvailability", () => {
   });
 
   test("an Engine turned off disables its switches", () => {
-    const bpm = aspect(catalog, settings(["syncbox"], ["oximedia/bpm"]), "bpm");
+    const bpm = aspect(catalog, settings(["syncbox"], ["fake/bpm"]), "bpm");
     expect(bpm).toMatchObject({ isAvailable: false });
     expect(bpm.engines[0]).toEqual({
-      engine: "oximedia",
+      engine: "fake",
       isOn: false,
       isDisabled: true,
-      disabledReason: "Turn on oximedia to use it.",
+      disabledReason: "Turn on fake to use it.",
     });
   });
 });
@@ -139,8 +141,8 @@ describe("aspectAvailability", () => {
 describe("withEngine", () => {
   test("turning an Engine off and on again restores its switches", () => {
     const before = settings(ALL, [
-      "oximedia/bpm",
-      "oximedia/genre",
+      "fake/bpm",
+      "fake/genre",
       "essentia/genre",
     ]);
     const switches = (s: AnalysisSettings) =>
@@ -148,16 +150,16 @@ describe("withEngine", () => {
         a.engines.map((p) => [a.aspect, p.engine, p.isOn, p.isDisabled]),
       );
 
-    const off = withEngine(before, catalog, "oximedia", false);
+    const off = withEngine(before, catalog, "fake", false);
     expect(off.engines).toEqual(["syncbox", "essentia"]);
     expect(off.pairs).toEqual(before.pairs);
     for (const [, engine, isOn, isDisabled] of switches(off))
-      if (engine === "oximedia")
+      if (engine === "fake")
         expect([isOn, isDisabled]).toEqual([false, true]);
     // essentia's genre is unaffected.
     expect(aspect(catalog, off, "genre").isAvailable).toBe(true);
 
-    const on = withEngine(off, catalog, "oximedia", true);
+    const on = withEngine(off, catalog, "fake", true);
     expect(on).toEqual(before);
     expect(switches(on)).toEqual(switches(before));
   });
@@ -166,25 +168,25 @@ describe("withEngine", () => {
 describe("withPair", () => {
   test("adds in Engine then Aspect order and removes", () => {
     const s = settings(ALL, ["essentia/genre"]);
-    const added = withPair(s, catalog, "oximedia", "key", true);
-    const both = withPair(added, catalog, "oximedia", "bpm", true);
+    const added = withPair(s, catalog, "fake", "key", true);
+    const both = withPair(added, catalog, "fake", "bpm", true);
     expect(both.pairs).toEqual([
-      { engine: "oximedia", aspect: "bpm" },
-      { engine: "oximedia", aspect: "key" },
+      { engine: "fake", aspect: "bpm" },
+      { engine: "fake", aspect: "key" },
       { engine: "essentia", aspect: "genre" },
     ]);
     expect(withPair(both, catalog, "essentia", "genre", false).pairs).toEqual([
-      { engine: "oximedia", aspect: "bpm" },
-      { engine: "oximedia", aspect: "key" },
+      { engine: "fake", aspect: "bpm" },
+      { engine: "fake", aspect: "key" },
     ]);
     expect(both.engines).toEqual(ALL);
   });
 
   test("pairOrder lists every supported pair", () => {
     expect(pairOrder(catalog)).toEqual([
-      "oximedia/bpm",
-      "oximedia/key",
-      "oximedia/genre",
+      "fake/bpm",
+      "fake/key",
+      "fake/genre",
       "syncbox/bitrate",
       "syncbox/fingerprint",
       "essentia/genre",
@@ -195,7 +197,7 @@ describe("withPair", () => {
 describe("nothingToAnalyse", () => {
   test("null when an enabled, available Engine has a pair on", () => {
     expect(
-      nothingToAnalyse(catalog, settings(["oximedia"], ["oximedia/bpm"])),
+      nothingToAnalyse(catalog, settings(["fake"], ["fake/bpm"])),
     ).toBeNull();
     expect(
       nothingToAnalyse(catalog, settings(["essentia"], ["essentia/genre"])),
@@ -203,15 +205,15 @@ describe("nothingToAnalyse", () => {
   });
 
   test("explains each way there can be nothing to do", () => {
-    expect(nothingToAnalyse(catalog, settings([], ["oximedia/bpm"]))).toBe(
+    expect(nothingToAnalyse(catalog, settings([], ["fake/bpm"]))).toBe(
       "No Engine is turned on in Settings.",
     );
-    expect(nothingToAnalyse(catalog, settings(["oximedia"], []))).toBe(
+    expect(nothingToAnalyse(catalog, settings(["fake"], []))).toBe(
       "No Aspect is turned on in Settings.",
     );
     // Pairs only for an Engine that is off.
     expect(
-      nothingToAnalyse(catalog, settings(["syncbox"], ["oximedia/bpm"])),
+      nothingToAnalyse(catalog, settings(["syncbox"], ["fake/bpm"])),
     ).toBe("No Aspect is turned on in Settings.");
     expect(
       nothingToAnalyse(

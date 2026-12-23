@@ -7,29 +7,29 @@ describe("groupResults", () => {
       groupResults([
         {
           trackId: "t1",
-          engine: "oximedia",
+          engine: "essentia",
           aspect: "bpm",
           value: 124,
           confidence: 0.8,
         },
         {
           trackId: "t1",
-          engine: "oximedia",
+          engine: "essentia",
           aspect: "key",
           value: "Am",
           confidence: null,
         },
         {
           trackId: "t2",
-          engine: "oximedia",
+          engine: "essentia",
           aspect: "bpm",
           value: 90,
           confidence: null,
         },
       ]),
     ).toEqual({
-      t1: { "oximedia:bpm": 124, "oximedia:key": "Am" },
-      t2: { "oximedia:bpm": 90 },
+      t1: { "essentia:bpm": 124, "essentia:key": "Am" },
+      t2: { "essentia:bpm": 90 },
     });
   });
 });

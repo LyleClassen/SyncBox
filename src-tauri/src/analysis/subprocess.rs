@@ -360,7 +360,7 @@ mod tests {
     #[test]
     fn serves_phases_then_the_outcome() {
         let path = write_temp("subprocess-serve.wav", &wav());
-        let msgs = replies(&request(&job(path.clone(), &["oximedia"])));
+        let msgs = replies(&request(&job(path.clone(), &["syncbox"])));
         let phases: Vec<&Phase> = msgs
             .iter()
             .filter_map(|m| match m {
@@ -370,17 +370,17 @@ mod tests {
             .collect();
         assert_eq!(phases[0], &Phase::Decoding);
         assert!(
-            phases[1..].iter().all(|p| p.engine() == Some("oximedia")),
+            phases[1..].iter().all(|p| p.engine() == Some("syncbox")),
             "{phases:?}"
         );
-        assert_eq!(phases[1].aspects().map(<[_]>::len), Some(6), "{phases:?}");
+        assert_eq!(phases[1].aspects().map(<[_]>::len), Some(2), "{phases:?}");
         let Some(WorkerMessage::Done {
             outcome: Outcome::Ran { runs, .. },
         }) = msgs.last()
         else {
             panic!("{msgs:?}")
         };
-        assert_eq!(runs[0].engine, "oximedia");
+        assert_eq!(runs[0].engine, "syncbox");
         let _ = std::fs::remove_file(&path);
     }
 
@@ -427,7 +427,7 @@ mod tests {
         let spawner = ProcessSpawner::new("Z:/not/a/syncbox.exe");
         let (tx, rx) = std::sync::mpsc::channel();
         spawner.spawn(
-            job("x.wav".into(), &["oximedia"]),
+            job("x.wav".into(), &["syncbox"]),
             Box::new(|_| {}),
             Box::new(move |o| tx.send(o).unwrap()),
         );

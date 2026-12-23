@@ -760,26 +760,27 @@ mod tests {
         }
     }
 
-    /// Two Engines: oximedia with BPM and key, and a fake with BPM.
+    /// Two Engines: syncbox with bitrate and fingerprint, and a fake with
+    /// BPM.
     fn ran(_: &Job) -> Outcome {
         Outcome::Ran {
             decode_ms: 10,
             runs: vec![
                 EngineRun {
-                    engine: "oximedia".into(),
-                    version: "0.2.1+sb1".into(),
+                    engine: "syncbox".into(),
+                    version: "v1".into(),
                     analyse_ms: 20,
                     result: Ok(vec![
-                        result(Aspect::Bpm, AspectValue::Number(124.0)),
-                        result(Aspect::Key, AspectValue::Text("Am".into())),
+                        result(Aspect::Bitrate, AspectValue::Number(320.0)),
+                        result(Aspect::Fingerprint, AspectValue::Text("fp".into())),
                     ]),
                     splits: vec![
                         AspectSplit {
-                            aspects: vec![Aspect::Bpm],
+                            aspects: vec![Aspect::Bitrate],
                             ms: 15,
                         },
                         AspectSplit {
-                            aspects: vec![Aspect::Key],
+                            aspects: vec![Aspect::Fingerprint],
                             ms: 5,
                         },
                     ],
@@ -821,15 +822,16 @@ mod tests {
         online: Arc<AtomicBool>,
     }
 
-    /// A queue with oximedia computing BPM and key: the tests below were
-    /// written for that, and don't depend on the other Engines and Aspects.
+    /// A queue with syncbox computing bitrate and fingerprint: an Engine
+    /// that is always available, with two Aspects it runs one after the
+    /// other. The tests below don't depend on the other Engines and Aspects.
     fn setup(tracks: &[&str], spawner: Arc<FakeSpawner>) -> Setup {
         let conn = synced_db(tracks);
         AnalysisSettings {
-            engines: vec!["oximedia".into()],
+            engines: vec!["syncbox".into()],
             pairs: vec![
-                AspectPair::new("oximedia", Aspect::Bpm),
-                AspectPair::new("oximedia", Aspect::Key),
+                AspectPair::new("syncbox", Aspect::Bitrate),
+                AspectPair::new("syncbox", Aspect::Fingerprint),
             ],
             parallelism: crate::analysis::settings::DEFAULT_PARALLELISM,
         }
@@ -1005,8 +1007,8 @@ mod tests {
             rows,
             [
                 row("fake", "bpm", "62.0", "1"),
-                row("oximedia", "bpm", "124.0", "0.2.1+sb1"),
-                row("oximedia", "key", "Am", "0.2.1+sb1"),
+                row("syncbox", "bitrate", "320.0", "v1"),
+                row("syncbox", "fingerprint", "fp", "v1"),
             ]
         );
         assert_eq!(s.status("t1"), "done");
@@ -1039,8 +1041,8 @@ mod tests {
             [
                 t("checking", None, None),
                 t("decoding", None, None),
-                t("analysing", Some("oximedia"), Some(r#"["bpm"]"#)),
-                t("analysing", Some("oximedia"), Some(r#"["key"]"#)),
+                t("analysing", Some("syncbox"), Some(r#"["bitrate"]"#)),
+                t("analysing", Some("syncbox"), Some(r#"["fingerprint"]"#)),
                 t("analysing", Some("fake"), Some(r#"["bpm"]"#)),
                 t("saving", None, None),
             ]
@@ -1049,8 +1051,8 @@ mod tests {
             s.count(
                 "SELECT COUNT(*) FROM sb_analysis_phase_timing
                  WHERE (phase = 'decoding' AND ms = 10)
-                    OR (phase = 'analysing' AND engine = 'oximedia' AND engine_version = '0.2.1+sb1'
-                        AND aspects = '[\"bpm\"]' AND ms = 15)"
+                    OR (phase = 'analysing' AND engine = 'syncbox' AND engine_version = 'v1'
+                        AND aspects = '[\"bitrate\"]' AND ms = 15)"
             ),
             2
         );
@@ -1119,7 +1121,7 @@ mod tests {
         s.queue.enqueue(&ids(&["t1"]), false).unwrap();
         assert_eq!(
             plan_of(&lock(&spawner.jobs)[0]),
-            oximedia(&[Aspect::Bpm, Aspect::Key]),
+            syncbox(&[Aspect::Bitrate, Aspect::Fingerprint]),
             "the worker is asked for each Engine's Aspects"
         );
         spawner.release();
@@ -1142,7 +1144,11 @@ mod tests {
             log,
             [
                 p("decoding", None, None),
-                p("analysing", Some("oximedia"), Some(r#"["bpm","key"]"#)),
+                p(
+                    "analysing",
+                    Some("syncbox"),
+                    Some(r#"["bitrate","fingerprint"]"#)
+                ),
                 p("saving", None, None),
                 // A finished item has no Phase.
                 (None, None, None),
@@ -1238,17 +1244,17 @@ mod tests {
     fn plan_reads_the_old_shape_as_every_engine_with_its_listed_aspects() {
         assert_eq!(
             old_plan(
-                Some(&["oximedia", "syncbox"]),
+                Some(&["syncbox", "essentia"]),
                 Some(&[Aspect::Bpm, Aspect::Bitrate])
             ),
             [
-                plan_entry("oximedia", &[Aspect::Bpm]),
                 plan_entry("syncbox", &[Aspect::Bitrate]),
+                plan_entry("essentia", &[Aspect::Bpm]),
             ]
         );
         // An Engine supporting none of the listed Aspects doesn't run.
         assert_eq!(
-            old_plan(Some(&["oximedia", "syncbox"]), Some(&[Aspect::Bitrate])),
+            old_plan(Some(&["syncbox", "essentia"]), Some(&[Aspect::Bitrate])),
             [plan_entry("syncbox", &[Aspect::Bitrate])]
         );
         // Neither stored: every Engine, every Aspect it supports.
@@ -1275,8 +1281,8 @@ mod tests {
                 engine: "essentia".into(),
                 aspects: vec![Aspect::Genre],
             }]),
-            engines: Some(vec!["oximedia".into()]),
-            aspects: Some(vec![Aspect::Bpm]),
+            engines: Some(vec!["syncbox".into()]),
+            aspects: Some(vec![Aspect::Bitrate]),
         };
         assert_eq!(
             plan(&item),
@@ -1295,7 +1301,7 @@ mod tests {
         lock(&s.db)
             .execute_batch(
                 r#"INSERT INTO sb_analysis_queue (track_id, status, queued_at, engines, aspects)
-                     VALUES ('t1', 'pending', 1, '["oximedia","syncbox"]', '["bpm","bitrate"]'),
+                     VALUES ('t1', 'pending', 1, '["syncbox","essentia"]', '["bpm","bitrate"]'),
                             ('t2', 'pending', 1, NULL, NULL),
                             ('t3', 'pending', 1, '["nope"]', '["key"]');"#,
             )
@@ -1311,8 +1317,8 @@ mod tests {
                 (
                     "t1".into(),
                     vec![
-                        plan_entry("oximedia", &[Aspect::Bpm]),
                         plan_entry("syncbox", &[Aspect::Bitrate]),
+                        plan_entry("essentia", &[Aspect::Bpm]),
                     ]
                 ),
                 ("t2".into(), every),
@@ -1389,7 +1395,7 @@ mod tests {
         assert_eq!(
             s.count(
                 "SELECT COUNT(*) FROM sb_analysis_history
-                 WHERE engine = 'oximedia' AND analyse_ms = 20"
+                 WHERE engine = 'syncbox' AND analyse_ms = 20"
             ),
             2
         );
@@ -1669,18 +1675,18 @@ mod tests {
         let spawner = FakeSpawner::holding();
         let s = setup(&["t1", "t2", "t3"], spawner.clone());
         s.set_parallelism(1);
-        s.with_pairs(&["oximedia"], &[("oximedia", Aspect::Key)]);
+        s.with_pairs(&["syncbox"], &[("syncbox", Aspect::Fingerprint)]);
         s.queue.enqueue(&ids(&["t1", "t2"]), false).unwrap();
-        s.with_pairs(&["oximedia"], &[("oximedia", Aspect::Bpm)]);
+        s.with_pairs(&["syncbox"], &[("syncbox", Aspect::Bitrate)]);
         s.queue.enqueue(&ids(&["t3"]), false).unwrap();
         spawner.release();
         spawner.release();
         assert_eq!(
             job_aspects(&spawner),
             [
-                ("t1".into(), oximedia(&[Aspect::Key])),
-                ("t2".into(), oximedia(&[Aspect::Key])),
-                ("t3".into(), oximedia(&[Aspect::Bpm])),
+                ("t1".into(), syncbox(&[Aspect::Fingerprint])),
+                ("t2".into(), syncbox(&[Aspect::Fingerprint])),
+                ("t3".into(), syncbox(&[Aspect::Bitrate])),
             ]
         );
     }
@@ -1709,14 +1715,21 @@ mod tests {
         assert_eq!(*lock(&s.changes), [QueueChange::All]);
     }
 
-    /// Stores a result for this Track, as if an earlier run had made it.
+    /// Stores a syncbox result for this Track, as if an earlier run had
+    /// made it.
     fn store_result(s: &Setup, track: &str, aspect: &str, version: &str) {
+        store_engine_result(s, "syncbox", track, aspect, version);
+    }
+
+    /// Stores this Engine's result for this Track, as if an earlier run had
+    /// made it.
+    fn store_engine_result(s: &Setup, engine: &str, track: &str, aspect: &str, version: &str) {
         lock(&s.db)
             .execute(
                 "INSERT INTO sb_analysis_result
                  (track_id, engine, aspect, value, engine_version, analysed_at)
-                 VALUES (?1, 'oximedia', ?2, 1, ?3, 1)",
-                [track, aspect, version],
+                 VALUES (?1, ?2, ?3, 1, ?4, 1)",
+                [track, engine, aspect, version],
             )
             .unwrap();
     }
@@ -1731,9 +1744,14 @@ mod tests {
             .collect()
     }
 
-    /// A plan of oximedia alone, with these Aspects.
-    fn oximedia(aspects: &[Aspect]) -> Plan {
-        vec![("oximedia".into(), aspects.to_vec())]
+    /// A plan of this Engine alone, with these Aspects.
+    fn only(engine: &str, aspects: &[Aspect]) -> Plan {
+        vec![(engine.into(), aspects.to_vec())]
+    }
+
+    /// A plan of syncbox alone, with these Aspects.
+    fn syncbox(aspects: &[Aspect]) -> Plan {
+        only("syncbox", aspects)
     }
 
     /// What each started job asked for, by Track.
@@ -1744,18 +1762,25 @@ mod tests {
             .collect()
     }
 
-    const OXIMEDIA: &str = "0.2.1+sb2";
+    /// This Engine's current version.
+    fn current_version(engine: &str) -> &'static str {
+        super::super::engine::engine(engine).unwrap().version()
+    }
+
+    fn syncbox_version() -> &'static str {
+        current_version("syncbox")
+    }
 
     #[test]
     fn results_stored_at_the_current_engine_version_are_skipped() {
         let spawner = FakeSpawner::holding();
         let s = setup(&["done", "half", "old", "new"], spawner.clone());
         s.set_parallelism(4);
-        store_result(&s, "done", "bpm", OXIMEDIA);
-        store_result(&s, "done", "key", OXIMEDIA);
-        store_result(&s, "half", "bpm", OXIMEDIA);
-        store_result(&s, "old", "bpm", "0.1.0");
-        store_result(&s, "old", "key", "0.1.0");
+        store_result(&s, "done", "bitrate", syncbox_version());
+        store_result(&s, "done", "fingerprint", syncbox_version());
+        store_result(&s, "half", "bitrate", syncbox_version());
+        store_result(&s, "old", "bitrate", "0.1.0");
+        store_result(&s, "old", "fingerprint", "0.1.0");
 
         let enqueued = s
             .queue
@@ -1772,9 +1797,15 @@ mod tests {
         assert_eq!(
             job_aspects(&spawner),
             [
-                ("half".into(), oximedia(&[Aspect::Key])),
-                ("old".into(), oximedia(&[Aspect::Bpm, Aspect::Key])),
-                ("new".into(), oximedia(&[Aspect::Bpm, Aspect::Key])),
+                ("half".into(), syncbox(&[Aspect::Fingerprint])),
+                (
+                    "old".into(),
+                    syncbox(&[Aspect::Bitrate, Aspect::Fingerprint])
+                ),
+                (
+                    "new".into(),
+                    syncbox(&[Aspect::Bitrate, Aspect::Fingerprint])
+                ),
             ]
         );
         assert_eq!(
@@ -1796,8 +1827,9 @@ mod tests {
                 ("syncbox", Aspect::Fingerprint),
             ],
         );
-        store_result(&s, "t1", "bpm", OXIMEDIA);
-        store_result(&s, "t1", "key", OXIMEDIA);
+        let oximedia = current_version("oximedia");
+        store_engine_result(&s, "oximedia", "t1", "bpm", oximedia);
+        store_engine_result(&s, "oximedia", "t1", "key", oximedia);
         s.queue.enqueue(&ids(&["t1"]), false).unwrap();
         assert_eq!(
             job_aspects(&spawner),
@@ -1812,8 +1844,8 @@ mod tests {
     fn only_enabled_aspects_count_when_skipping() {
         let spawner = FakeSpawner::holding();
         let s = setup(&["t1"], spawner.clone());
-        s.with_pairs(&["oximedia"], &[("oximedia", Aspect::Bpm)]);
-        store_result(&s, "t1", "bpm", OXIMEDIA);
+        s.with_pairs(&["syncbox"], &[("syncbox", Aspect::Bitrate)]);
+        store_result(&s, "t1", "bitrate", syncbox_version());
         let enqueued = s.queue.enqueue(&ids(&["t1"]), false).unwrap();
         assert_eq!((enqueued.queued, enqueued.skipped), (0, 1));
         assert!(spawner.job_tracks().is_empty());
@@ -1857,7 +1889,7 @@ mod tests {
             .into_iter()
             .map(|w| (w.id, w.aspects))
             .collect();
-        let mut expected = oximedia(&OXIMEDIA_OTHER_ASPECTS);
+        let mut expected = only("oximedia", &OXIMEDIA_OTHER_ASPECTS);
         // essentia computes genre only where its model is present.
         if essentia_available() {
             expected.push(("essentia".into(), vec![Aspect::Genre]));
@@ -1885,7 +1917,7 @@ mod tests {
         let s = setup(&["t1"], spawner.clone());
         s.with_pairs(&["oximedia", "essentia"], &OXIMEDIA_BUT_GENRE);
         s.queue.enqueue(&ids(&["t1"]), false).unwrap();
-        let mut expected = oximedia(&OXIMEDIA_OTHER_ASPECTS);
+        let mut expected = only("oximedia", &OXIMEDIA_OTHER_ASPECTS);
         if essentia_available() {
             expected.push(("essentia".into(), vec![Aspect::Genre]));
         }
@@ -1897,30 +1929,34 @@ mod tests {
         let spawner = FakeSpawner::holding();
         let s = setup(&["t1", "t2"], spawner.clone());
         s.set_parallelism(2);
-        store_result(&s, "t1", "key", OXIMEDIA);
-        store_result(&s, "t2", "bpm", OXIMEDIA);
-        store_result(&s, "t2", "key", OXIMEDIA);
+        store_result(&s, "t1", "fingerprint", syncbox_version());
+        store_result(&s, "t2", "bitrate", syncbox_version());
+        store_result(&s, "t2", "fingerprint", syncbox_version());
 
-        // BPM off: both Tracks have their key, so nothing is queued.
-        s.with_pairs(&["oximedia"], &[("oximedia", Aspect::Key)]);
+        // Bitrate off: both Tracks have their fingerprint, so nothing is
+        // queued.
+        s.with_pairs(&["syncbox"], &[("syncbox", Aspect::Fingerprint)]);
         let enqueued = s.queue.enqueue(&ids(&["t1", "t2"]), false).unwrap();
         assert_eq!((enqueued.queued, enqueued.skipped), (0, 2));
         // Turning a pair off keeps its stored results.
         assert_eq!(
-            s.count("SELECT COUNT(*) FROM sb_analysis_result WHERE aspect = 'bpm'"),
+            s.count("SELECT COUNT(*) FROM sb_analysis_result WHERE aspect = 'bitrate'"),
             1
         );
 
-        // BPM back on: only t1 lacks a current BPM.
+        // Bitrate back on: only t1 lacks a current bitrate.
         s.with_pairs(
-            &["oximedia"],
-            &[("oximedia", Aspect::Bpm), ("oximedia", Aspect::Key)],
+            &["syncbox"],
+            &[
+                ("syncbox", Aspect::Bitrate),
+                ("syncbox", Aspect::Fingerprint),
+            ],
         );
         let enqueued = s.queue.enqueue(&ids(&["t1", "t2"]), false).unwrap();
         assert_eq!((enqueued.queued, enqueued.skipped), (1, 1));
         assert_eq!(
             job_aspects(&spawner),
-            [("t1".into(), oximedia(&[Aspect::Bpm]))]
+            [("t1".into(), syncbox(&[Aspect::Bitrate]))]
         );
     }
 
@@ -1929,8 +1965,8 @@ mod tests {
         let spawner = FakeSpawner::holding();
         let s = setup(&["t1", "t2"], spawner.clone());
         for t in ["t1", "t2"] {
-            store_result(&s, t, "bpm", OXIMEDIA);
-            store_result(&s, t, "key", OXIMEDIA);
+            store_result(&s, t, "bitrate", syncbox_version());
+            store_result(&s, t, "fingerprint", syncbox_version());
         }
         let enqueued = s.queue.enqueue(&ids(&["t1", "t2"]), true).unwrap();
         assert_eq!(
@@ -1944,8 +1980,14 @@ mod tests {
         assert_eq!(
             job_aspects(&spawner),
             [
-                ("t1".into(), oximedia(&[Aspect::Bpm, Aspect::Key])),
-                ("t2".into(), oximedia(&[Aspect::Bpm, Aspect::Key])),
+                (
+                    "t1".into(),
+                    syncbox(&[Aspect::Bitrate, Aspect::Fingerprint])
+                ),
+                (
+                    "t2".into(),
+                    syncbox(&[Aspect::Bitrate, Aspect::Fingerprint])
+                ),
             ]
         );
     }
@@ -1985,8 +2027,8 @@ mod tests {
         // Some already analysed, so the skip check runs for every Track.
         for i in (1..=10_000).step_by(2) {
             let t = format!("t{i}");
-            store_result(&s, &t, "bpm", OXIMEDIA);
-            store_result(&s, &t, "key", OXIMEDIA);
+            store_result(&s, &t, "bitrate", syncbox_version());
+            store_result(&s, &t, "fingerprint", syncbox_version());
         }
         let start = std::time::Instant::now();
         let enqueued = s.queue.store(&tracks(10_000), false).unwrap();
