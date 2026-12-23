@@ -26,7 +26,11 @@ Both are sent as headers, so they stay out of URLs. AcoustID's own error message
 
 A lookup used to skip a Track without a Fingerprint, and the user had to analyse it first. Now the lookup asks the Analysis Queue for that Track's `syncbox` Fingerprint and waits for it in the same run, looking up the Tracks that already have one meanwhile. The lookup is still not a Queue Item: it only adds Queue Items for the Fingerprint alone, whatever the Analysis Settings say, and doesn't change them. Analysis still works offline and never starts a lookup.
 
-- A Track already queued or running is waited for, not queued again.
+- A lookup's Fingerprint items go ahead of every other pending item, in the lookup's order; those an earlier start of the same run is already waiting for stay first.
+- A Track already queued has the Fingerprint added to its item if it lacks it, keeping the rest of its plan, and the item moves forward. The item is still the user's.
+- A Track already running with the Fingerprint is waited for. One running without it gets a follow-up item for the Fingerprint alone, which the lookup created; a pending item isn't claimed while its Track has a running one.
+- Stopping the lookup never cancels an item the user queued, even one the Fingerprint was added to.
+- A paused Analysis Queue stays paused; the lookup's progress says so while Tracks wait for their Fingerprint, and Pause and Resume tell the lookup at once.
 - If a Track's Fingerprint doesn't arrive (its Queue Item failed, or was killed, removed or canceled), it is counted, nothing is stored for it, and the next lookup tries again.
 - Stopping the lookup, or a run ending early, cancels the pending Queue Items it created. A running item finishes and keeps its Fingerprint; items the user queued are left alone.
 - Clear Local DB drops a run that is waiting.

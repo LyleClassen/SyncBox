@@ -30,6 +30,11 @@ export interface LookupProgress {
   } | null;
   /** The user stopped it, and the last request is still ending. */
   isStopping: boolean;
+  /**
+   * The Analysis Queue is paused while Tracks wait for their Fingerprint,
+   * so they wait until it is resumed.
+   */
+  queuePaused: boolean;
 }
 
 /** What starting a lookup did. */

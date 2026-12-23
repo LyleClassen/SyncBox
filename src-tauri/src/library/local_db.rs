@@ -815,10 +815,7 @@ pub fn enqueue_analysis_items(
     {
         // One read of each table rather than three lookups per Track: a
         // bulk queue lists thousands.
-        let known: HashSet<String> = tx
-            .prepare("SELECT id FROM rb_track")?
-            .query_map([], |r| r.get(0))?
-            .collect::<rusqlite::Result<_>>()?;
+        let known = known_track_ids(&tx)?;
         let active: HashMap<String, i64> = tx
             .prepare(
                 "SELECT track_id, id FROM sb_analysis_queue WHERE status IN ('pending', 'running')",
@@ -886,21 +883,8 @@ pub fn enqueue_analysis_items(
                 counts.skipped += 1;
                 continue;
             }
-            // The old shape, for an older SyncBox: the Engines, and every
-            // Aspect any of them computes.
-            let engines: Vec<&str> = plan.iter().map(|p| p.engine.as_str()).collect();
-            let aspects: Vec<Aspect> = Aspect::ALL
-                .into_iter()
-                .filter(|a| plan.iter().any(|p| p.aspects.contains(a)))
-                .collect();
-            insert.execute(params![
-                id,
-                now,
-                to_json(&engines),
-                to_json(&aspects),
-                position,
-                to_json(&plan)
-            ])?;
+            let (engines, aspects) = old_shape(&plan);
+            insert.execute(params![id, now, engines, aspects, position, to_json(&plan)])?;
             items.push(QueuedTrack {
                 track_id: id.clone(),
                 item_id: tx.last_insert_rowid(),
@@ -912,6 +896,137 @@ pub fn enqueue_analysis_items(
     }
     tx.commit()?;
     Ok((counts, items))
+}
+
+/// The ids of every Track in the Local DB, in one read.
+pub fn known_track_ids(conn: &Connection) -> rusqlite::Result<std::collections::HashSet<String>> {
+    conn.prepare("SELECT id FROM rb_track")?
+        .query_map([], |r| r.get(0))?
+        .collect()
+}
+
+/// A plan in the old shape, for an older SyncBox: the JSON lists of its
+/// Engines, and of every Aspect any of them computes.
+fn old_shape(plan: &[EngineAspects]) -> (String, String) {
+    let engines: Vec<&str> = plan.iter().map(|p| p.engine.as_str()).collect();
+    let aspects: Vec<Aspect> = Aspect::ALL
+        .into_iter()
+        .filter(|a| plan.iter().any(|p| p.aspects.contains(a)))
+        .collect();
+    (to_json(&engines), to_json(&aspects))
+}
+
+/// A pending or running Queue Item, with what it was queued to run, stored
+/// as for a [`ClaimedItem`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveItem {
+    pub item_id: i64,
+    pub track_id: String,
+    pub is_running: bool,
+    /// Its place in queue order.
+    pub position: Option<i64>,
+    pub engine_aspects: Option<Vec<EngineAspects>>,
+    pub engines: Option<Vec<String>>,
+    pub aspects: Option<Vec<Aspect>>,
+}
+
+/// Every pending or running Queue Item, oldest first, in one read.
+pub fn active_analysis_items(conn: &Connection) -> rusqlite::Result<Vec<ActiveItem>> {
+    conn.prepare(
+        "SELECT id, track_id, status, position, engine_aspects, engines, aspects
+         FROM sb_analysis_queue WHERE status IN ('pending', 'running') ORDER BY id",
+    )?
+    .query_map([], |r| {
+        Ok(ActiveItem {
+            item_id: r.get(0)?,
+            track_id: r.get(1)?,
+            is_running: r.get::<_, String>(2)? == "running",
+            position: r.get(3)?,
+            engine_aspects: from_json(r.get(4)?),
+            engines: from_json(r.get(5)?),
+            aspects: from_json(r.get(6)?),
+        })
+    })?
+    .collect()
+}
+
+/// Adds one pending Queue Item at the back of the queue, to run `plan`, and
+/// returns its id. It checks neither the Track nor its other items.
+pub fn insert_pending_item(
+    conn: &Connection,
+    track_id: &str,
+    plan: &[EngineAspects],
+    now: i64,
+) -> rusqlite::Result<i64> {
+    let (engines, aspects) = old_shape(plan);
+    conn.execute(
+        "INSERT INTO sb_analysis_queue
+             (track_id, status, queued_at, engines, aspects, position, engine_aspects)
+         VALUES (?1, 'pending', ?2, ?3, ?4, ?5, ?6)",
+        params![
+            track_id,
+            now,
+            engines,
+            aspects,
+            next_position(conn)?,
+            to_json(plan)
+        ],
+    )?;
+    Ok(conn.last_insert_rowid())
+}
+
+/// Replaces a pending Queue Item's plan, in both stored shapes. Returns
+/// whether it was still pending.
+pub fn set_pending_plan(
+    conn: &Connection,
+    item_id: i64,
+    plan: &[EngineAspects],
+) -> rusqlite::Result<bool> {
+    let (engines, aspects) = old_shape(plan);
+    Ok(conn.execute(
+        "UPDATE sb_analysis_queue SET engine_aspects = ?2, engines = ?3, aspects = ?4
+         WHERE id = ?1 AND status = 'pending'",
+        params![item_id, to_json(plan), engines, aspects],
+    )? > 0)
+}
+
+/// Puts these Queue Items ahead of every other pending item, in this order,
+/// leaving the others in their order behind them. Ids that aren't pending,
+/// and repeats, are ignored. Positions are renumbered from the lowest
+/// pending one, writing only the rows whose position changes. Returns
+/// whether the queue order changed.
+pub fn put_pending_first(conn: &Connection, first: &[i64]) -> rusqlite::Result<bool> {
+    use std::collections::{HashMap, HashSet};
+    let pending: Vec<(i64, Option<i64>)> = conn
+        .prepare(
+            "SELECT id, position FROM sb_analysis_queue WHERE status = 'pending'
+             ORDER BY position, id",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    let is_pending: HashSet<i64> = pending.iter().map(|(id, _)| *id).collect();
+    let mut placed = HashSet::new();
+    let mut order: Vec<i64> = first
+        .iter()
+        .copied()
+        .filter(|id| is_pending.contains(id) && placed.insert(*id))
+        .collect();
+    order.extend(
+        pending
+            .iter()
+            .map(|(id, _)| *id)
+            .filter(|id| !placed.contains(id)),
+    );
+    let moved = order.iter().zip(&pending).any(|(id, (was, _))| id != was);
+    let start = pending.iter().filter_map(|(_, p)| *p).min().unwrap_or(1);
+    let positions: HashMap<i64, Option<i64>> = pending.into_iter().collect();
+    let mut set = conn.prepare("UPDATE sb_analysis_queue SET position = ?2 WHERE id = ?1")?;
+    for (position, id) in (start..).zip(&order) {
+        if positions[id] != Some(position) {
+            set.execute(params![id, position])?;
+        }
+    }
+    Ok(moved)
 }
 
 /// The ids of a Playlist's Tracks, in Playlist order. Folders have none.
@@ -959,7 +1074,9 @@ fn next_position(conn: &Connection) -> rusqlite::Result<i64> {
 }
 
 /// Marks the first pending Queue Item in queue order running and returns it, with its
-/// Track's file path. `None` when nothing is pending.
+/// Track's file path. An item whose Track already has a running item is
+/// passed over, so two items for one Track never run at once. `None` when
+/// nothing can be claimed.
 pub fn claim_next_analysis(
     conn: &mut Connection,
     now: i64,
@@ -971,7 +1088,10 @@ pub fn claim_next_analysis(
             "SELECT q.id, q.track_id, t.file_path, q.engines, q.aspects, q.engine_aspects
              FROM sb_analysis_queue q
              LEFT JOIN rb_track t ON t.id = q.track_id
-             WHERE q.status = 'pending' ORDER BY q.position, q.id LIMIT 1",
+             WHERE q.status = 'pending'
+               AND NOT EXISTS (SELECT 1 FROM sb_analysis_queue r
+                               WHERE r.track_id = q.track_id AND r.status = 'running')
+             ORDER BY q.position, q.id LIMIT 1",
             [],
             |r| {
                 Ok(ClaimedItem {
@@ -2950,6 +3070,70 @@ mod tests {
         );
         // A running item can't move.
         assert!(!move_pending_analysis(&mut conn, t4, QueueMove::Down).unwrap());
+    }
+
+    #[test]
+    fn puts_pending_items_first_in_the_order_given() {
+        let tracks = ["t1", "t2", "t3", "t4", "t5"];
+        let mut conn = test_support::synced_db(&tracks);
+        enqueue_analysis(&mut conn, &ids(&tracks), &any_engine(), false, 1).unwrap();
+        let id = |t: &str| -> i64 {
+            conn.query_row(
+                "SELECT id FROM sb_analysis_queue WHERE track_id = ?1",
+                [t],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        let (t1, t2, t4, t5) = (id("t1"), id("t2"), id("t4"), id("t5"));
+        // t1 runs, so it can't move; t4 is given twice.
+        let claimed = claim_next_analysis(&mut conn, 2).unwrap().unwrap();
+        assert_eq!(claimed.item_id, t1);
+        assert!(put_pending_first(&conn, &[t5, t1, t4, t5, 999]).unwrap());
+        assert_eq!(queued(&conn), ["t5", "t4", "t2", "t3"]);
+        // Already first in that order: nothing moves or is written.
+        conn.execute_batch(
+            "CREATE TABLE writes (n INTEGER);
+             CREATE TRIGGER count_writes AFTER UPDATE OF position ON sb_analysis_queue
+             BEGIN INSERT INTO writes VALUES (1); END;",
+        )
+        .unwrap();
+        assert!(!put_pending_first(&conn, &[t5, t4]).unwrap());
+        assert!(!put_pending_first(&conn, &[]).unwrap());
+        assert_eq!(test_support::count(&conn, "SELECT COUNT(*) FROM writes"), 0);
+        // Only rows whose position changes are written.
+        assert!(put_pending_first(&conn, &[t2]).unwrap());
+        assert_eq!(queued(&conn), ["t2", "t5", "t4", "t3"]);
+        assert_eq!(test_support::count(&conn, "SELECT COUNT(*) FROM writes"), 3);
+        // New items still join at the back.
+        conn.execute(
+            "UPDATE sb_analysis_queue SET status = 'done' WHERE id = ?1",
+            [t1],
+        )
+        .unwrap();
+        enqueue_analysis(&mut conn, &ids(&["t1"]), &any_engine(), true, 1).unwrap();
+        assert_eq!(queued(&conn), ["t2", "t5", "t4", "t3", "t1"]);
+    }
+
+    #[test]
+    fn an_item_is_not_claimed_while_its_track_runs_another() {
+        let mut conn = test_support::synced_db(&["t1", "t2"]);
+        enqueue_analysis(&mut conn, &ids(&["t1", "t2"]), &any_engine(), false, 1).unwrap();
+        let first = claim_next_analysis(&mut conn, 2).unwrap().unwrap();
+        assert_eq!(first.track_id, "t1");
+        let follow_up = insert_pending_item(&conn, "t1", &[], 3).unwrap();
+        assert!(put_pending_first(&conn, &[follow_up]).unwrap());
+        assert_eq!(queued(&conn), ["t1", "t2"]);
+        let next = claim_next_analysis(&mut conn, 4).unwrap().unwrap();
+        assert_eq!(next.track_id, "t2", "t1's follow-up waits");
+        assert!(claim_next_analysis(&mut conn, 5).unwrap().is_none());
+        conn.execute(
+            "UPDATE sb_analysis_queue SET status = 'done' WHERE id = ?1",
+            [first.item_id],
+        )
+        .unwrap();
+        let last = claim_next_analysis(&mut conn, 6).unwrap().unwrap();
+        assert_eq!(last.item_id, follow_up);
     }
 
     #[test]
