@@ -26,3 +26,7 @@ Inference is single-threaded. tract's only thread pool is behind its `multithrea
 - The ONNX graph's names are `melspectrogram`, `activations` and `embeddings`. The metadata JSON's `schema` gives the TensorFlow names (`serving_default_melspectrogram`, `PartitionedCall:0/1`), so only its `classes` are read.
 - Debug builds of tract are many times slower; time it only in release builds.
 - tract's version, like oximedia-mir's, will belong in the Engine version once an Engine uses it.
+
+## Update, 2026-12-23
+
+`oximedia-mir` and the rayon cap are gone, so the mentions of them above are historical. Inference is still single-threaded, and Parallelism alone sets how many cores analysis uses.

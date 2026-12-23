@@ -7,6 +7,7 @@ import {
   formatLength,
   formatRating,
   isNumericAspect,
+  knownOptionalColumns,
   type SortKey,
   sortRows,
   statusLabel,
@@ -164,16 +165,12 @@ describe("Unplayable Reasons", () => {
 describe("Analysis Results", () => {
   const results = {
     a: {
-      "oximedia:bpm": 124.03,
-      "oximedia:key": "Am",
-      "essentia:bpm": 174,
-      "essentia:key": "C",
+      "essentia:bpm": 124.03,
+      "essentia:key": "Am",
     },
     b: {
-      "oximedia:bpm": 90,
-      "oximedia:key": "C",
-      "essentia:bpm": 87.5,
-      "essentia:key": "Am",
+      "essentia:bpm": 90,
+      "essentia:key": "C",
     },
   };
   const rows = toTableRows(
@@ -183,43 +180,30 @@ describe("Analysis Results", () => {
   );
 
   test("analysed values are formatted like Rekordbox's", () => {
-    expect(rows[0].oximediaBpm).toBe("124.03");
-    expect(rows[0].oximediaKey).toBe("8A");
-    expect(rows[1].oximediaBpm).toBe("90");
-    expect(rows[1].oximediaKey).toBe("8B");
-  });
-
-  test("essentia's BPM is its own column, formatted like oximedia's", () => {
-    expect(rows[0].essentiaBpm).toBe("174");
-    expect(rows[1].essentiaBpm).toBe("87.50");
-    // oximedia's BPM next to it is unchanged.
-    expect(rows[0].oximediaBpm).toBe("124.03");
-    expect(rows[1].oximediaBpm).toBe("90");
-  });
-
-  test("essentia's key is its own column, in Camelot like oximedia's", () => {
-    expect(rows[0].essentiaKey).toBe("8B");
-    expect(rows[1].essentiaKey).toBe("8A");
-    // oximedia's key next to it is unchanged.
-    expect(rows[0].oximediaKey).toBe("8A");
-    expect(rows[1].oximediaKey).toBe("8B");
+    expect(rows[0].essentiaBpm).toBe("124.03");
+    expect(rows[0].essentiaKey).toBe("8A");
+    expect(rows[1].essentiaBpm).toBe("90");
+    expect(rows[1].essentiaKey).toBe("8B");
+    const [half] = toTableRows(
+      [track({ id: "h" })],
+      {},
+      {
+        h: { "essentia:bpm": 87.5 },
+      },
+    );
+    expect(half.essentiaBpm).toBe("87.50");
   });
 
   test("a missing result shows as empty", () => {
-    expect(rows[2].oximediaBpm).toBe("");
-    expect(rows[2].oximediaKey).toBe("");
     expect(rows[2].essentiaBpm).toBe("");
     expect(rows[2].essentiaKey).toBe("");
   });
 
   test("analysed columns sort numerically and in Camelot order", () => {
-    const ids = (
-      sortKey: "oximediaBpm" | "essentiaBpm" | "oximediaKey" | "essentiaKey",
-    ) => sortRows(rows, [{ sortKey, direction: "ascending" }]).map((r) => r.id);
-    expect(ids("oximediaBpm")).toEqual(["b", "a", "c"]);
+    const ids = (sortKey: "essentiaBpm" | "essentiaKey") =>
+      sortRows(rows, [{ sortKey, direction: "ascending" }]).map((r) => r.id);
     expect(ids("essentiaBpm")).toEqual(["b", "a", "c"]);
-    expect(ids("oximediaKey")).toEqual(["a", "b", "c"]);
-    expect(ids("essentiaKey")).toEqual(["b", "a", "c"]);
+    expect(ids("essentiaKey")).toEqual(["a", "b", "c"]);
   });
 });
 
@@ -227,13 +211,6 @@ describe("More Aspects", () => {
   const results = {
     a: {
       "syncbox:bitrate": 320,
-      "oximedia:energy": 0.95,
-      "oximedia:loudness": -8.04,
-      "oximedia:dynamics": 9.25,
-      "oximedia:genre": [
-        { label: "Electronic---Drum n Bass", confidence: 0.62 },
-        { label: "Electronic---Jungle", confidence: 0.214 },
-      ],
       "essentia:genre": [
         { label: "Electronic---Liquid Funk", confidence: 0.48 },
         { label: "Electronic---Drum n Bass", confidence: 0.31 },
@@ -242,11 +219,7 @@ describe("More Aspects", () => {
     },
     b: {
       "syncbox:bitrate": 128,
-      "oximedia:energy": 0,
       "essentia:energy": 1,
-      "oximedia:loudness": -20,
-      "oximedia:dynamics": 14,
-      "oximedia:genre": [{ label: "Rock", confidence: 0.5 }],
       "essentia:genre": [{ label: "Rock", confidence: 0.5 }],
     },
   };
@@ -258,21 +231,16 @@ describe("More Aspects", () => {
 
   test("each Aspect is formatted", () => {
     expect(rows[0].syncboxBitrate).toBe("320");
-    expect(rows[0].oximediaEnergy).toBe("10");
-    expect(rows[1].oximediaEnergy).toBe("1");
-    // Essentia's energy is its own column, next to oximedia's.
+    // Energy is 0–1, shown 1–10.
     expect(rows[0].essentiaEnergy).toBe("4");
     expect(rows[1].essentiaEnergy).toBe("10");
     expect(rows[2].essentiaEnergy).toBe("");
-    expect(rows[0].oximediaLoudness).toBe("-8.0 dB");
-    expect(rows[0].oximediaDynamics).toBe("9.3 dB");
-    expect(rows[1].oximediaGenre).toBe("Rock 50%");
-    expect(rows[2].oximediaGenre).toBe("");
+    expect(rows[1].essentiaGenre).toBe("Rock 50%");
+    expect(rows[2].essentiaGenre).toBe("");
     expect(rows[2].syncboxBitrate).toBe("");
   });
 
   test("genre shows ranked labels with whole percentages, styles only", () => {
-    expect(rows[0].oximediaGenre).toBe("Drum n Bass 62%, Jungle 21%");
     expect(rows[0].essentiaGenre).toBe("Liquid Funk 48%, Drum n Bass 31%");
     expect(rows[1].essentiaGenre).toBe("Rock 50%");
     expect(rows[2].essentiaGenre).toBe("");
@@ -297,10 +265,6 @@ describe("More Aspects", () => {
     const ids = (sortKey: SortKey) =>
       sortRows(rows, [{ sortKey, direction: "ascending" }]).map((r) => r.id);
     expect(ids("syncboxBitrate")).toEqual(["b", "a", "c"]);
-    expect(ids("oximediaLoudness")).toEqual(["b", "a", "c"]);
-    expect(ids("oximediaDynamics")).toEqual(["a", "b", "c"]);
-    // The reverse of oximedia's energy, with no result last.
-    expect(ids("oximediaEnergy")).toEqual(["b", "a", "c"]);
     expect(ids("essentiaEnergy")).toEqual(["a", "b", "c"]);
     // "Liquid Funk" (the style shown), then "Rock", then no genre.
     expect(ids("essentiaGenre")).toEqual(["a", "b", "c"]);
@@ -335,7 +299,7 @@ describe("More Aspects", () => {
 
   test("numeric columns line up on the right", () => {
     expect(isNumericAspect("bitrate")).toBe(true);
-    expect(isNumericAspect("loudness")).toBe(true);
+    expect(isNumericAspect("energy")).toBe(true);
     expect(isNumericAspect("key")).toBe(false);
     expect(isNumericAspect("genre")).toBe(false);
   });
@@ -564,5 +528,19 @@ describe("the MusicBrainz genre column", () => {
       "rejected",
       "none",
     ]);
+  });
+});
+
+describe("remembered optional columns", () => {
+  test("columns that no longer exist are dropped", () => {
+    // Remembered by a SyncBox that still had the oximedia Engine.
+    expect(
+      knownOptionalColumns(["oximediaBpm", "essentiaBpm", "oximediaLoudness"]),
+    ).toEqual(new Set(["essentiaBpm"]));
+  });
+
+  test("anything but a list remembers nothing", () => {
+    expect(knownOptionalColumns({ essentiaBpm: true })).toEqual(new Set());
+    expect(knownOptionalColumns(null)).toEqual(new Set());
   });
 });

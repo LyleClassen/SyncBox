@@ -7,6 +7,7 @@ import {
 } from "@astryxdesign/core/DropdownMenu";
 import { useCallback, useState } from "react";
 import {
+  knownOptionalColumns,
   OPTIONAL_COLUMNS,
   type OptionalColumnId,
 } from "../../library/trackRows";
@@ -15,12 +16,8 @@ const OPTIONAL_KEY = "syncbox.trackTable.optionalColumns";
 
 function readOptional(): Set<OptionalColumnId> {
   try {
-    const parsed = JSON.parse(localStorage.getItem(OPTIONAL_KEY) ?? "[]");
-    const known = new Set<string>(OPTIONAL_COLUMNS.map((c) => c.id));
-    return new Set(
-      Array.isArray(parsed)
-        ? parsed.filter((id): id is OptionalColumnId => known.has(id))
-        : [],
+    return knownOptionalColumns(
+      JSON.parse(localStorage.getItem(OPTIONAL_KEY) ?? "[]"),
     );
   } catch {
     return new Set();

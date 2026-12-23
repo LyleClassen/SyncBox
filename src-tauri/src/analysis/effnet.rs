@@ -7,8 +7,7 @@
 //! [`model_dir`] finds it.
 //!
 //! tract runs on the calling thread: its `multithread-mm` feature is off, so
-//! the model uses one core, like the rayon cap in the Analysis Worker
-//! ([`super::subprocess::RAYON_THREADS`]).
+//! the model uses one thread, as the Analysis Worker expects (ADR-0005).
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

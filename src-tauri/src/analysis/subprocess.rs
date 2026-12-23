@@ -23,14 +23,6 @@ use super::worker::{Job, Outcome, run_job};
 /// The hidden argument that makes the SyncBox executable an Analysis Worker.
 pub const WORKER_ARG: &str = "--analysis-worker";
 
-/// rayon threads per worker. `oximedia-mir` uses rayon, and every worker is
-/// its own process with its own pool, so without a cap each one would start
-/// a thread per core. With one, Parallelism alone decides how many cores
-/// analysis uses. tract, which runs the Discogs-EffNet model
-/// ([`super::effnet`]), is built without its `multithread-mm` feature, so it
-/// runs on the calling thread and needs no cap of its own (ADR-0006).
-pub const RAYON_THREADS: usize = 1;
-
 /// The most of a crashed worker's stderr kept in its error message.
 const STDERR_TAIL_CHARS: usize = 600;
 
@@ -40,11 +32,14 @@ pub fn is_worker() -> bool {
 }
 
 /// The worker process's `main`. Returns the exit code.
+///
+/// Each worker analyses on one thread, so Parallelism alone decides how many
+/// cores analysis uses. Every Engine runs on the calling thread: tract, which
+/// runs the Discogs-EffNet model ([`super::effnet`]), is built without its
+/// `multithread-mm` feature (ADR-0006), and rustfft, rubato and chromaprint
+/// start no threads. Nothing the worker runs uses rayon, so there is no pool
+/// to cap.
 pub fn worker_main() -> i32 {
-    // Fails only if the pool was already built, which can't happen this early.
-    let _ = rayon::ThreadPoolBuilder::new()
-        .num_threads(RAYON_THREADS)
-        .build_global();
     match serve(&mut io::stdin().lock(), &mut io::stdout().lock()) {
         Ok(()) => 0,
         // The parent has gone; there is nobody to tell.

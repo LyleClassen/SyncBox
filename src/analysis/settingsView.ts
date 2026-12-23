@@ -13,8 +13,6 @@ const ASPECT_LABELS: Record<string, string> = {
   key: "Key",
   bitrate: "Bitrate",
   energy: "Energy",
-  loudness: "Loudness",
-  dynamics: "Dynamics",
   danceability: "Danceability",
   genre: "Genre",
   fingerprint: "Fingerprint",

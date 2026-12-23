@@ -11,3 +11,7 @@ This is not a sidecar. There is no second binary to ship and no IPC server: the 
 - A worker's panic message reaches the parent only through stderr, which the parent keeps the end of for the item's error.
 - `main` must check for the worker argument before starting Tauri.
 - Tests run real workers from the binary Cargo builds for integration tests. Debug builds read `SYNCBOX_WORKER_FAULT` so tests can make a worker panic, abort, exit or hang.
+
+## Update, 2026-12-23
+
+`oximedia-mir` and its Engine were removed. The decision still holds: Kill still needs a process to terminate, as tract inference has no cancellation either, and containment still matters for `panic = "abort"` and native aborts. The rayon cap was removed with it, as nothing the worker runs uses rayon any more. Each worker analyses on one thread, so Parallelism alone still decides how many cores analysis uses.

@@ -6,6 +6,7 @@ pub mod cues;
 pub mod error;
 pub mod local_db;
 pub mod rekordbox;
+pub mod remove_oximedia;
 pub mod snapshot;
 pub mod sync;
 pub mod track_file;
