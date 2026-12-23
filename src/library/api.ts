@@ -58,6 +58,7 @@ export type SyncErrorKind =
   | "locked"
   | "unreadable"
   | "alreadyRunning"
+  | "clearing"
   | "localDb";
 
 export interface SyncError {
@@ -92,3 +93,20 @@ export const onSyncProgress = (
   handler: (progress: SyncProgress) => void,
 ): Promise<UnlistenFn> =>
   listen<SyncProgress>("sync-progress", (e) => handler(e.payload));
+
+export type ClearErrorKind = "syncRunning" | "localDb" | "interrupted";
+
+export interface ClearError {
+  kind: ClearErrorKind;
+  message: string;
+}
+
+/**
+ * Clear Local DB: stops a running Reference Lookup and all analysis, then
+ * empties the Local DB but for Settings. Doesn't Sync; the caller does.
+ */
+export const clearLocalDb = () => invoke<void>("clear_local_db");
+
+/** Sent once a Clear Local DB has ended, whether or not it cleared. */
+export const onLocalDbCleared = (handler: () => void): Promise<UnlistenFn> =>
+  listen("local-db-cleared", () => handler());

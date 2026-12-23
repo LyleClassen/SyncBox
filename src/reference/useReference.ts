@@ -2,7 +2,7 @@
 // Tracks' matches (kept current as a lookup runs), and starting one.
 import { useCallback, useEffect, useRef, useState } from "react";
 import type { EnqueueTarget } from "../analysis/api";
-import type { Track } from "../library/api";
+import { onLocalDbCleared, type Track } from "../library/api";
 import {
   confirmReferenceLookup,
   getReferenceMatches,
@@ -64,6 +64,26 @@ export function useReference({
       })
       .catch((e) => onError(String(e)));
   }, [onError]);
+
+  // A Clear Local DB deletes every match and stops a running lookup.
+  useEffect(() => {
+    let disposed = false;
+    const unlisten = onLocalDbCleared(() => {
+      if (disposed) return;
+      setMatches({});
+      getReferenceStatus()
+        .then((s) => {
+          if (disposed) return;
+          setStatus(s);
+          setProgress(s.progress);
+        })
+        .catch(() => {});
+    });
+    return () => {
+      disposed = true;
+      unlisten.then((u) => u());
+    };
+  }, []);
 
   useEffect(() => {
     let cancelled = false;

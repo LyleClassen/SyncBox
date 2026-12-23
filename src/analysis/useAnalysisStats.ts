@@ -1,6 +1,8 @@
 // The Stats view's figures: fetched on mount and when the scope changes,
-// and again as Queue Items finish, at most once every STATS_REFRESH_MS.
+// and again as Queue Items finish, at most once every STATS_REFRESH_MS, and
+// after a Clear Local DB.
 import { useEffect, useState } from "react";
+import { onLocalDbCleared } from "../library/api";
 import {
   type AnalysisStats,
   getAnalysisStats,
@@ -47,12 +49,16 @@ export function useAnalysisStats(scope: StatsScope) {
       if (wait === 0) fetchNow();
       else timer = window.setTimeout(fetchNow, wait);
     });
+    const unlistenCleared = onLocalDbCleared(() => {
+      if (!disposed) fetchNow();
+    });
     fetchNow();
 
     return () => {
       disposed = true;
       if (timer !== null) window.clearTimeout(timer);
       unlisten.then((u) => u());
+      unlistenCleared.then((u) => u());
     };
   }, [scope]);
 

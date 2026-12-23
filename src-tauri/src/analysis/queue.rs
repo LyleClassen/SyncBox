@@ -21,6 +21,7 @@
 
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -135,6 +136,15 @@ pub struct AnalysisQueue {
     /// Running items asked to be killed. Their outcome is dropped, whatever
     /// it is: a killed item writes no result or history.
     killing: Mutex<HashSet<i64>>,
+    /// Bumped by [`Self::abandon`]. Each started item remembers the epoch it
+    /// was claimed in, and writes, reports and pumps nothing once it has
+    /// changed: work from before a Clear Local DB never lands after it, even
+    /// when a Sync brings the same Track ids back. Checked with the Local DB
+    /// locked.
+    epoch: AtomicU64,
+    /// Set between [`Self::abandon`] and [`Self::resume_after_clear`]:
+    /// nothing new is claimed.
+    suspended: AtomicBool,
 }
 
 impl AnalysisQueue {
@@ -176,7 +186,49 @@ impl AnalysisQueue {
             cores,
             running: Mutex::default(),
             killing: Mutex::default(),
+            epoch: AtomicU64::new(0),
+            suspended: AtomicBool::new(false),
         })
+    }
+
+    /// Whether work claimed in `epoch` may still write.
+    fn is_current(&self, epoch: u64) -> bool {
+        self.epoch.load(Ordering::Acquire) == epoch
+    }
+
+    /// For Clear Local DB, before the Local DB is cleared: stops claiming,
+    /// kills every running Analysis Worker, and makes sure nothing they
+    /// report is written. Doesn't wait for them to exit; they no longer count
+    /// against Parallelism. Queued items are left for the clear to delete.
+    /// Call with no Local DB lock held. Then call [`Self::resume_after_clear`]
+    /// or, if the clear failed, [`Self::recover_after_failed_clear`].
+    pub fn abandon(&self) {
+        self.suspended.store(true, Ordering::Release);
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        let running: Vec<i64> = lock(&self.running).drain().collect();
+        lock(&self.killing).clear();
+        for id in running {
+            self.spawner.kill(id);
+        }
+    }
+
+    /// After a Clear Local DB: claims again, and tells the Processing tab
+    /// the whole queue changed.
+    pub fn resume_after_clear(self: &Arc<Self>) {
+        self.suspended.store(false, Ordering::Release);
+        (self.on_changed)(QueueChange::All);
+        self.pump();
+    }
+
+    /// After a Clear Local DB that failed, so nothing was deleted: the items
+    /// [`Self::abandon`] killed go back to queued, and the queue comes back
+    /// paused, as after a restart ([`Self::restore`]).
+    pub fn recover_after_failed_clear(self: &Arc<Self>) {
+        self.suspended.store(false, Ordering::Release);
+        if let Err(e) = self.restore() {
+            log::warn!("Could not restore the Analysis Queue: {e}");
+        }
+        self.pump();
     }
 
     /// Queues these Tracks and starts as many as Parallelism allows. See
@@ -318,16 +370,23 @@ impl AnalysisQueue {
         // once rather than once per Track.
         let mut check = FileCheck::new(|p: &Path| (self.exists)(p));
         loop {
+            if self.suspended.load(Ordering::Acquire) {
+                return;
+            }
             let mut running = lock(&self.running);
-            let item = {
+            let (item, epoch) = {
                 let mut conn = lock(&self.db);
                 let parallelism =
                     AnalysisSettings::read(&conn, self.cores).map_or(1, |s| s.parallelism);
-                if running.len() >= parallelism || settings::paused(&conn) {
+                if running.len() >= parallelism
+                    || settings::paused(&conn)
+                    || self.suspended.load(Ordering::Acquire)
+                {
                     return;
                 }
+                let epoch = self.epoch.load(Ordering::Acquire);
                 match local_db::claim_next_analysis(&mut conn, now_ms()) {
-                    Ok(Some(item)) => item,
+                    Ok(Some(item)) => (item, epoch),
                     Ok(None) => return,
                     Err(e) => {
                         log::warn!("Could not read the Analysis Queue: {e}");
@@ -349,20 +408,31 @@ impl AnalysisQueue {
                         total_ms: 0,
                     };
                     // No worker ran, so there is no saving to time.
-                    self.record(item.item_id, &item.track_id, outcome, check_ms, None);
+                    self.record(epoch, item.item_id, &item.track_id, outcome, check_ms, None);
                 }
                 Ok(path) => {
                     running.insert(item.item_id);
                     // Never hold a lock while spawning: a spawner may call
                     // `done` straight away, which pumps again.
                     drop(running);
-                    self.start(item, path, check_ms);
+                    self.start(epoch, item, path, check_ms);
                 }
             }
         }
     }
 
-    fn start(self: &Arc<Self>, item: ClaimedItem, path: std::path::PathBuf, check_ms: u64) {
+    /// Starts a claimed item, unless a Clear Local DB has begun since it was
+    /// claimed in `epoch`.
+    fn start(
+        self: &Arc<Self>,
+        epoch: u64,
+        item: ClaimedItem,
+        path: std::path::PathBuf,
+        check_ms: u64,
+    ) {
+        if !self.is_current(epoch) {
+            return;
+        }
         let job = Job {
             item_id: item.item_id,
             track_id: item.track_id.clone(),
@@ -376,22 +446,39 @@ impl AnalysisQueue {
         let track_id = item.track_id;
         self.spawner.spawn(
             job,
-            Box::new(move |phase| phases.set_phase(item_id, &phase)),
-            Box::new(move |outcome| queue.finish(item_id, &track_id, check_ms, outcome)),
+            Box::new(move |phase| phases.set_phase(epoch, item_id, &phase)),
+            Box::new(move |outcome| queue.finish(epoch, item_id, &track_id, check_ms, outcome)),
         );
-        if lock(&self.killing).contains(&item_id) {
+        // `abandon` may have run its kills before the spawn.
+        if lock(&self.killing).contains(&item_id) || !self.is_current(epoch) {
             self.spawner.kill(item_id);
         }
     }
 
-    fn finish(self: &Arc<Self>, item_id: i64, track_id: &str, check_ms: u64, outcome: Outcome) {
+    fn finish(
+        self: &Arc<Self>,
+        epoch: u64,
+        item_id: i64,
+        track_id: &str,
+        check_ms: u64,
+        outcome: Outcome,
+    ) {
+        // Abandoned by a Clear Local DB: `running` no longer holds it, and
+        // nothing may be written. Checked before any lock, as a spawner may
+        // call this from inside `kill`.
+        if !self.is_current(epoch) {
+            return;
+        }
         // Saving runs from here to the start of the write transaction.
         let arrived = Instant::now();
         if outcome.was_killed() || lock(&self.killing).contains(&item_id) {
-            self.record_killed(item_id, track_id);
+            self.record_killed(epoch, item_id, track_id);
         } else {
-            self.set_phase(item_id, &Phase::Saving);
-            self.record(item_id, track_id, outcome, check_ms, Some(arrived));
+            self.set_phase(epoch, item_id, &Phase::Saving);
+            self.record(epoch, item_id, track_id, outcome, check_ms, Some(arrived));
+        }
+        if !self.is_current(epoch) {
+            return;
         }
         lock(&self.running).remove(&item_id);
         lock(&self.killing).remove(&item_id);
@@ -400,7 +487,7 @@ impl AnalysisQueue {
 
     /// Marks a Queue Item killed. Nothing else is written: no results,
     /// history or Phase Timings.
-    fn record_killed(&self, item_id: i64, track_id: &str) {
+    fn record_killed(&self, epoch: u64, item_id: i64, track_id: &str) {
         let item = FinishedItem {
             item_id,
             track_id: track_id.into(),
@@ -412,15 +499,27 @@ impl AnalysisQueue {
             timings: Vec::new(),
             now: now_ms(),
         };
-        if let Err(e) = local_db::finish_analysis(&mut lock(&self.db), &item) {
-            log::warn!("Could not store that Queue Item {item_id} was killed: {e}");
+        {
+            let mut db = lock(&self.db);
+            if !self.is_current(epoch) {
+                return;
+            }
+            if let Err(e) = local_db::finish_analysis(&mut db, &item) {
+                log::warn!("Could not store that Queue Item {item_id} was killed: {e}");
+            }
         }
         (self.on_changed)(QueueChange::Items(vec![item_id]));
     }
 
-    fn set_phase(&self, item_id: i64, phase: &Phase) {
-        if let Err(e) = local_db::set_analysis_phase(&lock(&self.db), item_id, phase) {
-            log::warn!("Could not store the Phase of Queue Item {item_id}: {e}");
+    fn set_phase(&self, epoch: u64, item_id: i64, phase: &Phase) {
+        {
+            let db = lock(&self.db);
+            if !self.is_current(epoch) {
+                return;
+            }
+            if let Err(e) = local_db::set_analysis_phase(&db, item_id, phase) {
+                log::warn!("Could not store the Phase of Queue Item {item_id}: {e}");
+            }
         }
         (self.on_changed)(QueueChange::Items(vec![item_id]));
     }
@@ -428,8 +527,11 @@ impl AnalysisQueue {
     /// Writes how a Queue Item ended and tells the UI. `check_ms` is how long
     /// checking its file took; `arrived` is when the worker's outcome
     /// arrived, if a worker ran, which starts the saving Phase Timing.
+    /// Writes and tells nothing if the item was claimed before a Clear Local
+    /// DB began (`epoch` is stale).
     fn record(
         &self,
+        epoch: u64,
         item_id: i64,
         track_id: &str,
         outcome: Outcome,
@@ -438,6 +540,9 @@ impl AnalysisQueue {
     ) {
         let mut item = finished_item(item_id, track_id, outcome, check_ms, now_ms());
         let mut db = lock(&self.db);
+        if !self.is_current(epoch) {
+            return;
+        }
         if let Some(arrived) = arrived {
             item.timings.push(timing(SAVING, ms(arrived)));
         }
@@ -2349,5 +2454,122 @@ mod tests {
             parse(r#"{"kind":"killItem","itemId":7}"#),
             QueueAction::KillItem { item_id: 7 }
         );
+    }
+
+    // ── Clear Local DB ───────────────────────────────────────────────────────
+
+    /// What the app does for a Clear Local DB, then the Sync after it.
+    fn clear_and_resync(s: &Setup, tracks: &[&str]) {
+        s.queue.abandon();
+        local_db::clear_local_db(&mut lock(&s.db)).unwrap();
+        s.queue.resume_after_clear();
+        resync(&mut lock(&s.db), tracks);
+    }
+
+    #[test]
+    fn abandon_kills_every_running_worker_and_writes_nothing() {
+        let spawner = FakeSpawner::holding();
+        let s = setup_n(3, spawner.clone());
+        s.queue.enqueue(&tracks(3), false).unwrap();
+        let (t1, t2) = (s.item("t1"), s.item("t2"));
+        lock(&s.changes).clear();
+
+        s.queue.abandon();
+
+        let mut kills = lock(&spawner.kills).clone();
+        kills.sort_unstable();
+        assert_eq!(kills, [t1, t2]);
+        assert_eq!(spawner.running(), 0);
+        // The killed workers' outcomes were dropped, not written.
+        assert_eq!(
+            (s.status("t1"), s.status("t2")),
+            ("running".into(), "running".into())
+        );
+        assert!(lock(&s.changes).is_empty(), "nothing reported");
+        assert!(lock(&s.queue.running).is_empty(), "no slot is held");
+        assert_eq!(spawner.job_tracks(), ["t1", "t2"], "t3 isn't started");
+    }
+
+    #[test]
+    fn nothing_is_claimed_until_the_clear_is_over() {
+        let spawner = FakeSpawner::holding();
+        let s = setup(&["t1"], spawner.clone());
+        s.queue.abandon();
+        s.queue.enqueue(&ids(&["t1"]), false).unwrap();
+        assert!(spawner.job_tracks().is_empty());
+        assert_eq!(s.status("t1"), "pending");
+    }
+
+    #[test]
+    fn a_late_analysis_worker_writes_nothing_after_a_clear() {
+        let spawner = FakeSpawner::holding();
+        let s = setup(&["t1"], spawner.clone());
+        s.queue.enqueue(&ids(&["t1"]), false).unwrap();
+        // A worker the kill doesn't reach in time: it still reports.
+        let (job, on_phase, done) = lock(&spawner.held).remove(0);
+
+        clear_and_resync(&s, &["t1"]);
+        lock(&s.changes).clear();
+        spawner.run(&job, on_phase, done);
+
+        assert_eq!(s.count("SELECT COUNT(*) FROM sb_analysis_result"), 0);
+        assert_eq!(s.count("SELECT COUNT(*) FROM sb_analysis_history"), 0);
+        assert_eq!(s.count("SELECT COUNT(*) FROM sb_analysis_phase_timing"), 0);
+        assert_eq!(s.count("SELECT COUNT(*) FROM sb_analysis_queue"), 0);
+        assert!(lock(&s.events).is_empty(), "no ItemFinished");
+        assert!(lock(&s.changes).is_empty(), "no queue change");
+    }
+
+    #[test]
+    fn a_worker_claimed_as_the_clear_began_is_not_started() {
+        let spawner = FakeSpawner::holding();
+        let s = setup(&["t1"], spawner.clone());
+        // Claimed by a pump that the clear then overtakes.
+        s.queue.store(&ids(&["t1"]), false).unwrap();
+        let epoch = s.queue.epoch.load(Ordering::Acquire);
+        let item = local_db::claim_next_analysis(&mut lock(&s.db), 1)
+            .unwrap()
+            .unwrap();
+        s.queue.abandon();
+        s.queue.start(epoch, item, "E:/Music/t1.mp3".into(), 0);
+        assert!(spawner.job_tracks().is_empty());
+    }
+
+    #[test]
+    fn analysis_works_normally_after_a_clear() {
+        let spawner = FakeSpawner::holding();
+        let s = setup(&["t1"], spawner.clone());
+        s.queue.enqueue(&ids(&["t1"]), false).unwrap();
+        let old = s.item("t1");
+        clear_and_resync(&s, &["t1"]);
+
+        s.queue.enqueue(&ids(&["t1"]), false).unwrap();
+        assert!(s.item("t1") > old, "Queue Item ids aren't reused");
+        assert_eq!(spawner.job_tracks(), ["t1", "t1"]);
+        spawner.release();
+        assert_eq!(s.status("t1"), "done");
+        assert_eq!(count_rows(&s, "sb_analysis_result", "t1"), 3);
+        assert_eq!(lock(&s.events).len(), 1);
+    }
+
+    #[test]
+    fn resuming_after_a_clear_refreshes_the_whole_queue() {
+        let s = setup(&["t1"], FakeSpawner::holding());
+        s.queue.abandon();
+        lock(&s.changes).clear();
+        s.queue.resume_after_clear();
+        assert_eq!(*lock(&s.changes), [QueueChange::All]);
+    }
+
+    #[test]
+    fn a_failed_clear_requeues_the_killed_items_paused() {
+        let spawner = FakeSpawner::holding();
+        let s = setup(&["t1"], spawner.clone());
+        s.queue.enqueue(&ids(&["t1"]), false).unwrap();
+        s.queue.abandon();
+        s.queue.recover_after_failed_clear();
+        assert_eq!(s.status("t1"), "pending");
+        assert_eq!(s.summary().state, "paused");
+        assert_eq!(spawner.job_tracks(), ["t1"], "nothing restarted");
     }
 }

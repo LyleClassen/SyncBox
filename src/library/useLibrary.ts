@@ -10,6 +10,7 @@ import {
 } from "../analysis/api";
 import {
   checkTrackFiles,
+  clearLocalDb as clearLocalDbCommand,
   getAllTracks,
   getPlaylistTracks,
   getPlaylistTree,
@@ -59,6 +60,13 @@ function asSyncError(err: unknown): SyncError {
   return { kind: "unreadable", message: String(err) };
 }
 
+function errorMessage(err: unknown): string {
+  if (err && typeof err === "object" && "message" in err) {
+    return String(err.message);
+  }
+  return String(err);
+}
+
 export type SyncState =
   | { status: "idle" }
   | { status: "running"; progress: SyncProgress | null }
@@ -76,6 +84,8 @@ export function useLibrary() {
   // Bumped after each Sync so the selected list reloads.
   const [generation, setGeneration] = useState(0);
   const isSyncing = useRef(false);
+  const [isClearing, setIsClearing] = useState(false);
+  const isClearingRef = useRef(false);
 
   const select = useCallback((id: string) => {
     setSelectedId(id);
@@ -119,6 +129,30 @@ export function useLibrary() {
   const startSync = useCallback(() => runSync(syncFromRekordbox), [runSync]);
 
   const dismissSyncError = useCallback(() => setSync({ status: "idle" }), []);
+
+  /**
+   * Clear Local DB, then Sync. Returns why the clear failed, or `null`. Does
+   * nothing while a Sync or another clear runs.
+   */
+  const clearLocalDb = useCallback(async (): Promise<string | null> => {
+    if (isSyncing.current || isClearingRef.current) return null;
+    isClearingRef.current = true;
+    setIsClearing(true);
+    try {
+      await clearLocalDbCommand();
+    } catch (err) {
+      return errorMessage(err);
+    } finally {
+      isClearingRef.current = false;
+      setIsClearing(false);
+    }
+    setTree([]);
+    setTracks([]);
+    setResults({});
+    setGeneration((g) => g + 1);
+    runSync(syncFromRekordbox);
+    return null;
+  }, [runSync]);
 
   // On launch: show what the Local DB has, then Sync once if it's empty.
   useEffect(() => {
@@ -248,5 +282,7 @@ export function useLibrary() {
     sync,
     startSync,
     dismissSyncError,
+    isClearing,
+    clearLocalDb,
   };
 }

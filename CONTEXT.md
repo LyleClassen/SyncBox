@@ -16,6 +16,10 @@ _Avoid_: App DB, cache, mirror
 Bringing the Rekordbox Library into the Local DB. One-way: a Sync never writes to Rekordbox.
 _Avoid_: Import, resync, refresh, reimport
 
+**Clear Local DB**:
+Emptying the Local DB of everything copied from the Rekordbox Library and everything SyncBox computed, keeping only Settings, then running a Sync. Stops a running Reference Lookup and all analysis first. Never touches the Rekordbox Library. Not the Analysis Queue's Clear, which only removes Queue Items.
+_Avoid_: Reset, wipe, Clear (alone)
+
 **Write-back**:
 The deliberate, user-confirmed act of pushing selected Local DB changes into the Rekordbox Library. The opposite direction to Sync, and never part of it.
 _Avoid_: Sync, export, save
@@ -63,7 +67,7 @@ One implementation that computes Aspects, usually one crate behind an adapter. I
 _Avoid_: Backend, provider, analyser
 
 **Analysis Queue**:
-The stored list of Tracks waiting to be analysed, or being analysed now.
+The stored list of Tracks waiting to be analysed, or being analysed now. Its Clear removes Queue Items only; emptying the whole Local DB is Clear Local DB.
 _Avoid_: Job list, task queue
 
 **Queue Item**:
@@ -95,7 +99,7 @@ An append-only log with one row for each Engine run on a Track (or one row for a
 _Avoid_: Log, runs, stats
 
 **Phase Timing**:
-How long one Phase of one run took. A run has one for each Phase it completed: checking, decoding, saving, and for analysing one for each Engine and group of Aspects the Engine reports as it goes (or one covering all its Aspects, if it reports none). Kept with the run's Analysis History: Clear keeps it, and it is removed only when a Sync removes the Track. A killed run has none.
+How long one Phase of one run took. A run has one for each Phase it completed: checking, decoding, saving, and for analysing one for each Engine and group of Aspects the Engine reports as it goes (or one covering all its Aspects, if it reports none). Kept with the run's Analysis History: Clear keeps it, and it is removed only when a Sync removes the Track, or by Clear Local DB. A killed run has none.
 _Avoid_: Duration, stat, metric
 
 **Stats tab**:
